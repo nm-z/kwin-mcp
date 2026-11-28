@@ -16759,7 +16759,9 @@ fn append_session_lifecycle_event(
         detail: detail.and_then(lifecycle_detail),
     }
     .validate()?;
-    migrate_legacy_lifecycle_records()?;
+    if let Err(error) = migrate_legacy_lifecycle_records() {
+        eprintln!("session lifecycle: legacy records stay unmigrated: {error}");
+    }
     append_lifecycle_record(&current_session_lifecycle_log_path(), &record)?;
     if record.legacy_compatible() {
         // Servers from before the detail existed read the legacy file.
@@ -16810,25 +16812,53 @@ fn append_lifecycle_record(path: &Path, record: &SessionLifecycleRecord) -> std:
                 retained.clear();
             }
         }
+        // A record a killed writer left without its end is not carried over.
         if let Some(last_line_end) = retained.iter().rposition(|byte| *byte == b'\n') {
             retained.truncate(last_line_end + 1);
         } else {
             retained.clear();
         }
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&retained)?;
-    } else {
-        file.seek(SeekFrom::End(0))?;
+        retained.extend_from_slice(&line);
+        rewrite_lifecycle_log(&mut file, &retained)?;
+        return Ok(());
     }
+    // A writer killed in the middle of its record leaves it without the
+    // newline; the next record starts a line of its own, so the damage stays
+    // one unreadable line and every later record reads.
+    let mut last = [0_u8; 1];
+    if file_len > 0 {
+        file.seek(SeekFrom::Start(file_len - 1))?;
+        file.read_exact(&mut last)?;
+    }
+    if file_len > 0 && last[0] != b'\n' {
+        line.insert(0, b'\n');
+    }
+    file.seek(SeekFrom::End(0))?;
     file.write_all(&line)?;
     Ok(())
 }
 
+/// Replace a lifecycle log's contents with `contents`, which is never longer
+/// than a record more than the file holds. The new contents are written over
+/// the old ones before the file is cut to their length, so a writer killed on
+/// the way leaves the new records, at most one unreadable line where the two
+/// meet, and old records after it, never an emptied log.
+fn rewrite_lifecycle_log(file: &mut std::fs::File, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(contents)?;
+    file.set_len(u64::try_from(contents.len()).map_err(std::io::Error::other)?)?;
+    Ok(())
+}
+
+/// The retained part of a lifecycle log, read with its lock held: the last
+/// `SESSION_LIFECYCLE_LOG_MAX_BYTES` from the first line that starts in them.
+/// A log that grew past the limit (an older writer) is cut to that part. A
+/// last line without its newline, which a writer killed mid-record leaves,
+/// stays in the contents for the reader to report.
 fn read_lifecycle_tail(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom};
     let file_len = file.metadata()?.len();
-    let log_was_over_limit = file_len > SESSION_LIFECYCLE_LOG_MAX_BYTES;
     let start = file_len.saturating_sub(SESSION_LIFECYCLE_LOG_MAX_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut contents = Vec::new();
@@ -16836,96 +16866,196 @@ fn read_lifecycle_tail(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
         .take(SESSION_LIFECYCLE_LOG_MAX_BYTES)
         .read_to_end(&mut contents)?;
     if start > 0 {
-        if let Some(first_line_end) = contents.iter().position(|byte| *byte == b'\n') {
-            contents.drain(..=first_line_end);
-        } else {
-            file.set_len(0)?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "session-lifecycle log tail contains no complete record",
-            ));
-        }
-    }
-    if !contents.is_empty() && !contents.ends_with(b"\n") {
-        if log_was_over_limit {
-            if let Some(last_line_end) = contents.iter().rposition(|byte| *byte == b'\n') {
-                contents.truncate(last_line_end + 1);
-            } else {
-                contents.clear();
+        match contents.iter().position(|byte| *byte == b'\n') {
+            Some(first_line_end) => {
+                contents.drain(..=first_line_end);
             }
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(&contents)?;
+            None => contents.clear(),
         }
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "session-lifecycle log ends with an incomplete record",
-        ));
+        rewrite_lifecycle_log(file, &contents)?;
     }
-    if log_was_over_limit {
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&contents)?;
-    }
-
     Ok(contents)
 }
 
-fn lifecycle_record_from_path(
+/// A line of a lifecycle log that holds no readable record.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct UnreadableLifecycleRecord {
+    /// The log's file name.
+    file: String,
+    /// The line, counted from 1 in the retained log.
+    line: usize,
+    /// Why the line is no record.
+    error: String,
+    /// A complete record followed the damage on the same line and was read.
+    salvaged: bool,
+}
+
+/// How many unreadable lines a lookup lists; it counts them all.
+const LIFECYCLE_UNREADABLE_LISTED: usize = 5;
+
+/// What the lifecycle logs hold for one session ID.
+#[derive(Default)]
+struct LifecycleLookup {
+    /// The latest record for the session.
+    record: Option<SessionLifecycleRecord>,
+    /// The first unreadable lines, in log order.
+    unreadable: Vec<UnreadableLifecycleRecord>,
+    /// How many lines could not be read in all.
+    unreadable_count: usize,
+    /// The earliest end time among the records read: a session that ended
+    /// before it can have been cut from the logs, which keep a bounded tail.
+    oldest_end_unix_seconds: Option<u64>,
+}
+
+impl LifecycleLookup {
+    fn add(&mut self, record: SessionLifecycleRecord, session_id: &str) {
+        self.oldest_end_unix_seconds = Some(
+            self.oldest_end_unix_seconds
+                .map_or(record.finished_at_unix_seconds, |oldest| {
+                    oldest.min(record.finished_at_unix_seconds)
+                }),
+        );
+        if record.session_id == session_id
+            && self
+                .record
+                .as_ref()
+                .is_none_or(|previous| record.supersedes(previous))
+        {
+            self.record = Some(record);
+        }
+    }
+
+    fn skip(&mut self, unreadable: UnreadableLifecycleRecord) {
+        self.unreadable_count += 1;
+        if self.unreadable.len() < LIFECYCLE_UNREADABLE_LISTED {
+            self.unreadable.push(unreadable);
+        }
+    }
+
+    fn merge(&mut self, other: Self, session_id: &str) {
+        if let Some(record) = other.record {
+            self.add(record, session_id);
+        }
+        if let Some(oldest) = other.oldest_end_unix_seconds {
+            self.oldest_end_unix_seconds = Some(
+                self.oldest_end_unix_seconds
+                    .map_or(oldest, |current| current.min(oldest)),
+            );
+        }
+        for unreadable in other.unreadable {
+            if self.unreadable.len() < LIFECYCLE_UNREADABLE_LISTED {
+                self.unreadable.push(unreadable);
+            }
+        }
+        self.unreadable_count += other.unreadable_count;
+    }
+
+    /// One sentence on the lines a lookup skipped, or None when it read them all.
+    fn unreadable_summary(&self) -> Option<String> {
+        let first = self.unreadable.first()?;
+        let place = format!("line {} of {} ({})", first.line, first.file, first.error);
+        let lines = if self.unreadable_count == 1 {
+            format!("1 unreadable line of the session-lifecycle log was skipped: {place}")
+        } else {
+            format!(
+                "{} unreadable lines of the session-lifecycle log were skipped, the first {place}",
+                self.unreadable_count
+            )
+        };
+        Some(if first.salvaged {
+            format!("{lines}; the complete record after the damage on that line was read.")
+        } else {
+            format!("{lines}.")
+        })
+    }
+}
+
+/// How many places on a damaged line are tried as the start of a record.
+const LIFECYCLE_SALVAGE_TRIES: usize = 64;
+
+/// The record a lifecycle log line holds, and why the line is not a record
+/// as it stands. A crash or a killed writer can leave bytes in front of a
+/// later, complete record on the same line: NUL bytes where data the kernel
+/// had not written back was lost, or the start of a record that was never
+/// finished. So when the whole line is not a record, its last opening brace
+/// that starts one, tried from the end, is read on its own.
+fn parse_lifecycle_line(
+    line: &[u8],
+    future: bool,
+) -> (Option<SessionLifecycleRecord>, Option<String>) {
+    let parse = |bytes: &[u8]| -> Result<SessionLifecycleRecord, String> {
+        serde_json::from_slice::<SessionLifecycleRecord>(bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|record| {
+                record
+                    .validate_with_future_states(future)
+                    .map_err(|error| error.to_string())
+            })
+    };
+    let error = match parse(line) {
+        Ok(record) => return (Some(record), None),
+        Err(error) => error,
+    };
+    let salvaged = line
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(start, byte)| *start > 0 && **byte == b'{')
+        .take(LIFECYCLE_SALVAGE_TRIES)
+        .filter_map(|(start, _)| line.get(start..))
+        .filter_map(|rest| parse(rest).ok())
+        .next();
+    (salvaged, Some(error))
+}
+
+/// Read every line of a lifecycle log for `session_id`. Lines that hold no
+/// record are skipped and listed, so one damaged line never hides the rest
+/// of the history.
+fn lifecycle_records_from_path(
     path: &Path,
     session_id: &str,
     future: bool,
-) -> std::io::Result<Option<SessionLifecycleRecord>> {
+) -> std::io::Result<LifecycleLookup> {
     let mut file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LifecycleLookup::default());
+        }
         Err(error) => return Err(error),
     };
     file.lock()?;
     let contents = read_lifecycle_tail(&mut file)?;
-    let mut latest = None;
-    if contents.is_empty() {
-        return Ok(None);
-    }
-    let complete_records = &contents[..contents.len() - 1];
-    for (line_number, line) in complete_records.split(|byte| *byte == b'\n').enumerate() {
-        let record = parse_lifecycle_record(line, line_number, future)?;
-        if record.session_id == session_id
-            && latest
-                .as_ref()
-                .is_none_or(|previous| record.supersedes(previous))
-        {
-            latest = Some(record);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut lookup = LifecycleLookup::default();
+    for (index, line) in contents.split(|byte| *byte == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let (record, error) = parse_lifecycle_line(line, future);
+        if let Some(error) = error {
+            lookup.skip(UnreadableLifecycleRecord {
+                file: name.clone(),
+                line: index + 1,
+                error,
+                salvaged: record.is_some(),
+            });
+        }
+        if let Some(record) = record {
+            lookup.add(record, session_id);
         }
     }
-    Ok(latest)
-}
-
-fn parse_lifecycle_record(
-    line: &[u8],
-    number: usize,
-    future: bool,
-) -> std::io::Result<SessionLifecycleRecord> {
-    let parsed = serde_json::from_slice::<SessionLifecycleRecord>(line).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("malformed session-lifecycle record at retained line {number}: {error}"),
-        )
-    })?;
-    parsed.validate_with_future_states(future).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("malformed session-lifecycle record at retained line {number}: {error}"),
-        )
-    })
+    Ok(lookup)
 }
 
 fn migrate_legacy_lifecycle_records() -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let legacy_path = session_lifecycle_log_path();
     let mut legacy = match std::fs::OpenOptions::new()
@@ -16939,21 +17069,20 @@ fn migrate_legacy_lifecycle_records() -> std::io::Result<()> {
     };
     legacy.lock()?;
     let contents = read_lifecycle_tail(&mut legacy)?;
-    if contents.is_empty() {
-        return Ok(());
-    }
     let mut retained = Vec::new();
     let mut migrated = Vec::new();
-    for (number, line) in contents[..contents.len() - 1]
-        .split(|byte| *byte == b'\n')
-        .enumerate()
-    {
-        let record = parse_lifecycle_record(line, number, false)?;
-        if record.legacy_compatible() {
-            retained.extend_from_slice(line);
-            retained.push(b'\n');
-        } else {
-            migrated.push(record);
+    for line in contents.split(|byte| *byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match parse_lifecycle_line(line, false) {
+            (Some(record), None) if !record.legacy_compatible() => migrated.push(record),
+            // Records older servers read, and lines no reader can, stay as
+            // they are: moving the others loses nothing.
+            _ => {
+                retained.extend_from_slice(line);
+                retained.push(b'\n');
+            }
         }
     }
     if migrated.is_empty() {
@@ -16983,27 +17112,22 @@ fn migrate_legacy_lifecycle_records() -> std::io::Result<()> {
     if let Some(parent) = legacy_path.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }
-    legacy.set_len(0)?;
-    legacy.seek(SeekFrom::Start(0))?;
-    legacy.write_all(&retained)?;
+    rewrite_lifecycle_log(&mut legacy, &retained)?;
     legacy.sync_all()?;
     Ok(())
 }
 
-fn previous_session_lifecycle(session_id: &str) -> std::io::Result<Option<SessionLifecycleRecord>> {
-    migrate_legacy_lifecycle_records()?;
-    let legacy = lifecycle_record_from_path(&session_lifecycle_log_path(), session_id, false)?;
+/// What the lifecycle logs hold for `session_id`. A failed migration of
+/// legacy records does not keep the logs from being read.
+fn previous_session_lifecycle(session_id: &str) -> std::io::Result<LifecycleLookup> {
+    if let Err(error) = migrate_legacy_lifecycle_records() {
+        eprintln!("session lifecycle: legacy records stay unmigrated: {error}");
+    }
+    let mut lookup = lifecycle_records_from_path(&session_lifecycle_log_path(), session_id, false)?;
     let current =
-        lifecycle_record_from_path(&current_session_lifecycle_log_path(), session_id, true)?;
-    Ok(match (legacy, current) {
-        (Some(legacy), Some(current)) => Some(if current.supersedes(&legacy) {
-            current
-        } else {
-            legacy
-        }),
-        (Some(record), None) | (None, Some(record)) => Some(record),
-        (None, None) => None,
-    })
+        lifecycle_records_from_path(&current_session_lifecycle_log_path(), session_id, true)?;
+    lookup.merge(current, session_id);
+    Ok(lookup)
 }
 
 fn append_session_start_outcome(
@@ -25473,30 +25597,18 @@ fn unavailable_session_error() -> McpError {
     )
 }
 
-fn unknown_session_error_with_lifecycle(id: &str) -> Result<McpError, McpError> {
+/// The unknown-session error with what the lifecycle logs say about `id`. A
+/// log that cannot be read, and lines of it that hold no record, are named in
+/// the answer; they never take its place.
+fn unknown_session_error_with_lifecycle(id: &str) -> McpError {
     let mut error = unknown_session_error(id);
-    let record = match previous_session_lifecycle(id) {
-        Ok(record) => record,
-        Err(source) => {
-            let reason = if source.kind() == std::io::ErrorKind::InvalidData {
-                "malformed_session_lifecycle_record"
-            } else {
-                "session_lifecycle_log_unreadable"
-            };
-            return Err(McpError::internal_error(
-                format!(
-                    "{} Previous session lifecycle record could not be validated: {source}",
-                    error.message
-                ),
-                Some(serde_json::json!({
-                    "reason": reason,
-                    "session_id": id,
-                    "unknown_session_error": error.data,
-                })),
-            ));
-        }
+    let (lookup, log_error) = match previous_session_lifecycle(id) {
+        Ok(lookup) => (lookup, None),
+        Err(source) => (LifecycleLookup::default(), Some(source.to_string())),
     };
-    match record {
+    let owner = session_owner_pid(id).filter(|pid| *pid != std::process::id());
+    let owner_gone = owner.is_some_and(|pid| !kwin_mcp_server_running(pid));
+    match lookup.record.clone() {
         Some(record) => {
             let status = record.status();
             let event_description = match record.state.as_str() {
@@ -25571,15 +25683,38 @@ fn unknown_session_error_with_lifecycle(id: &str) -> Result<McpError, McpError> 
             error.data = Some(serde_json::Value::Object(data));
         }
         None => {
-            error.message = format!(
-                "{} The previous server's cleanup status is not confirmed from this process.",
-                error.message
-            )
-            .into();
             let mut data = match error.data.take() {
                 Some(serde_json::Value::Object(data)) => data,
                 _ => serde_json::Map::new(),
             };
+            // A server records the end of every session it ends itself, so
+            // an exited owner without a record did not end them itself.
+            let unrecorded = owner_gone && log_error.is_none();
+            let account = match (owner, unrecorded) {
+                (Some(pid), true) => {
+                    data.insert(
+                        "previous_server_end".to_owned(),
+                        serde_json::json!(PREVIOUS_SERVER_END_UNRECORDED),
+                    );
+                    format!(
+                        "Process {pid} left no{} record of how the session ended. A server writes one for each session it ends itself: on session_stop, an idle expiry, a sandbox that dies, and its own exit at the end of its input or on SIGTERM, SIGINT or SIGHUP. Without one, process {pid} was most likely killed with SIGKILL (a memory-pressure or out-of-memory killer does that) or crashed, and the desktop and its applications ended with it{}.",
+                        if lookup.unreadable_count > 0 {
+                            " readable"
+                        } else {
+                            ""
+                        },
+                        lookup
+                            .oldest_end_unix_seconds
+                            .map(|oldest| format!(
+                                ", unless the session ended before Unix time {oldest}, the oldest end the bounded log still holds"
+                            ))
+                            .unwrap_or_default(),
+                    )
+                }
+                _ => "The previous server's cleanup status is not confirmed from this process."
+                    .to_owned(),
+            };
+            error.message = format!("{} {account}", error.message).into();
             data.insert(
                 "previous_server_cleanup".to_owned(),
                 serde_json::json!("not_confirmed_from_current_process"),
@@ -25591,6 +25726,34 @@ fn unknown_session_error_with_lifecycle(id: &str) -> Result<McpError, McpError> 
             error.data = Some(serde_json::Value::Object(data));
         }
     }
+    if let Some(serde_json::Value::Object(data)) = error.data.as_mut() {
+        if let Some(log_error) = &log_error {
+            data.insert(
+                "lifecycle_log_error".to_owned(),
+                serde_json::json!(log_error),
+            );
+        }
+        if lookup.unreadable_count > 0 {
+            data.insert(
+                "lifecycle_log_unreadable_lines".to_owned(),
+                serde_json::json!(lookup.unreadable_count),
+            );
+            data.insert(
+                "lifecycle_log_unreadable".to_owned(),
+                serde_json::json!(lookup.unreadable),
+            );
+        }
+    }
+    if let Some(log_error) = &log_error {
+        error.message = format!(
+            "{} The session-lifecycle log could not be read ({log_error}), so how the session ended is unknown here.",
+            error.message
+        )
+        .into();
+    }
+    if let Some(summary) = lookup.unreadable_summary() {
+        error.message = format!("{} {summary}", error.message).into();
+    }
     error.message = format!("{} {SESSION_RESUME_GUIDANCE}", error.message).into();
     if let Some(serde_json::Value::Object(data)) = error.data.as_mut() {
         data.insert(
@@ -25598,8 +25761,12 @@ fn unknown_session_error_with_lifecycle(id: &str) -> Result<McpError, McpError> 
             serde_json::json!(SESSION_RESUME_GUIDANCE),
         );
     }
-    Ok(error)
+    error
 }
+
+/// `previous_server_end` for an exited owner that recorded no end of the
+/// session: it did not end the session itself.
+const PREVIOUS_SERVER_END_UNRECORDED: &str = "no_record";
 
 /// Whether `pid` is a running kwin-mcp server on this host.
 fn kwin_mcp_server_running(pid: u32) -> bool {
@@ -25629,7 +25796,7 @@ fn unknown_session_error(id: &str) -> McpError {
         };
         let message = if owner_running == Some(false) {
             format!(
-                "session_id '{id}' names kwin-mcp process {other_server_pid}, which is no longer running, so its sessions ended with it. This request reached process {server_pid}, which is what a server restart looks like: a host that respawns the MCP server, for example when a client session is resumed, closes the old server's connection, and a server shuts down its desktops when that happens. {recovery}"
+                "session_id '{id}' names kwin-mcp process {other_server_pid}, which is no longer running, so its sessions ended with it. This request reached process {server_pid}, a server that started later. {recovery}"
             )
         } else {
             format!(
@@ -27210,7 +27377,7 @@ impl SessionRouter {
         };
         let session = sessions.get(&id).cloned();
         let Some(session) = session else {
-            return Err(unknown_session_error_with_lifecycle(&id)?);
+            return Err(unknown_session_error_with_lifecycle(&id));
         };
         Ok((id, session))
     }
@@ -27225,7 +27392,10 @@ impl SessionRouter {
         let entries = self.entries()?;
         match requested {
             Some(id) if !entries.contains_key(id) => {
-                let Ok(Some(record)) = previous_session_lifecycle(id) else {
+                let Some(record) = previous_session_lifecycle(id)
+                    .ok()
+                    .and_then(|lookup| lookup.record)
+                else {
                     return Ok(None);
                 };
                 let status = record.status();
@@ -27271,7 +27441,9 @@ impl SessionRouter {
         }
         let owner = session_owner_pid(id).filter(|pid| *pid != std::process::id());
         let owner_running = owner.map(kwin_mcp_server_running);
-        let record = previous_session_lifecycle(id).ok().flatten();
+        let record = previous_session_lifecycle(id)
+            .ok()
+            .and_then(|lookup| lookup.record);
         let Some((status, detail)) =
             ended_session_viewer_state(record.as_ref(), owner, owner_running)
         else {
@@ -34532,5 +34704,150 @@ mod session_end_report_tests {
     fn a_signal_nobody_sent_has_no_sender() {
         assert_eq!(signal_sender::describe(nix::libc::SIGHUP), "");
         assert_eq!(signal_sender::describe(nix::libc::SIGUSR1), "");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_log_tests {
+    use super::{
+        SessionLifecycleRecord, append_lifecycle_record, lifecycle_records_from_path,
+        parse_lifecycle_line,
+    };
+    use std::path::PathBuf;
+
+    /// A log file of its own under the system temporary directory.
+    struct Log(PathBuf);
+
+    impl Log {
+        fn new(name: &str) -> Result<Self, String> {
+            let directory = std::env::temp_dir()
+                .join(format!("kwin-mcp-lifecycle-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+            Ok(Self(directory.join("session-lifecycle-v2.jsonl")))
+        }
+    }
+
+    impl Drop for Log {
+        fn drop(&mut self) {
+            if let Some(directory) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(directory);
+            }
+        }
+    }
+
+    fn record(number: u32, state: &str, reason: &str, at: u64) -> SessionLifecycleRecord {
+        SessionLifecycleRecord {
+            session_id: format!("s9-{number}"),
+            server_pid: 9,
+            state: state.to_owned(),
+            reason: reason.to_owned(),
+            finished_at_unix_seconds: at,
+            workdir_cleanup: "removed".to_owned(),
+            detail: None,
+        }
+    }
+
+    fn line(record: &SessionLifecycleRecord) -> Result<Vec<u8>, String> {
+        let mut line = serde_json::to_vec(record).map_err(|error| error.to_string())?;
+        line.push(b'\n');
+        Ok(line)
+    }
+
+    // #1014: an unclean reboot left 462 NUL bytes where the last record before
+    // it had been, in front of the next server's record, and every lookup
+    // failed on that line from then on.
+    #[test]
+    fn a_damaged_line_is_skipped_and_the_records_around_it_are_read() -> Result<(), String> {
+        let log = Log::new("damaged")?;
+        let mut contents = line(&record(2, "session_stopped", "session_stop", 50))?;
+        contents.extend(std::iter::repeat_n(0_u8, 462));
+        contents.extend(line(&record(1, "session_stopped", "session_stop", 100))?);
+        contents.extend_from_slice(b"{\"session_id\":\"s9-1\",\"state\":\"session_stopped\"}\n");
+        contents.extend(line(&record(1, "session_expired", "idle_timeout", 200))?);
+        std::fs::write(&log.0, &contents).map_err(|error| error.to_string())?;
+
+        let lookup =
+            lifecycle_records_from_path(&log.0, "s9-1", true).map_err(|error| error.to_string())?;
+        let found = lookup
+            .record
+            .as_ref()
+            .ok_or("the session's record is read")?;
+        assert_eq!(found.finished_at_unix_seconds, 200);
+        assert_eq!(found.state, "session_expired");
+        assert_eq!(lookup.unreadable_count, 2);
+        assert_eq!(lookup.unreadable[0].line, 2);
+        assert!(
+            lookup.unreadable[0].salvaged,
+            "the record after the NULs is read"
+        );
+        assert_eq!(lookup.unreadable[1].line, 3);
+        assert!(!lookup.unreadable[1].salvaged);
+        assert_eq!(lookup.oldest_end_unix_seconds, Some(50));
+        let summary = lookup
+            .unreadable_summary()
+            .ok_or("a summary of the skipped lines")?;
+        assert!(summary.starts_with("2 unreadable lines"), "{summary}");
+        assert!(
+            summary.contains("line 2 of session-lifecycle-v2.jsonl"),
+            "{summary}"
+        );
+
+        // The salvaged record alone, when it is the latest one.
+        let only =
+            lifecycle_records_from_path(&log.0, "s9-2", true).map_err(|error| error.to_string())?;
+        assert_eq!(
+            only.record.map(|record| record.finished_at_unix_seconds),
+            Some(50)
+        );
+        Ok(())
+    }
+
+    // A writer killed in the middle of its record left it without its end; the
+    // next record must not be glued to it.
+    #[test]
+    fn a_record_appended_after_a_torn_one_starts_a_line_of_its_own() -> Result<(), String> {
+        let log = Log::new("torn")?;
+        let mut contents = line(&record(1, "session_stopped", "session_stop", 100))?;
+        contents.extend_from_slice(b"{\"session_id\":\"s9-3\",\"server_pid\":9,\"st");
+        std::fs::write(&log.0, &contents).map_err(|error| error.to_string())?;
+
+        let before =
+            lifecycle_records_from_path(&log.0, "s9-1", true).map_err(|error| error.to_string())?;
+        assert!(before.record.is_some(), "the torn tail hides nothing");
+        assert_eq!(before.unreadable_count, 1);
+        assert_eq!(before.unreadable[0].line, 2);
+
+        append_lifecycle_record(&log.0, &record(4, "session_stopped", "session_stop", 300))
+            .map_err(|error| error.to_string())?;
+        let after =
+            lifecycle_records_from_path(&log.0, "s9-4", true).map_err(|error| error.to_string())?;
+        assert_eq!(
+            after.record.map(|record| record.finished_at_unix_seconds),
+            Some(300)
+        );
+        assert_eq!(
+            after.unreadable_count, 1,
+            "only the torn record is unreadable"
+        );
+        let text = std::fs::read(&log.0).map_err(|error| error.to_string())?;
+        assert!(text.ends_with(b"\n"));
+        assert_eq!(text.iter().filter(|byte| **byte == b'\n').count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_complete_record_glued_to_a_torn_one_is_read() -> Result<(), String> {
+        let mut glued = b"{\"session_id\":\"s9-5\",\"serv".to_vec();
+        glued.extend(line(&record(6, "session_stopped", "session_stop", 400))?);
+        glued.pop();
+        let (salvaged, error) = parse_lifecycle_line(&glued, true);
+        assert!(error.is_some());
+        assert_eq!(
+            salvaged.map(|record| record.session_id),
+            Some("s9-6".to_owned())
+        );
+        let (none, error) = parse_lifecycle_line(&[0_u8; 40], true);
+        assert!(none.is_none() && error.is_some());
+        Ok(())
     }
 }

@@ -6914,7 +6914,14 @@ fn unknown_session_from_another_server_reports_recovery_guidance() {
     let message = response["error"]["message"]
         .as_str()
         .expect("error message");
-    assert!(message.contains("server restart"), "{message}");
+    // With no record of the session's end, the owner did not end it itself:
+    // it was killed or crashed, not restarted (#1012, #1013).
+    assert!(
+        message.contains(&format!(
+            "Process {session_server_pid} left no record of how the session ended"
+        )),
+        "{message}"
+    );
     assert!(
         message.contains("session_start without session_id"),
         "{message}"
@@ -7497,36 +7504,54 @@ fn prior_manual_stop_and_ttl_expiry_report_terminal_session_status() {
     std::fs::remove_dir_all(state_home).expect("remove private lifecycle state");
 }
 
-#[test]
-fn malformed_session_lifecycle_record_is_an_error() {
+/// A private `XDG_STATE_HOME` for one lifecycle-log case, and its log directory.
+fn private_lifecycle_state(name: &str) -> (PathBuf, PathBuf) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock")
         .as_nanos();
-    let state_home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("kwin-mcp-malformed-state-{nonce}"));
+    let state_home =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("kwin-mcp-{name}-state-{nonce}"));
     let log_dir = state_home.join("kwin-mcp");
     std::fs::create_dir_all(&log_dir).expect("create private lifecycle state");
-    let state_home = state_home.to_string_lossy().into_owned();
-    let extra_env = [("XDG_STATE_HOME", state_home.as_str())];
-    let mut client = RpcClient::start_with_env(&extra_env);
+    (state_home, log_dir)
+}
+
+// #1014: a line of the log that holds no record (here NUL bytes an unclean
+// reboot left in front of the next record, a record without its fields, and
+// a record a killed writer never finished) used to fail every lookup with
+// "malformed session-lifecycle record". The lines are skipped and named, and
+// the session's own record still answers.
+#[test]
+fn a_damaged_lifecycle_line_does_not_hide_the_session_record() {
+    let (state_home, log_dir) = private_lifecycle_state("damaged");
+    let state = state_home.to_string_lossy().into_owned();
+    let mut client = RpcClient::start_with_env(&[("XDG_STATE_HOME", state.as_str())]);
     initialize(&mut client);
 
     let server_pid = client.child.id();
     let session_server_pid = u32::MAX;
     let session_id = format!("s{session_server_pid}-1");
-    let malformed = format!(
-        "{}\n",
-        json!({
-            "session_id": session_id,
-            "state": "shutdown_cleanup_finished",
-            "reason": "server_shutdown",
-            "finished_at_unix_seconds": 1,
-            "workdir_cleanup": "removed",
-        })
+    let stopped = json!({
+        "session_id": session_id,
+        "server_pid": session_server_pid,
+        "state": "session_stopped",
+        "reason": "session_stop",
+        "finished_at_unix_seconds": 100,
+        "workdir_cleanup": "removed",
+    });
+    let mut log = vec![0_u8; 462];
+    log.extend_from_slice(format!("{stopped}\n").as_bytes());
+    log.extend_from_slice(
+        format!(
+            "{}\n",
+            json!({"session_id": session_id, "state": "shutdown_cleanup_finished"})
+        )
+        .as_bytes(),
     );
-    std::fs::write(log_dir.join("session-lifecycle.jsonl"), malformed)
-        .expect("write malformed lifecycle record");
+    log.extend_from_slice(br#"{"session_id":"s4294967295-2","server_pid":42949"#);
+    std::fs::write(log_dir.join("session-lifecycle-v2.jsonl"), log)
+        .expect("write the damaged lifecycle log");
 
     let response = call_tool(
         &mut client,
@@ -7534,22 +7559,82 @@ fn malformed_session_lifecycle_record_is_an_error() {
         "window_list",
         json!({"session_id":session_id}),
     );
-    assert_eq!(response["error"]["code"], -32603, "{response}");
+    let data = &response["error"]["data"];
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(data["reason"], "different_server_process", "{response}");
+    assert_eq!(data["session_status"], "stopped", "{response}");
+    assert_eq!(data["session_stopped_at_unix_seconds"], 100, "{response}");
+    assert_eq!(data["lifecycle_log_unreadable_lines"], 3, "{response}");
+    assert_eq!(data["lifecycle_log_unreadable"][0]["line"], 1, "{response}");
     assert_eq!(
-        response["error"]["data"]["reason"], "malformed_session_lifecycle_record",
+        data["lifecycle_log_unreadable"][0]["salvaged"], true,
         "{response}"
     );
-    assert_eq!(
-        response["error"]["data"]["unknown_session_error"]["reason"], "different_server_process",
-        "{response}"
-    );
+    let message = response["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        response["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("malformed session-lifecycle record")),
-        "{response}"
+        message.contains("3 unreadable lines of the session-lifecycle log were skipped")
+            && message.contains("Session status is stopped")
+            && !message.contains("malformed session-lifecycle record"),
+        "{message}"
     );
     assert!(direct_children(server_pid).is_empty());
+    client.stop_process();
+    std::fs::remove_dir_all(state_home).expect("remove private lifecycle state");
+}
+
+// #1012, #1013: a server that is killed with SIGKILL records nothing, and the
+// next server named the old one's exit as an ordinary restart. A session of a
+// gone owner with no record of its end is accounted for as killed or crashed.
+#[test]
+fn an_owner_that_recorded_no_end_is_named_killed_or_crashed() {
+    let (state_home, log_dir) = private_lifecycle_state("unrecorded");
+    let state = state_home.to_string_lossy().into_owned();
+    let mut client = RpcClient::start_with_env(&[("XDG_STATE_HOME", state.as_str())]);
+    initialize(&mut client);
+
+    let session_server_pid = u32::MAX;
+    let other = json!({
+        "session_id": format!("s{session_server_pid}-7"),
+        "server_pid": session_server_pid,
+        "state": "session_stopped",
+        "reason": "session_stop",
+        "finished_at_unix_seconds": 1_700_000_000_u64,
+        "workdir_cleanup": "removed",
+    });
+    std::fs::write(
+        log_dir.join("session-lifecycle-v2.jsonl"),
+        format!("{other}\n"),
+    )
+    .expect("write the lifecycle log");
+
+    let session_id = format!("s{session_server_pid}-1");
+    let response = call_tool(
+        &mut client,
+        2,
+        "window_list",
+        json!({"session_id":session_id}),
+    );
+    let data = &response["error"]["data"];
+    assert_eq!(data["reason"], "different_server_process", "{response}");
+    assert_eq!(
+        data["session_status"], "owned_by_another_process",
+        "{response}"
+    );
+    assert_eq!(data["session_server_running"], false, "{response}");
+    assert_eq!(data["previous_server_end"], "no_record", "{response}");
+    assert!(
+        data["lifecycle_log_unreadable_lines"].is_null(),
+        "{response}"
+    );
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&format!(
+            "Process {session_server_pid} left no record of how the session ended"
+        )) && message.contains("killed with SIGKILL")
+            && message.contains("unless the session ended before Unix time 1700000000")
+            && message.contains("Call session_start without session_id"),
+        "{message}"
+    );
     client.stop_process();
     std::fs::remove_dir_all(state_home).expect("remove private lifecycle state");
 }
