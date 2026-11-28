@@ -448,10 +448,17 @@ fn a_session_ends_with_its_killed_owner_and_a_later_call_names_the_owner() {
         data["previous_server_cleanup"], "not_confirmed_from_current_process",
         "{unknown}"
     );
+    // #1012, #1013: the kill is named as such, not as an ordinary restart.
+    assert_eq!(data["previous_server_end"], "no_record", "{unknown}");
     let message = error["message"].as_str().expect("error message");
     assert!(
         message.contains(&format!("process {owner_pid}, which is no longer running"))
             && message.contains("its sessions ended with it")
+            && message.contains(&format!(
+                "Process {owner_pid} left no record of how the session ended"
+            ))
+            && message.contains("killed with SIGKILL")
+            && !message.contains("what a server restart looks like")
             && message
                 .contains("Call session_start without session_id and relaunch your applications"),
         "{message}"

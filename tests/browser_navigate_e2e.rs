@@ -31,6 +31,22 @@ const SLOW_PAGE: Duration = Duration::from_secs(3);
 /// queries, as on a shop's result page (#957).
 const LINKS: &str = "<a href='/item?id=7&track=aaaa#photo'><img alt=''></a><a href='/item?id=7&track=bbbb'>Item seven</a><a href='/other?ref=x'>Other</a>";
 
+/// How long `/busy` holds its script thread while it loads (#1015).
+const BUSY_FOR: Duration = Duration::from_secs(45);
+
+/// A page whose own script keeps its thread busy while it loads.
+fn busy_page() -> String {
+    format!(
+        "<script>const start=Date.now();while(Date.now()-start<{});</script>",
+        BUSY_FOR.as_millis()
+    )
+}
+
+/// A page that registers `/sw.js` and says so in its title once the worker
+/// is ready (#1016).
+const REGISTERS_WORKER: &str = "<script>navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{document.title='registered'}).catch(error=>{document.title='not registered: '+error})</script>";
+const WORKER: &str = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('fetch',()=>{});";
+
 /// A results page that has its results in the DOM and shows them only 4 s
 /// after load, as a search page that reveals them late does (#978).
 fn late_results() -> String {
@@ -115,6 +131,17 @@ impl Fixture {
             "/trap" => ("200 OK", "Content-Type: text/html\r\n", page(TRAP)),
             "/stall" => ("200 OK", "Content-Type: text/html\r\n", page(STALL)),
             "/links" => ("200 OK", "Content-Type: text/html\r\n", page(LINKS)),
+            "/busy" => ("200 OK", "Content-Type: text/html\r\n", page(&busy_page())),
+            "/sw" => (
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                page(REGISTERS_WORKER),
+            ),
+            "/sw.js" => (
+                "200 OK",
+                "Content-Type: text/javascript\r\n",
+                WORKER.to_owned(),
+            ),
             "/late" => (
                 "200 OK",
                 "Content-Type: text/html\r\n",
@@ -185,8 +212,16 @@ impl Wire {
     /// it re-executes when the copy changes, as every install makes it do, and
     /// logs to `server.log` in its HOME.
     fn start_with(name: &str, reloadable: bool) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("kwin-mcp-navigate-{name}-{}", std::process::id()));
+        Self::start_with_env(name, reloadable, &[])
+    }
+
+    /// The private HOME of the server `name`, which a test may fill first.
+    fn home_for(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("kwin-mcp-navigate-{name}-{}", std::process::id()))
+    }
+
+    fn start_with_env(name: &str, reloadable: bool, environment: &[(&str, &str)]) -> Self {
+        let home = Self::home_for(name);
         std::fs::create_dir_all(home.join(".cache")).expect("create private HOME");
         let mut binary = PathBuf::from(
             std::env::var("KWIN_MCP_E2E_SERVER")
@@ -204,6 +239,12 @@ impl Wire {
                 .env("KWIN_MCP_BINARY", &binary)
                 .stderr(std::fs::File::create(home.join("server.log")).expect("server log"));
         }
+        command.envs(environment.iter().copied());
+        // A browser on its default data directory must find it in the private
+        // HOME, not where the caller's environment points.
+        command
+            .env_remove("CHROME_CONFIG_HOME")
+            .env_remove("XDG_CONFIG_HOME");
         let mut child = command
             .args(["--autoclean", "--no-viewer"])
             .env("HOME", &home)
@@ -451,7 +492,17 @@ fn navigate_while_another_window_takes_focus(
 /// which lets branded Chrome expose CDP, or with the default profile, which does
 /// not. Returns the id of the browser window.
 fn browser(name: &str, fixture: &Fixture, cdp: bool) -> (Wire, String) {
-    let mut wire = Wire::start(name);
+    browser_with(name, fixture, cdp, &[])
+}
+
+/// [`browser`] with extra environment for the server.
+fn browser_with(
+    name: &str,
+    fixture: &Fixture,
+    cdp: bool,
+    environment: &[(&str, &str)],
+) -> (Wire, String) {
+    let mut wire = Wire::start_with_env(name, false, environment);
     let profile = if cdp {
         format!(
             "--user-data-dir={} ",
@@ -863,4 +914,138 @@ fn with_cdp_the_tab_is_navigated_directly_and_read_back() {
 
     let invalid = wire.navigate("two words");
     failed(&invalid, "invalid_url", false);
+}
+
+#[test]
+#[ignore = "requires a debug build of kwin-mcp, KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn a_kept_connection_that_no_longer_reaches_the_tab_is_replaced() {
+    // #1015: browser_eval answered page_unresponsive for a page that showed and
+    // navigated normally, again 30 s later, because the connection kwin-mcp
+    // kept still answered the browser's own requests. The hook makes the next
+    // page call on the kept connection go unanswered.
+    let fixture = Fixture::start();
+    let (mut wire, _) = browser_with(
+        "1015-stall",
+        &fixture,
+        true,
+        &[("KWIN_MCP_TEST_STALL_KEPT_CDP", "1")],
+    );
+    let started = Instant::now();
+    let stalled = wire.tool("browser_eval", json!({"expression":"6*7"}));
+    let data = &stalled["error"]["data"];
+    assert_eq!(data["reason"], "page_unresponsive", "{stalled}");
+    assert_eq!(data["connection_replaced"], true, "{stalled}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(10),
+        "the stall was not waited out: {stalled}"
+    );
+    // The next call reaches the page on the connection that replaced it.
+    let answered = wire.tool("browser_eval", json!({"expression":"6*7"}));
+    assert!(answered["error"].is_null(), "{answered}");
+    assert_eq!(
+        answered["result"]["structuredContent"]["content"], "42",
+        "{answered}"
+    );
+    wire.keep("1015-connection-replaced");
+}
+
+#[test]
+#[ignore = "requires a debug build of kwin-mcp, KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn browser_read_reads_again_on_a_connection_that_reaches_the_tab() {
+    // #1015: reading has no effects, so a read whose kept connection stalled
+    // is made again on the new one and answers in the same call.
+    let fixture = Fixture::start();
+    let (mut wire, _) = browser_with(
+        "1015-read",
+        &fixture,
+        true,
+        &[("KWIN_MCP_TEST_STALL_KEPT_CDP", "1")],
+    );
+    let text = wire.read(json!({}));
+    assert!(text.contains("fixture/alpha"), "{text}");
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn a_page_that_holds_its_script_thread_is_named_as_such() {
+    // #1015: the other way a page gives no value. Navigation says the landed
+    // page does not run script, browser_eval says the page itself is held and
+    // keeps the connection, and evaluation answers once the page is free.
+    let fixture = Fixture::start();
+    let (mut wire, _) = browser("1015-busy", &fixture, true);
+    let held_from = Instant::now();
+    let busy = wire.navigate(&fixture.url("/busy"));
+    let content = landed(&busy, &fixture.url("/busy"), "cdp");
+    assert_eq!(content["script_ready"], false, "{busy}");
+    let held = wire.tool("browser_eval", json!({"expression":"document.title"}));
+    let data = &held["error"]["data"];
+    assert_eq!(data["reason"], "page_unresponsive", "{held}");
+    assert_eq!(data["connection_replaced"], false, "{held}");
+    assert!(
+        held_from.elapsed() < BUSY_FOR,
+        "the page was free before it was asked: {held}"
+    );
+    thread::sleep(BUSY_FOR.saturating_sub(held_from.elapsed()) + Duration::from_secs(2));
+    let free = wire.tool("browser_eval", json!({"expression":"document.title"}));
+    assert!(free["error"].is_null(), "{free}");
+    assert_eq!(
+        free["result"]["structuredContent"]["content"], "fixture/busy",
+        "{free}"
+    );
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn the_session_browser_keeps_its_service_workers_in_a_store_of_its_own() {
+    // #1016: through the HOME overlay a profile's service worker store was the
+    // host's live directory: sessions ran the workers the host had left and
+    // shared its version and resource IDs while the host used the profile.
+    let fixture = Fixture::start();
+    let name = "1016";
+    let host_store = Wire::home_for(name).join(".config/google-chrome/Default/Service Worker");
+    std::fs::create_dir_all(host_store.join("Database")).expect("create the host store");
+    std::fs::write(host_store.join("Database/host-marker"), "host").expect("mark the host store");
+    let mut wire = Wire::start(name);
+    wire.launch(format!("google-chrome-stable {}", fixture.url("/sw")));
+    wire.window_titled("registered");
+    fixture.wait_for("/sw.js");
+
+    let listing = wire.workdir.join("service-worker-store.txt");
+    wire.launch(format!(
+        "sh -c 'ls -A \"$HOME/.config/google-chrome/Default/Service Worker\" \"$HOME/.config/google-chrome/Default/Service Worker/Database\" > {}'",
+        listing.display()
+    ));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let seen = loop {
+        let seen = std::fs::read_to_string(&listing).unwrap_or_default();
+        if !seen.is_empty() || Instant::now() >= deadline {
+            break seen;
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    assert!(
+        !seen.contains("host-marker"),
+        "the session saw the host's store: {seen}"
+    );
+    assert!(
+        seen.contains("ScriptCache"),
+        "the session's own store has no worker script: {seen}"
+    );
+    let host: Vec<String> = std::fs::read_dir(&host_store)
+        .expect("list the host store")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(host, ["Database"], "the session wrote into the host store");
+    let host_database: Vec<String> = std::fs::read_dir(host_store.join("Database"))
+        .expect("list the host database")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        host_database,
+        ["host-marker"],
+        "the session wrote into the host database"
+    );
+    wire.keep("1016-registered-in-the-session-store");
 }
