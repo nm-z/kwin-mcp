@@ -6037,6 +6037,60 @@ fn prepare_page_storage(
 /// The directory in a session's disk twin that holds its page storage layers.
 const PAGE_STORAGE_DIR: &str = "page-storage";
 
+/// A Chromium profile's service worker store: registrations (`Database`),
+/// worker scripts (`ScriptCache`) and the Cache API (`CacheStorage`).
+const SERVICE_WORKER_STORE: &str = "Service Worker";
+
+/// The directory in a session's disk twin that holds the profiles' own
+/// service worker stores.
+const SERVICE_WORKER_DIR: &str = "service-workers";
+
+/// Give every browser profile that has a service worker store one of its own
+/// in the session, empty and on the session's disk (#1016). Through the HOME
+/// overlay the store would be the host's live directory: every session would
+/// start from the workers the host browser left behind, however old, and
+/// lose its own updates at the end, and the host browser, using the profile
+/// meanwhile, allocates the same registration, version and resource IDs from
+/// the same counters for other scripts. Sites register their current workers
+/// on first load, as they do in a profile that has none.
+fn prepare_service_worker_stores(
+    plan: &mut OverlayPlan,
+    target: &Path,
+    disk: &Path,
+) -> anyhow::Result<usize> {
+    let root = disk.join(SERVICE_WORKER_DIR);
+    let mut stores = 0;
+    for config in BROWSER_CONFIG_DIRS {
+        let Ok(profiles) = std::fs::read_dir(target.join(config)) else {
+            continue;
+        };
+        for profile in profiles.flatten() {
+            let store = profile.path().join(SERVICE_WORKER_STORE);
+            if !std::fs::symlink_metadata(&store).is_ok_and(|metadata| metadata.is_dir()) {
+                continue;
+            }
+            let layers = root.join(stores.to_string());
+            let (lower, upper, work) = (
+                layers.join("lower"),
+                layers.join("upper"),
+                layers.join("work"),
+            );
+            for directory in [&lower, &upper, &work] {
+                std::fs::create_dir_all(directory)
+                    .map_err(|error| anyhow::anyhow!("create {}: {error}", directory.display()))?;
+            }
+            plan.overlays.push(OverlayMount {
+                lower,
+                upper,
+                work,
+                destination: store,
+            });
+            stores += 1;
+        }
+    }
+    Ok(stores)
+}
+
 /// Host state session_start reads before it spawns the sandbox.
 struct HostView {
     overlay_plan: OverlayPlan,
@@ -6231,6 +6285,9 @@ fn prepare_host_view(
     )?;
     service.host_step("copying browser page storage")?;
     prepare_page_storage(&mut overlay_plan, target, &disk, &mut cookie_errors)?;
+    service.host_step("giving browser profiles their own service worker stores")?;
+    let stores = prepare_service_worker_stores(&mut overlay_plan, target, &disk)?;
+    eprintln!("session_start: {stores} browser profile(s) get a service worker store of their own");
     let marked = mark_browser_exits_clean(&overlay_plan, target, service)?;
     hide_browser_sessions(&mut overlay_plan, target, service)?;
     eprintln!("session_start: marked {marked} browser profile(s) clean");
@@ -14516,6 +14573,50 @@ impl CdpSlot {
         self.set(Some(link.clone()));
         Ok((link, targets))
     }
+
+    /// After tab `target` gave no answer in time: whether a new connection to
+    /// the browser on `port` runs script in it. `answering` only asks the kept
+    /// connection for the browser's targets, which the browser process
+    /// answers itself, so a connection whose requests to the tab no longer come
+    /// back stays in place for every later call (#1015). When the new one runs
+    /// the tab's script, it replaces the kept one.
+    async fn replace_stalled(
+        &self,
+        port: u16,
+        target: chromiumoxide::cdp::browser_protocol::target::TargetId,
+    ) -> PageStall {
+        let _dialing = self.dialing.lock().await;
+        let Ok(link) = cdp_dial(port).await else {
+            return PageStall::Page;
+        };
+        let Ok(Ok(page)) =
+            tokio::time::timeout(CDP_STEP_TIMEOUT, link.browser.get_page(target)).await
+        else {
+            return PageStall::Page;
+        };
+        if !page_runs_script(&page).await {
+            return PageStall::Page;
+        }
+        eprintln!(
+            "cdp: the kept connection on port {port} stopped answering the tab while a new one runs its script; the new one replaces it"
+        );
+        self.set(Some(link));
+        PageStall::Connection(page)
+    }
+}
+
+/// One-shot test hook: the next page call on the kept connection gets no
+/// answer, as when that connection's requests to the tab stop coming back.
+#[cfg(debug_assertions)]
+fn take_injected_cdp_stall() -> bool {
+    static INJECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    std::env::var_os("KWIN_MCP_TEST_STALL_KEPT_CDP").is_some()
+        && !INJECTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(debug_assertions))]
+fn take_injected_cdp_stall() -> bool {
+    false
 }
 
 async fn isolated_context(
@@ -14539,6 +14640,41 @@ async fn isolated_context(
         .map_err(|error| error.to_string())?
         .result
         .execution_context_id)
+}
+
+/// Whether a tab runs a one-line script the way browser_eval runs one, in a
+/// world of its own and in REPL mode with the promise awaited, within
+/// `CDP_STEP_TIMEOUT`.
+async fn page_runs_script(page: &chromiumoxide::Page) -> bool {
+    use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+    tokio::time::timeout(CDP_STEP_TIMEOUT, async {
+        let context = isolated_context(page, PAGE_EVAL_WORLD).await.ok()?;
+        let probe = EvaluateParams::builder()
+            .expression("1")
+            .context_id(context)
+            .return_by_value(true)
+            .await_promise(true)
+            .repl_mode(true)
+            .build()
+            .ok()?;
+        let reply = page.execute(probe).await.ok()?;
+        Some(reply.result.result.value == Some(serde_json::json!(1)))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Why a tab gave no answer within a call's budget.
+enum PageStall {
+    /// A new connection to the same tab runs script at once, so the kept
+    /// connection was the part that stalled. The new one has replaced it;
+    /// this is the tab on it.
+    Connection(chromiumoxide::Page),
+    /// A new connection gets no answer either: the page's own script thread
+    /// is busy or held, by a JavaScript dialog or a paused debugger for one.
+    Page,
 }
 
 /// The committed entry of a tab, from the browser process: it answers while the
@@ -20382,6 +20518,18 @@ impl KwinMcp {
     /// The tab the active window shows, when that window is a Chromium-family
     /// browser the session's CDP connection reaches. A refusal starts with
     /// `prefix` and carries its reason.
+    /// `CdpSlot::replace_stalled` for the session's browser, after `page`
+    /// gave no answer in time.
+    async fn page_stall(&self, page: &chromiumoxide::Page) -> PageStall {
+        let Ok((cdp, port)) = self
+            .with_session(|s| Ok((s.cdp.clone(), s.cdp_forward_port)))
+            .await
+        else {
+            return PageStall::Page;
+        };
+        cdp.replace_stalled(port, page.target_id().clone()).await
+    }
+
     async fn active_browser_page(&self, prefix: &str) -> Result<chromiumoxide::Page, McpError> {
         let refuse = |reason: &str, detail: String| {
             McpError::invalid_params(
@@ -21188,24 +21336,46 @@ impl KwinMcp {
             "bare": strip_query, "dedupe": dedupe,
         });
         let script = format!("{}({arguments})", include_str!("page_read.js").trim_end());
-        let evaluated =
-            tokio::time::timeout(PAGE_READ_TIMEOUT, read_in_isolated_world(&page, script))
-                .await
-                .map_err(|_| {
-                    refuse(
-                        "page_unresponsive",
-                        format!(
-                            "the page did not hand over its content within {} seconds",
-                            PAGE_READ_TIMEOUT.as_secs()
-                        ),
-                    )
-                })?
-                .map_err(|error| {
-                    refuse(
-                        "cdp_failed",
-                        format!("the page could not be read ({error})"),
-                    )
-                })?;
+        let unresponsive = |detail: &str| {
+            refuse(
+                "page_unresponsive",
+                format!(
+                    "the page did not hand over its content within {} seconds{detail}",
+                    PAGE_READ_TIMEOUT.as_secs()
+                ),
+            )
+        };
+        let stalled = take_injected_cdp_stall();
+        let first = tokio::time::timeout(PAGE_READ_TIMEOUT, async {
+            if stalled {
+                std::future::pending::<()>().await;
+            }
+            read_in_isolated_world(&page, script.clone()).await
+        })
+        .await;
+        let evaluated = match first {
+            Ok(read) => read,
+            // Reading has no effects, so it runs again on a connection that
+            // reaches the tab.
+            Err(_) => match self.page_stall(&page).await {
+                PageStall::Connection(fresh) => {
+                    tokio::time::timeout(PAGE_READ_TIMEOUT, read_in_isolated_world(&fresh, script))
+                        .await
+                        .map_err(|_| unresponsive(", also on a new connection"))?
+                }
+                PageStall::Page => {
+                    return Err(unresponsive(
+                        ", and a new connection to the same tab got no answer to a one-line script either: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger",
+                    ));
+                }
+            },
+        }
+        .map_err(|error| {
+            refuse(
+                "cdp_failed",
+                format!("the page could not be read ({error})"),
+            )
+        })?;
         let read: serde_json::Value = evaluated
             .value()
             .and_then(serde_json::Value::as_str)
@@ -21254,7 +21424,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "browser_eval",
-        description = "Run JavaScript in the page of the active tab of the focused Chromium-family browser window through CDP and return its value, to turn a long page into compact rows: [...document.querySelectorAll('[data-listingid]')].map(card => card.dataset.listingid + '\\t' + card.querySelector('h3')?.innerText).join('\\n'). The code runs as a script in a world of its own, which sees the page's DOM but not its scripts' variables, and which the page's scripts do not see; the value of its last statement is returned, top-level await works, and a promise is awaited. A string comes back as it is, anything else as JSON (a DOM node has none: return its text or attributes). In that world document.cookie reads empty, Web Storage, IndexedDB and Cache Storage are absent, and a password field's value reads empty. One call returns at most max_chars characters (1 to 30000, the default) from offset; the result has url, title, type (of the value), offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same expression, which runs again. Needs CDP like browser_read and refuses for its reasons (cdp_unavailable, cdp_unresponsive, not_a_browser, tab_not_found, internal_page); also exception (the code threw; its message is given) and page_unresponsive (no value within 10 s)."
+        description = "Run JavaScript in the page of the active tab of the focused Chromium-family browser window through CDP and return its value, to turn a long page into compact rows: [...document.querySelectorAll('[data-listingid]')].map(card => card.dataset.listingid + '\\t' + card.querySelector('h3')?.innerText).join('\\n'). The code runs as a script in a world of its own, which sees the page's DOM but not its scripts' variables, and which the page's scripts do not see; the value of its last statement is returned, top-level await works, and a promise is awaited. A string comes back as it is, anything else as JSON (a DOM node has none: return its text or attributes). In that world document.cookie reads empty, Web Storage, IndexedDB and Cache Storage are absent, and a password field's value reads empty. One call returns at most max_chars characters (1 to 30000, the default) from offset; the result has url, title, type (of the value), offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same expression, which runs again. Needs CDP like browser_read and refuses for its reasons (cdp_unavailable, cdp_unresponsive, not_a_browser, tab_not_found, internal_page); also exception (the code threw; its message is given) and page_unresponsive (no value within 10 s; connection_replaced=true when kwin-mcp's own connection to the tab had stalled and a new one took its place, so the next call reaches the page, false when the page's script thread is busy or held, as by a JavaScript dialog)."
     )]
     async fn browser_eval(
         &self,
@@ -21298,7 +21468,11 @@ impl KwinMcp {
         // A world of its own for each call: nothing one call declares is in
         // the next one's way, and the page's scripts see none of it.
         let failed = |error: &dyn std::fmt::Display| error.to_string();
+        let stalled = take_injected_cdp_stall();
         let evaluated = tokio::time::timeout(PAGE_READ_TIMEOUT, async {
+            if stalled {
+                std::future::pending::<()>().await;
+            }
             let context = isolated_context(&page, PAGE_EVAL_WORLD).await?;
             let guard = EvaluateParams::builder()
                 .expression(include_str!("page_eval_guard.js"))
@@ -21318,17 +21492,33 @@ impl KwinMcp {
                 .map(|reply| reply.result)
                 .map_err(|error| failed(&error))
         })
-        .await
-        .map_err(|_| {
-            refuse(
-                "page_unresponsive",
-                format!(
-                    "the page gave no value within {} seconds",
-                    PAGE_READ_TIMEOUT.as_secs()
-                ),
-            )
-        })?
-        .map_err(|error| refuse("cdp_failed", format!("the page could not run it ({error})")))?;
+        .await;
+        let evaluated = match evaluated {
+            Ok(evaluated) => evaluated.map_err(|error| {
+                refuse("cdp_failed", format!("the page could not run it ({error})"))
+            })?,
+            // The expression is not run again: it may have run, with its effects.
+            Err(_) => {
+                let replaced = matches!(self.page_stall(&page).await, PageStall::Connection(_));
+                let seconds = PAGE_READ_TIMEOUT.as_secs();
+                let detail = if replaced {
+                    format!(
+                        "the page gave no value within {seconds} seconds on the connection kwin-mcp kept to the browser, while a new connection to the same tab ran a one-line script at once. The new connection has replaced the kept one, so the next call reaches the page; whether this expression ran is unknown, so check its effect before calling browser_eval again"
+                    )
+                } else {
+                    format!(
+                        "the page gave no value within {seconds} seconds, and a new connection to the same tab got no answer to a one-line script either: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger"
+                    )
+                };
+                return Err(McpError::invalid_params(
+                    format!("Nothing was evaluated: {detail}."),
+                    Some(serde_json::json!({
+                        "reason": "page_unresponsive",
+                        "connection_replaced": replaced,
+                    })),
+                ));
+            }
+        };
         if let Some(exception) = &evaluated.exception_details {
             let message = exception
                 .exception
@@ -21365,7 +21555,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "browser_navigate",
-        description = "Open a URL in the active tab of the focused Chromium-family browser window and verify where the tab landed. With CDP (launch_app reported cdp_port) the tab is navigated directly: no keys are sent, the clipboard is untouched, and the page gets keyboard focus. Some bot-protected sites answer such navigations with an error page and typed ones with the page. With method=address_bar, or without CDP, the address bar is focused through accessibility (ctrl+l as fallback, so a page that delays or consumes the shortcut cannot swallow the address), the URL is typed, or pasted when longer than 128 characters (the session clipboard is restored), inline completion is removed with Delete, and Return is pressed only after the bar's text equals the URL. Success means the tab reached the address or the page that address redirected to: title, url, method, and redirected=true with requested_url after a redirect; loading=true if the page still loads; window_active=false if another window took focus meanwhile. Anything else is an error whose reason says what happened: download (the tab keeps its page), load_failed (Chrome's error page; the net error with CDP), not_navigated, pending, tab_changed (another tab was selected before the page could be read), searched, unverified, address_bar_unavailable, address_bar_not_focused, address_not_entered (Return was not pressed), url_too_long_for_address_bar. navigation_submitted tells whether the browser was asked to open the address. A URL without a scheme is opened as http:// (Chrome upgrades to https where the site answers there), so a bare host or IP is never searched for; a leading / is a file path. url is printable ASCII without spaces, at most 2097152 characters with CDP (Chrome's own limit) and 512000 without."
+        description = "Open a URL in the active tab of the focused Chromium-family browser window and verify where the tab landed. With CDP (launch_app reported cdp_port) the tab is navigated directly: no keys are sent, the clipboard is untouched, and the page gets keyboard focus. Some bot-protected sites answer such navigations with an error page and typed ones with the page. With method=address_bar, or without CDP, the address bar is focused through accessibility (ctrl+l as fallback, so a page that delays or consumes the shortcut cannot swallow the address), the URL is typed, or pasted when longer than 128 characters (the session clipboard is restored), inline completion is removed with Delete, and Return is pressed only after the bar's text equals the URL. Success means the tab reached the address or the page that address redirected to: title, url, method, and redirected=true with requested_url after a redirect; loading=true if the page still loads; script_ready=false (CDP) if the page does not run script yet; window_active=false if another window took focus meanwhile. Anything else is an error whose reason says what happened: download (the tab keeps its page), load_failed (Chrome's error page; the net error with CDP), not_navigated, pending, tab_changed (another tab was selected before the page could be read), searched, unverified, address_bar_unavailable, address_bar_not_focused, address_not_entered (Return was not pressed), url_too_long_for_address_bar. navigation_submitted tells whether the browser was asked to open the address. A URL without a scheme is opened as http:// (Chrome upgrades to https where the site answers there), so a bare host or IP is never searched for; a leading / is a file path. url is printable ASCII without spaces, at most 2097152 characters with CDP (Chrome's own limit) and 512000 without."
     )]
     async fn browser_navigate(
         &self,
@@ -21572,11 +21762,24 @@ impl KwinMcp {
                 }
                 let loaded = cdp_loaded(&page).await;
                 let (landed, entry_title) = cdp_entry(&page).await.unwrap_or((tab_url, tab_title));
+                // A landed web page has to run script the way browser_eval runs
+                // it; a kept connection that no longer reaches the tab is
+                // replaced here, before the next call needs it (#1015). The
+                // browser's own pages run none of kwin-mcp's script anyway.
+                let script_ready = BROWSER_OWN_PAGES
+                    .iter()
+                    .any(|scheme| landed.starts_with(scheme))
+                    || page_runs_script(&page).await
+                    || matches!(self.page_stall(&page).await, PageStall::Connection(_));
                 let (title, window_active) = window_caption(&conn, &unique, &runtime, &active.id)
                     .await
                     .unwrap_or((entry_title, true));
-                let (text, data) =
+                let (mut text, mut data) =
                     navigation_result("cdp", &title, &target, &landed, !loaded, window_active);
+                if !script_ready {
+                    data["script_ready"] = serde_json::json!(false);
+                    text.push_str(". The page does not run script yet, on kwin-mcp's connection or on a new one: its script thread is busy or held (a JavaScript dialog shows in a screenshot), so browser_eval and browser_read wait for it");
+                }
                 return Ok(structured_result(&peer, text, data).await);
             }
         };

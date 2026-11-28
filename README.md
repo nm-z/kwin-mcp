@@ -999,6 +999,14 @@ system than the profile) keep working as before without continuity, and the
 reason is reported in `cookie_errors`. Remove a profile's directory under
 `page-storage` to discard what sessions saved for it.
 
+Service workers are not carried. Each profile's `Service Worker` store
+(registrations, worker scripts, Cache API) starts empty in every session, on the
+session's disk, the way the HTTP cache does, and ends with the session; sites
+register their current workers on first load (#1016). Through the HOME overlay
+the store was the host's live directory, so sessions ran whatever workers the host
+browser had last stored, however old, and shared IDs with a host browser using
+the same profile at the same time.
+
 
 Point your MCP client at `target/release/kwin-mcp`. One server process owns its isolated desktops. Every `session_start` creates a new desktop and returns its ID; this tool does not accept `session_id`. Use only IDs returned by your own `session_start` calls. Pass that ID to later calls; omitting it is permitted only when one session exists. `session_list` lists live desktops owned by that server. Requests carrying a live session ID owned by another kwin-mcp process running as the same user on the same host are forwarded to that process through a private Unix socket.
 
