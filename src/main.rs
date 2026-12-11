@@ -309,6 +309,7 @@ mod security_keys;
 mod serial_devices;
 mod session_dev;
 mod session_registry;
+mod session_udev;
 mod ui_names;
 use kwin_mcp::remote;
 mod kwin_script {
@@ -16675,7 +16676,7 @@ struct SessionStartParams {
     /// FIDO security keys to show, as USB vendor:product IDs in hex
     /// ("1050:0407"). Omit for every hidraw device udev marks as a FIDO token
     /// that this user may open; [] for none. Other raw HID devices never reach
-    /// a session. A key that re-enumerates stays usable.
+    /// a session. A key plugged in or switched on later works as well.
     security_keys: Option<Vec<String>>,
 }
 
@@ -18542,6 +18543,7 @@ impl KwinMcp {
         // The FIDO security keys selected, and no other raw HID device (#1025).
         let keys = security_keys::host_keys(&key_selection);
         cmd.args(security_keys::bwrap_args(&keys));
+        cmd.args(session_udev::bwrap_args());
         cmd.args([
             "--dev-bind",
             "/dev/uinput",
@@ -24893,6 +24895,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Single-threaded as well: it enters the session's user namespace.
         Some(security_keys::BIND_FLAG) => {
             security_keys::run_binder(argv)?;
+            return Ok(());
+        }
+        // And this one, to send events in the session's network namespace.
+        Some(session_udev::SEND_FLAG) => {
+            session_udev::run_sender(argv)?;
             return Ok(());
         }
         // One orphan sweep, then exit: kwin-mcp-shim runs this on a timer so

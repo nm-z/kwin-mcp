@@ -12,12 +12,12 @@
 //! bwrap binds the devices present when the session starts; `--serial-devices`
 //! and `--serial-bind` keep the session in step after that (see `session_dev`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::session_dev::{self, DeviceSet, HOST_DEV, Node, Show, invalid};
+use crate::session_dev::{self, DeviceSet, HOST_DEV, Node};
 
 /// Server flag: keep a session's serial devices in step with the host's.
 pub const WATCH_FLAG: &str = "--serial-devices";
@@ -227,50 +227,19 @@ fn udev_links(dev: &Path) -> Vec<(String, String)> {
     links
 }
 
-/// The binder's arguments that make the session show `host`: `+NAME` for a
-/// name whose session node is not the host's, `-NAME` for one the session
-/// shows that the host no longer has. A name gone from both is forgotten.
-fn changes(
-    host: &BTreeMap<String, Node>,
-    in_session: &dyn Fn(&str) -> Option<Node>,
-    shown: &mut BTreeSet<String>,
-) -> Vec<String> {
-    let mut changes: Vec<String> = host
-        .iter()
-        .filter(|(name, node)| in_session(name) != Some(**node))
-        .map(|(name, _)| format!("+{name}"))
-        .collect();
-    shown.retain(|name| host.contains_key(name) || in_session(name).is_some());
-    changes.extend(
-        shown
-            .iter()
-            .filter(|name| !host.contains_key(*name))
-            .map(|name| format!("-{name}")),
-    );
-    changes
-}
-
-/// The serial devices a watcher keeps the session showing: the names it
-/// shows.
-struct Serial {
-    shown: BTreeSet<String>,
-}
+/// The host's serial devices and their links, for `session_dev`.
+struct Serial;
 
 impl DeviceSet for Serial {
+    const WATCH_FLAG: &'static str = WATCH_FLAG;
     const BIND_FLAG: &'static str = BIND_FLAG;
 
-    fn changes(&mut self, in_session: &dyn Fn(&str) -> Option<Node>) -> Vec<String> {
-        changes(&host_devices(), in_session, &mut self.shown)
+    fn valid_name(name: &str) -> bool {
+        name == LINKS || valid_name(name)
     }
 
-    fn made(&mut self, done: &BTreeSet<String>) {
-        for change in done {
-            if let Some(name) = change.strip_prefix('+') {
-                self.shown.insert(name.to_owned());
-            } else if let Some(name) = change.strip_prefix('-') {
-                self.shown.remove(name);
-            }
-        }
+    fn host(&self) -> BTreeMap<String, Node> {
+        host_devices()
     }
 }
 
@@ -278,71 +247,30 @@ impl DeviceSet for Serial {
 /// showing the host's serial devices. The NAMEs are the ones bwrap bound.
 pub fn run_watcher(mut arguments: impl Iterator<Item = String>) -> std::io::Result<()> {
     use nix::sys::inotify::AddWatchFlags;
-    let top: u32 = arguments
-        .next()
-        .and_then(|pid| pid.parse().ok())
-        .ok_or_else(|| {
-            invalid(format!(
-                "{WATCH_FLAG} needs the PID of the session's top process"
-            ))
-        })?;
-    let mut set = Serial {
-        shown: arguments
-            .filter(|name| name == LINKS || valid_name(name))
-            .collect(),
-    };
+    let top = session_dev::watcher_pid(WATCH_FLAG, &mut arguments)?;
     let changes = AddWatchFlags::IN_CREATE
         | AddWatchFlags::IN_DELETE
         | AddWatchFlags::IN_MOVED_FROM
         | AddWatchFlags::IN_MOVED_TO;
-    session_dev::watch(WATCH_FLAG, top, &[(HOST_DEV, changes)], SETTLE, &mut set)
+    session_dev::watch(
+        top,
+        &[(HOST_DEV, changes)],
+        SETTLE,
+        arguments.collect(),
+        Serial,
+    )
 }
 
-/// `--serial-bind PID [+NAME|-NAME]...`: show (`+`) or remove (`-`) host serial
-/// devices in the session whose bwrap child is PID, and print each change done.
-pub fn run_binder(mut arguments: impl Iterator<Item = String>) -> std::io::Result<()> {
-    let pid = session_dev::binder_pid(BIND_FLAG, &mut arguments)?;
-    let (mut adds, mut removes) = (Vec::new(), Vec::new());
-    for argument in arguments {
-        let (sign, name) = argument
-            .split_at_checked(1)
-            .ok_or_else(|| invalid(format!("{BIND_FLAG}: empty change")))?;
-        if name != LINKS && !valid_name(name) {
-            return Err(invalid(format!("{BIND_FLAG}: not a device name: {name}")));
-        }
-        match sign {
-            "+" => adds.push(name.to_owned()),
-            "-" => removes.push(name.to_owned()),
-            _ => {
-                return Err(invalid(format!(
-                    "{BIND_FLAG}: {argument} is not +NAME or -NAME"
-                )));
-            }
-        }
-    }
-    // Only the host's serial devices, as they are now.
-    let host = host_devices();
-    let mut shows = Vec::new();
-    for name in adds {
-        match host.get(&name) {
-            Some(node) => shows.push(Show {
-                change: format!("+{name}"),
-                source: name.clone(),
-                links: name == LINKS,
-                name,
-                node: *node,
-            }),
-            None => eprintln!("{BIND_FLAG}: +{name}: the host has no such serial device"),
-        }
-    }
-    session_dev::apply(BIND_FLAG, pid, &removes, shows)
+/// `--serial-bind PID [+NAME|-NAME]...` (`session_dev::run_binder`).
+pub fn run_binder(arguments: impl Iterator<Item = String>) -> std::io::Result<()> {
+    session_dev::run_binder(&Serial, arguments)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Numbers, changes, report_under, scan, serial_drivers, serial_names, valid_name};
+    use super::{Numbers, report_under, scan, serial_drivers, serial_names, valid_name};
     use crate::session_dev::Node;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
     /// /proc/tty/drivers of a host with a USB gadget port loaded.
@@ -478,28 +406,5 @@ unknown              /dev/tty        4 1-63 console
             ])
         );
         Ok(())
-    }
-
-    #[test]
-    fn changes_bind_new_nodes_and_remove_vanished_ones() {
-        let (old, new) = (Node { dev: 9, ino: 1 }, Node { dev: 9, ino: 2 });
-        let session: BTreeMap<&str, Node> =
-            [("ttyACM0", old), ("ttyACM1", old), ("ttyUSB0", old)].into();
-        let host: BTreeMap<String, Node> = [
-            ("ttyACM0".to_owned(), old),
-            // Unplugged and plugged in again: a new inode.
-            ("ttyACM1".to_owned(), new),
-            // Plugged in after the session started.
-            ("ttyACM2".to_owned(), new),
-        ]
-        .into();
-        let mut shown: BTreeSet<String> = ["ttyACM0", "ttyACM1", "ttyUSB0", "ttyS4"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let wanted = changes(&host, &|name| session.get(name).copied(), &mut shown);
-        assert_eq!(wanted, ["+ttyACM1", "+ttyACM2", "-ttyUSB0"]);
-        // Gone from the host and from the session: nothing left to remove.
-        assert!(!shown.contains("ttyS4"));
     }
 }

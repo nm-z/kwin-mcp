@@ -9,8 +9,9 @@
 //! node, reaches the session through a watcher, a host process per session and
 //! device set like the loopback forwarder: it watches the host directories the
 //! set depends on with inotify, compares what the session has at each name
-//! with what the set wants there through /proc/PID/root, where a shown node
-//! has the host's inode, and hands each difference to the set's binder.
+//! with what the host has there through /proc/PID/root, where a shown node has
+//! the host's inode, hands each difference to the set's binder, and then lets
+//! the set tell the session's programs (`session_udev`).
 //!
 //! A binder attaches host nodes in the session's mount namespace, where the
 //! host's /dev cannot be reached and a bind needs its source in the namespace
@@ -26,7 +27,7 @@
 //! user namespace takes a single-threaded process, so the binder is a process of
 //! its own, started before any runtime.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -84,27 +85,74 @@ pub fn invalid(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
 }
 
-/// The session process PID a binder takes: its first argument.
-pub fn binder_pid(
+/// The PID a process mode takes as its first argument; `what` says whose.
+fn pid_argument(
     flag: &str,
+    what: &str,
     arguments: &mut impl Iterator<Item = String>,
 ) -> std::io::Result<u32> {
     arguments
         .next()
         .and_then(|pid| pid.parse().ok())
-        .ok_or_else(|| invalid(format!("{flag} needs the PID of bwrap's child")))
+        .ok_or_else(|| invalid(format!("{flag} needs the PID of {what}")))
+}
+
+/// A watcher's first argument.
+pub fn watcher_pid(
+    flag: &str,
+    arguments: &mut impl Iterator<Item = String>,
+) -> std::io::Result<u32> {
+    pid_argument(flag, "the session's top process", arguments)
+}
+
+/// The first argument of a process that enters the session.
+pub fn binder_pid(
+    flag: &str,
+    arguments: &mut impl Iterator<Item = String>,
+) -> std::io::Result<u32> {
+    pid_argument(flag, "bwrap's child", arguments)
 }
 
 /// A device set a watcher keeps the session showing.
 pub trait DeviceSet {
-    /// The set's binder.
+    /// The set's watcher: `FLAG TOP_PID ...`.
+    const WATCH_FLAG: &'static str;
+    /// The set's binder: `FLAG PID [+NAME|-NAME]...` (`run_binder`).
     const BIND_FLAG: &'static str;
-    /// The binder's arguments that make the session, whose /dev has
-    /// `in_session` at each name, show what the set holds on the host now:
-    /// `+NAME`, with what to show there after it, or `-NAME` to remove one.
-    fn changes(&mut self, in_session: &dyn Fn(&str) -> Option<Node>) -> Vec<String>;
-    /// Take note of the changes the binder reports made.
-    fn made(&mut self, done: &BTreeSet<String>);
+    /// Whether the set may have a device of this name.
+    fn valid_name(name: &str) -> bool;
+    /// The set's devices on the host now, by name.
+    fn host(&self) -> BTreeMap<String, Node>;
+    /// Tell the programs of the session, whose bwrap child is `pid` and whose
+    /// /dev has `in_session` at each name, what changed there since the last
+    /// call; false to be called again soon.
+    fn announce(&mut self, _pid: u32, _in_session: &dyn Fn(&str) -> Option<Node>) -> bool {
+        true
+    }
+}
+
+/// The binder's arguments that make the session, which has shown `shown`, show
+/// `host`: `+NAME` for a name whose session node is not the host's, `-NAME` for
+/// one the session shows that the host no longer has. A name gone from both is
+/// forgotten.
+fn changes(
+    host: &BTreeMap<String, Node>,
+    in_session: &dyn Fn(&str) -> Option<Node>,
+    shown: &mut BTreeSet<String>,
+) -> Vec<String> {
+    let mut changes: Vec<String> = host
+        .iter()
+        .filter(|(name, node)| in_session(name) != Some(**node))
+        .map(|(name, _)| format!("+{name}"))
+        .collect();
+    shown.retain(|name| host.contains_key(name) || in_session(name).is_some());
+    changes.extend(
+        shown
+            .iter()
+            .filter(|name| !host.contains_key(*name))
+            .map(|name| format!("-{name}")),
+    );
+    changes
 }
 
 /// bwrap's child in the session, two levels below the top process (pasta, or
@@ -169,18 +217,21 @@ fn bind(flag: &str, pid: u32, changes: &[String]) -> BTreeSet<String> {
     }
 }
 
-/// Keep the session below `top` showing `set` until it ends. `watches` are the
-/// host directories whose changes may change the set, each with the events
-/// that do; one that does not exist is left out. After a change the watcher
-/// waits `settle` for the rest of a burst.
+/// Keep the session below `top`, which shows the devices named `shown`,
+/// showing `set` until it ends. `watches` are the host directories whose
+/// changes may change the set, each with the events that do; one that does not
+/// exist is left out. After a change the watcher waits `settle` for the rest of
+/// a burst.
 pub fn watch<S: DeviceSet>(
-    flag: &str,
     top: u32,
     watches: &[(&str, AddWatchFlags)],
     settle: Duration,
-    set: &mut S,
+    mut shown: BTreeSet<String>,
+    mut set: S,
 ) -> std::io::Result<()> {
     use nix::sys::inotify::InitFlags;
+    let flag = S::WATCH_FLAG;
+    shown.retain(|name| S::valid_name(name));
     let inotify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
     for (path, mask) in watches {
         match inotify.add_watch(*path, *mask) {
@@ -225,14 +276,19 @@ pub fn watch<S: DeviceSet>(
                 .ok()
                 .map(|metadata| Node::of(&metadata))
         };
-        let wanted = set.changes(&in_session);
-        if wanted.is_empty() {
-            due = None;
-            continue;
-        }
-        let done = bind(S::BIND_FLAG, pid, &wanted);
-        set.made(&done);
-        if wanted.iter().all(|change| done.contains(change)) {
+        let wanted = changes(&set.host(), &in_session, &mut shown);
+        let done = if wanted.is_empty() {
+            BTreeSet::new()
+        } else {
+            bind(S::BIND_FLAG, pid, &wanted)
+        };
+        shown.extend(
+            done.iter()
+                .filter_map(|change| change.strip_prefix('+'))
+                .map(str::to_owned),
+        );
+        let announced = set.announce(pid, &in_session);
+        if announced && wanted.iter().all(|change| done.contains(change)) {
             due = None;
             retry = RETRY_FIRST;
         } else {
@@ -259,7 +315,7 @@ fn node_of_descriptor(descriptor: OwnedFd) -> std::io::Result<(OwnedFd, Node)> {
 }
 
 /// The user namespace that owns `namespace`.
-fn namespace_owner(namespace: &std::fs::File) -> std::io::Result<OwnedFd> {
+pub fn namespace_owner(namespace: &std::fs::File) -> std::io::Result<OwnedFd> {
     // SAFETY: NS_GET_USERNS reads no argument and returns a new descriptor.
     let descriptor = unsafe { libc::ioctl(namespace.as_raw_fd(), NS_GET_USERNS) };
     if descriptor < 0 {
@@ -270,24 +326,19 @@ fn namespace_owner(namespace: &std::fs::File) -> std::io::Result<OwnedFd> {
 }
 
 /// A host node for a binder to show in the session.
-pub struct Show {
-    /// The change that asked for it, printed once it is made.
-    pub change: String,
-    /// Its name in the session's /dev.
-    pub name: String,
-    /// Its name in the host's /dev.
-    pub source: String,
+struct Show {
+    /// Its name in the host's /dev and the session's.
+    name: String,
     /// The host's node there when the change was checked.
-    pub node: Node,
+    node: Node,
     /// A directory of udev links, shown read-only, rather than a device.
-    pub links: bool,
+    links: bool,
 }
 
-/// A detached mount of host /dev/`source`, cloned from this process's mount
-/// namespace, when it is still `node`.
+/// A detached mount of the host's node, cloned from this process's mount
+/// namespace, when it is still `show`'s.
 fn clone_node(show: &Show) -> std::io::Result<OwnedFd> {
-    let path =
-        CString::new(format!("{HOST_DEV}/{}", show.source)).map_err(std::io::Error::other)?;
+    let path = CString::new(format!("{HOST_DEV}/{}", show.name)).map_err(std::io::Error::other)?;
     // SAFETY: the path is a NUL-terminated string that outlives the call.
     let descriptor = unsafe {
         libc::syscall(
@@ -410,12 +461,46 @@ fn attach(show: &Show, tree: &OwnedFd) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `FLAG PID [+NAME|-NAME]...`: show (`+`) or remove (`-`) devices of `set`, as
+/// the host has them now, in the session whose bwrap child is PID, and print
+/// each change made. It must run before the process has a second thread: a user
+/// namespace can only be entered by a single-threaded process.
+pub fn run_binder<S: DeviceSet>(
+    set: &S,
+    mut arguments: impl Iterator<Item = String>,
+) -> std::io::Result<()> {
+    let flag = S::BIND_FLAG;
+    let pid = binder_pid(flag, &mut arguments)?;
+    let host = set.host();
+    let (mut shows, mut removes) = (Vec::new(), Vec::new());
+    for change in arguments {
+        let (sign, name) = change
+            .split_at_checked(1)
+            .filter(|(sign, name)| matches!(*sign, "+" | "-") && S::valid_name(name))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{flag}: {change} is not +NAME or -NAME with a device name of the set"
+                ))
+            })?;
+        if sign == "-" {
+            removes.push(name.to_owned());
+            continue;
+        }
+        match host.get(name) {
+            Some(node) => shows.push(Show {
+                name: name.to_owned(),
+                node: *node,
+                links: Path::new(HOST_DEV).join(name).is_dir(),
+            }),
+            None => eprintln!("{flag}: {change}: the host has no such device"),
+        }
+    }
+    apply(flag, pid, &removes, shows)
+}
+
 /// Enter the session whose bwrap child is `pid`, remove each name in
-/// `removes` from its /dev and show `shows` there; print each change made,
-/// `-NAME` for a removal. It must run before the process has a second thread:
-/// a user namespace can only be entered by a single-threaded process. The
-/// caller has checked every change against the host.
-pub fn apply(flag: &str, pid: u32, removes: &[String], shows: Vec<Show>) -> std::io::Result<()> {
+/// `removes` from its /dev and show `shows` there; print each change made.
+fn apply(flag: &str, pid: u32, removes: &[String], shows: Vec<Show>) -> std::io::Result<()> {
     use nix::sched::{CloneFlags, setns, unshare};
     // While it is in the session, no session process may read this one.
     nix::sys::prctl::set_dumpable(false)?;
@@ -439,7 +524,7 @@ pub fn apply(flag: &str, pid: u32, removes: &[String], shows: Vec<Show>) -> std:
     for show in shows {
         match clone_node(&show) {
             Ok(tree) => trees.push((show, tree)),
-            Err(error) => eprintln!("{flag}: {}: {error}", show.change),
+            Err(error) => eprintln!("{flag}: +{}: {error}", show.name),
         }
     }
     setns(&namespace, CloneFlags::CLONE_NEWNS)?;
@@ -456,9 +541,38 @@ pub fn apply(flag: &str, pid: u32, removes: &[String], shows: Vec<Show>) -> std:
     }
     for (show, tree) in trees {
         match attach(&show, &tree) {
-            Ok(()) => writeln!(done, "{}", show.change)?,
-            Err(error) => eprintln!("{flag}: {}: {error}", show.change),
+            Ok(()) => writeln!(done, "+{}", show.name)?,
+            Err(error) => eprintln!("{flag}: +{}: {error}", show.name),
         }
     }
     done.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Node, changes};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn changes_bind_new_nodes_and_remove_vanished_ones() {
+        let (old, new) = (Node { dev: 9, ino: 1 }, Node { dev: 9, ino: 2 });
+        let session: BTreeMap<&str, Node> =
+            [("ttyACM0", old), ("ttyACM1", old), ("ttyUSB0", old)].into();
+        let host: BTreeMap<String, Node> = [
+            ("ttyACM0".to_owned(), old),
+            // Unplugged and plugged in again: a new inode.
+            ("ttyACM1".to_owned(), new),
+            // Plugged in after the session started.
+            ("ttyACM2".to_owned(), new),
+        ]
+        .into();
+        let mut shown: BTreeSet<String> = ["ttyACM0", "ttyACM1", "ttyUSB0", "ttyS4"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let wanted = changes(&host, &|name| session.get(name).copied(), &mut shown);
+        assert_eq!(wanted, ["+ttyACM1", "+ttyACM2", "-ttyUSB0"]);
+        // Gone from the host and from the session: nothing left to remove.
+        assert!(!shown.contains("ttyS4"));
+    }
 }

@@ -11,26 +11,23 @@
 //! gives a seat's user), and of those the ones session_start's `security_keys`
 //! selects by USB ID. Keyboards, mice and game controllers stay out.
 //!
-//! No udev event reaches a session: its udev monitor sees no
-//! /run/udev/control and subscribes to nothing, and udev's messages would fail
-//! its check of the sender, uid 0, which the session's user namespace does not
-//! map. So a browser keeps the hidraw names it listed when it first asked for
-//! HID devices for as long as it runs. A key that re-enumerates (a USB gadget
-//! does when its function restarts) comes back as a new node, and under
-//! another number while its old one is still open. The watcher
-//! (`--security-keys`, see `session_dev`) therefore keeps every name the
-//! session has shown a key at bound to that key's current node, a key being
-//! its HID_ID, HID_UNIQ and HID_NAME, until another FIDO token of the host
-//! takes the name. While the key is gone the names are removed, and at once: a
-//! hidraw node opens whatever device has its number now, so a bound node of a
-//! removed key would open the next device given that number.
+//! A browser lists the hidraw devices once, when a page first asks for a key,
+//! and follows udev's events from then on. The watcher (`--security-keys`, see
+//! `session_dev`) therefore keeps the session's nodes in step with the host's
+//! and announces each change in the session (`session_udev`) once the session's
+//! /dev has it: a key switched on while a page waits for one answers the page,
+//! and one that re-enumerates (a USB gadget does when its function restarts) is
+//! removed and added, under another number while its old node is still open. A
+//! removed key's node goes at once: a hidraw node opens whatever device has its
+//! number now, so it would open the next device given that number.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::session_dev::{self, DeviceSet, HOST_DEV, Node, Show, invalid};
+use crate::session_dev::{self, DeviceSet, HOST_DEV, Node, invalid};
+use crate::session_udev::{self, Action, Device};
 
 /// Server flag: keep a session's security keys in step with the host's.
 pub const WATCH_FLAG: &str = "--security-keys";
@@ -128,19 +125,9 @@ fn parse_id(id: &str) -> Option<(u16, u16)> {
     Some((field(vendor)?, field(product)?))
 }
 
-/// What makes two hidraw devices the same key: its parent's HID_ID (USB
-/// vendor and product), HID_UNIQ (its serial number, when it has one) and
-/// HID_NAME. A key keeps them when it re-enumerates.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Identity {
-    id: (u16, u16),
-    serial: String,
-    name: String,
-}
-
-/// The HID device's uevent: `HID_ID=0003:00001209:00000001` (bus, vendor,
-/// product), `HID_NAME=…`, `HID_UNIQ=…`.
-fn identity(uevent: &str) -> Option<Identity> {
+/// The USB vendor and product IDs and the name in a HID device's uevent:
+/// `HID_ID=0003:00001209:00000001` (bus, vendor, product), `HID_NAME=…`.
+fn identity(uevent: &str) -> Option<((u16, u16), String)> {
     let property = |key: &str| {
         uevent
             .lines()
@@ -157,19 +144,20 @@ fn identity(uevent: &str) -> Option<Identity> {
             .and_then(|field| u32::from_str_radix(field, 16).ok())
             .and_then(|value| u16::try_from(value).ok())
     };
-    let id = (number()?, number()?);
-    Some(Identity {
-        id,
-        serial: property("HID_UNIQ").unwrap_or_default(),
-        name: property("HID_NAME").unwrap_or_default(),
-    })
+    Some((
+        (number()?, number()?),
+        property("HID_NAME").unwrap_or_default(),
+    ))
 }
 
-/// A security key the host has: its node in /dev, and the key.
+/// A security key the host has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     node: Node,
-    identity: Identity,
+    id: (u16, u16),
+    /// Its HID name, which has the maker and the product.
+    title: String,
+    device: Device,
 }
 
 /// A hidraw device's name: `hidraw` and its number, nothing a path or shell
@@ -225,21 +213,30 @@ fn scan(
             }
             let uevent =
                 std::fs::read_to_string(class.join(&name).join("device").join("uevent")).ok()?;
-            let identity = identity(&uevent).filter(|identity| selection.admits(identity.id))?;
+            let (id, title) = identity(&uevent).filter(|(id, _)| selection.admits(*id))?;
             let path = dev.join(&name);
             let metadata = std::fs::symlink_metadata(&path).ok()?;
             let rdev = metadata.rdev();
-            let device = metadata.file_type().is_char_device()
+            let character = metadata.file_type().is_char_device()
                 && nix::sys::stat::major(rdev) == major
                 && nix::sys::stat::minor(rdev) == minor;
-            (device && may_open(&path)).then(|| {
-                (
-                    name,
-                    Key {
-                        node: Node::of(&metadata),
-                        identity,
-                    },
-                )
+            let sysfs = std::fs::canonicalize(class.join(&name)).ok()?;
+            let sysfs = sysfs.to_str()?;
+            (character && may_open(&path)).then(|| {
+                let device = Device {
+                    path: sysfs.strip_prefix("/sys").unwrap_or(sysfs).to_owned(),
+                    subsystem: "hidraw",
+                    name: name.clone(),
+                    major,
+                    minor,
+                };
+                let key = Key {
+                    node: Node::of(&metadata),
+                    id,
+                    title,
+                    device,
+                };
+                (name, key)
             })
         })
         .collect()
@@ -260,67 +257,69 @@ pub fn bwrap_args(keys: &BTreeMap<String, Key>) -> Vec<String> {
 pub fn report(keys: &BTreeMap<String, Key>) -> Vec<serde_json::Value> {
     keys.iter()
         .map(|(name, key)| {
-            let (vendor, product) = key.identity.id;
+            let (vendor, product) = key.id;
             serde_json::json!({
                 "path": format!("{HOST_DEV}/{name}"),
                 "id": format!("{vendor:04x}:{product:04x}"),
-                "name": key.identity.name,
+                "name": key.title,
             })
         })
         .collect()
 }
 
-/// The binder's arguments that make the session show `host`: `+NAME=SOURCE`
-/// to show the host's SOURCE at NAME, `-NAME` to remove what NAME shows.
-/// `names` has each name the session has shown a key at, with the key (none
-/// for a name bwrap bound before the watcher knew the key): a host key's name
-/// shows it, another name the key it stood for wherever that key is now, and
-/// nothing while the key is gone.
-fn changes(
-    host: &BTreeMap<String, Key>,
-    in_session: &dyn Fn(&str) -> Option<Node>,
-    names: &mut BTreeMap<String, Option<Identity>>,
-) -> Vec<String> {
-    for (name, key) in host {
-        names.insert(name.clone(), Some(key.identity.clone()));
-    }
-    let mut changes = Vec::new();
-    for (name, identity) in names.iter() {
-        let source = if host.contains_key(name) {
-            Some(name)
-        } else {
-            host.iter()
-                .filter(|(_, key)| Some(&key.identity) == identity.as_ref())
-                .map(|(source, _)| source)
-                .min()
-        };
-        match source.and_then(|source| Some((source, host.get(source)?))) {
-            Some((source, key)) if in_session(name) != Some(key.node) => {
-                changes.push(format!("+{name}={source}"));
-            }
-            Some(_) => {}
-            None if in_session(name).is_some() => changes.push(format!("-{name}")),
-            None => {}
-        }
-    }
-    changes
+/// The events that take a program from the devices it knows, `known`, to the
+/// ones there are, `present`, both by name: what is gone first, since a name
+/// may have passed to another device.
+fn events(
+    known: &BTreeMap<String, Device>,
+    present: &BTreeMap<String, Device>,
+) -> Vec<(Action, Device)> {
+    let missing = |from: &BTreeMap<String, Device>, to: &BTreeMap<String, Device>, action| {
+        from.iter()
+            .filter(|(name, device)| to.get(*name) != Some(*device))
+            .map(|(_, device)| (action, device.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut events = missing(known, present, Action::Remove);
+    events.extend(missing(present, known, Action::Add));
+    events
 }
 
 /// The keys a watcher keeps the session showing.
 struct Keys {
     selection: Selection,
-    names: BTreeMap<String, Option<Identity>>,
+    /// The keys the session's programs know of, by name.
+    known: BTreeMap<String, Device>,
 }
 
 impl DeviceSet for Keys {
+    const WATCH_FLAG: &'static str = WATCH_FLAG;
     const BIND_FLAG: &'static str = BIND_FLAG;
 
-    fn changes(&mut self, in_session: &dyn Fn(&str) -> Option<Node>) -> Vec<String> {
-        changes(&host_keys(&self.selection), in_session, &mut self.names)
+    fn valid_name(name: &str) -> bool {
+        valid_name(name)
     }
 
-    /// `changes` keeps every name with its key whether or not it is shown.
-    fn made(&mut self, _done: &BTreeSet<String>) {}
+    fn host(&self) -> BTreeMap<String, Node> {
+        host_keys(&self.selection)
+            .into_iter()
+            .map(|(name, key)| (name, key.node))
+            .collect()
+    }
+
+    fn announce(&mut self, pid: u32, in_session: &dyn Fn(&str) -> Option<Node>) -> bool {
+        let present = host_keys(&self.selection)
+            .into_iter()
+            .filter(|(name, key)| in_session(name) == Some(key.node))
+            .map(|(name, key)| (name, key.device))
+            .collect();
+        let events = events(&self.known, &present);
+        let announced = events.is_empty() || session_udev::announce(pid, &events);
+        if announced {
+            self.known = present;
+        }
+        announced
+    }
 }
 
 /// `--security-keys TOP_PID SELECTION [NAME...]`: keep the session below
@@ -329,31 +328,19 @@ impl DeviceSet for Keys {
 /// bwrap bound.
 pub fn run_watcher(mut arguments: impl Iterator<Item = String>) -> std::io::Result<()> {
     use nix::sys::inotify::AddWatchFlags;
-    let top: u32 = arguments
-        .next()
-        .and_then(|pid| pid.parse().ok())
-        .ok_or_else(|| {
-            invalid(format!(
-                "{WATCH_FLAG} needs the PID of the session's top process"
-            ))
-        })?;
+    let top = session_dev::watcher_pid(WATCH_FLAG, &mut arguments)?;
     let selection = Selection::from_argument(
         &arguments
             .next()
             .ok_or_else(|| invalid(format!("{WATCH_FLAG} needs the keys to show")))?,
     )?;
-    // The keys bwrap bound are those the host has now, unless one changed in
-    // the moment since: the session's names stand for them from the start,
-    // before the session can be compared.
-    let host = host_keys(&selection);
-    let names = arguments
-        .filter(|name| valid_name(name))
-        .map(|name| {
-            let identity = host.get(&name).map(|key| key.identity.clone());
-            (name, identity)
-        })
+    let shown: BTreeSet<String> = arguments.collect();
+    // A program of the session lists the keys bwrap bound by itself.
+    let known = host_keys(&selection)
+        .into_iter()
+        .filter(|(name, _)| shown.contains(name))
+        .map(|(name, key)| (name, key.device))
         .collect();
-    let mut set = Keys { selection, names };
     // A node comes and goes in /dev; udev writes the database entry that
     // marks it a FIDO token, then sets the ACL that lets the user open it.
     let nodes = AddWatchFlags::IN_CREATE
@@ -366,61 +353,28 @@ pub fn run_watcher(mut arguments: impl Iterator<Item = String>) -> std::io::Resu
         | AddWatchFlags::IN_MOVED_TO
         | AddWatchFlags::IN_CLOSE_WRITE;
     session_dev::watch(
-        WATCH_FLAG,
         top,
         &[(HOST_DEV, nodes), (UDEV_DATA, database)],
         SETTLE,
-        &mut set,
+        shown,
+        Keys { selection, known },
     )
 }
 
-/// `--security-key-bind PID [+NAME=SOURCE|-NAME]...`: show the host's key
-/// SOURCE at NAME, or remove NAME, in the session whose bwrap child is PID,
-/// and print each change done. SOURCE must be a FIDO token the user may open.
-pub fn run_binder(mut arguments: impl Iterator<Item = String>) -> std::io::Result<()> {
-    let pid = session_dev::binder_pid(BIND_FLAG, &mut arguments)?;
-    let (mut adds, mut removes) = (Vec::new(), Vec::new());
-    for argument in arguments {
-        if let Some(name) = argument.strip_prefix('-') {
-            if !valid_name(name) {
-                return Err(invalid(format!("{BIND_FLAG}: not a hidraw name: {name}")));
-            }
-            removes.push(name.to_owned());
-            continue;
-        }
-        let Some((name, source)) = argument
-            .strip_prefix('+')
-            .and_then(|change| change.split_once('='))
-            .filter(|(name, source)| valid_name(name) && valid_name(source))
-        else {
-            return Err(invalid(format!(
-                "{BIND_FLAG}: {argument} is not +NAME=SOURCE or -NAME with hidraw names"
-            )));
-        };
-        adds.push((argument.clone(), name.to_owned(), source.to_owned()));
-    }
-    // Only FIDO tokens the user may open, as they are now.
-    let host = host_keys(&Selection::All);
-    let mut shows = Vec::new();
-    for (change, name, source) in adds {
-        match host.get(&source) {
-            Some(key) => shows.push(Show {
-                change,
-                name,
-                source,
-                node: key.node,
-                links: false,
-            }),
-            None => eprintln!("{BIND_FLAG}: {change}: the host has no such security key"),
-        }
-    }
-    session_dev::apply(BIND_FLAG, pid, &removes, shows)
+/// `--security-key-bind PID [+NAME|-NAME]...` (`session_dev::run_binder`): a
+/// name shown must be a FIDO token the user may open.
+pub fn run_binder(arguments: impl Iterator<Item = String>) -> std::io::Result<()> {
+    let keys = Keys {
+        selection: Selection::All,
+        known: BTreeMap::new(),
+    };
+    session_dev::run_binder(&keys, arguments)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Identity, Key, Selection, changes, identity, parse_id, scan, valid_name};
-    use crate::session_dev::Node;
+    use super::{Selection, events, identity, parse_id, scan, valid_name};
+    use crate::session_udev::{Action, Device};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -463,17 +417,6 @@ MODALIAS=hid:b0003g0001v00001209p00000001
         std::fs::write(entry.join("device/uevent"), uevent)?;
         std::fs::create_dir_all(root.join("udev"))?;
         std::fs::write(root.join("udev").join(format!("c{number}")), database)
-    }
-
-    fn key(ino: u64, serial: &str) -> Key {
-        Key {
-            node: Node { dev: 5, ino },
-            identity: Identity {
-                id: (0x1209, 1),
-                serial: serial.to_owned(),
-                name: "key".to_owned(),
-            },
-        }
     }
 
     #[test]
@@ -524,14 +467,13 @@ MODALIAS=hid:b0003g0001v00001209p00000001
     }
 
     #[test]
-    fn a_key_is_its_hid_ids_serial_and_name() {
+    fn a_key_has_its_hid_ids_and_name() {
         assert_eq!(
             identity(UEVENT),
-            Some(Identity {
-                id: (0x1209, 1),
-                serial: "key-0001".to_owned(),
-                name: "Local security key Virtual FIDO2/U2F Security Key".to_owned(),
-            })
+            Some((
+                (0x1209, 1),
+                "Local security key Virtual FIDO2/U2F Security Key".to_owned()
+            ))
         );
         assert_eq!(identity("HID_NAME=keyboard\n"), None);
     }
@@ -555,46 +497,33 @@ MODALIAS=hid:b0003g0001v00001209p00000001
         Ok(())
     }
 
-    #[test]
-    fn a_renumbered_key_keeps_its_old_names() {
-        let (old, new) = (key(1, "key-0001"), key(2, "key-0001"));
-        let mut names = BTreeMap::new();
-        // Shown at hidraw6.
-        let host: BTreeMap<String, Key> = [("hidraw6".to_owned(), old.clone())].into();
-        let session: BTreeMap<&str, Node> = BTreeMap::new();
-        let wanted = changes(&host, &|name| session.get(name).copied(), &mut names);
-        assert_eq!(wanted, ["+hidraw6=hidraw6"]);
-        // Gone: removed at once.
-        let session: BTreeMap<&str, Node> = [("hidraw6", old.node)].into();
-        let wanted = changes(
-            &BTreeMap::new(),
-            &|name| session.get(name).copied(),
-            &mut names,
-        );
-        assert_eq!(wanted, ["-hidraw6"]);
-        // Back as hidraw7: both names show it.
-        let host: BTreeMap<String, Key> = [("hidraw7".to_owned(), new.clone())].into();
-        let session: BTreeMap<&str, Node> = BTreeMap::new();
-        let wanted = changes(&host, &|name| session.get(name).copied(), &mut names);
-        assert_eq!(wanted, ["+hidraw6=hidraw7", "+hidraw7=hidraw7"]);
-        // Another key takes hidraw6 on the host: hidraw6 shows that one.
-        let other = key(3, "key-0002");
-        let host: BTreeMap<String, Key> = [
-            ("hidraw6".to_owned(), other.clone()),
-            ("hidraw7".to_owned(), new.clone()),
-        ]
-        .into();
-        let session: BTreeMap<&str, Node> = [("hidraw6", new.node), ("hidraw7", new.node)].into();
-        let wanted = changes(&host, &|name| session.get(name).copied(), &mut names);
-        assert_eq!(wanted, ["+hidraw6=hidraw6"]);
+    /// A key at `name`, the `instance`-th HID device the kernel made.
+    fn device(name: &str, instance: u32) -> (String, Device) {
+        let device = Device {
+            path: format!("/devices/usb9/0003:1209:0001.{instance:04X}/hidraw/{name}"),
+            subsystem: "hidraw",
+            name: name.to_owned(),
+            major: 243,
+            minor: 6,
+        };
+        (name.to_owned(), device)
     }
 
     #[test]
-    fn a_name_bound_before_the_watcher_knew_its_key_is_removed_once_gone() {
-        let mut names = BTreeMap::from([("hidraw6".to_owned(), None)]);
-        let host: BTreeMap<String, Key> = [("hidraw7".to_owned(), key(2, "key-0001"))].into();
-        let session: BTreeMap<&str, Node> = [("hidraw6", Node { dev: 5, ino: 1 })].into();
-        let wanted = changes(&host, &|name| session.get(name).copied(), &mut names);
-        assert_eq!(wanted, ["-hidraw6", "+hidraw7=hidraw7"]);
+    fn events_remove_what_is_gone_before_they_add_what_is_new() {
+        let (_, first) = device("hidraw6", 1);
+        let none = BTreeMap::new();
+        let before = BTreeMap::from([device("hidraw6", 1)]);
+        assert_eq!(events(&none, &before), [(Action::Add, first.clone())]);
+        assert_eq!(events(&before, &before), []);
+        assert_eq!(events(&before, &none), [(Action::Remove, first.clone())]);
+        // Back under another number, and under its own as another device.
+        for (name, instance) in [("hidraw7", 2), ("hidraw6", 2)] {
+            let (_, second) = device(name, instance);
+            assert_eq!(
+                events(&before, &BTreeMap::from([device(name, instance)])),
+                [(Action::Remove, first.clone()), (Action::Add, second)]
+            );
+        }
     }
 }

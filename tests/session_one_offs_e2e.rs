@@ -15,8 +15,9 @@
 //!                 opened there, and is gone from it once unplugged
 //!   security_keys (#1025) the host's FIDO security keys the user can open are in a
 //!                 session and libfido2 lists them; no other hidraw device is
-//!   security_key_renumbered (#1025) a key that comes back under another number while
-//!                 its old node is open is reachable at both names
+//!   security_key_replugged (#1025) a key unplugged and plugged in again while the
+//!                 session runs is announced there by udev events, and answers under
+//!                 its new number
 //!
 //! Run a case with `systemd-run --user --wait --pipe --collect env KWIN_MCP_E2E=1
 //! KWIN_MCP_E2E_SERVER=<binary> <test exe> --ignored --test-threads=1 NAME`.
@@ -1176,7 +1177,7 @@ impl Drop for Unbound {
 
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, fido2-tools, a FIDO security key the user can open, and root through sudo -n"]
-fn security_key_renumbered() {
+fn security_key_replugged() {
     require_e2e();
     let key = host_hidraw()
         .into_iter()
@@ -1185,52 +1186,63 @@ fn security_key_renumbered() {
         .expect("this case needs a FIDO security key");
     let mut server = Server::start(&[]);
     server.start_session();
-    // A browser listed the key under its old name, and something still has
-    // the old node open: the key comes back under another number.
+    // What a browser that runs in the session hears: it lists the devices
+    // once and follows udev's events after that.
+    server.shell(
+        "udevadm monitor --udev --subsystem-match=hidraw > \"$XDG_RUNTIME_DIR/events\" 2>&1 &",
+    );
+    let heard = server.workdir.join("events");
+    let heard = |what: &str| {
+        wait_until(30, what, || {
+            let events = std::fs::read_to_string(&heard).unwrap_or_default();
+            events.contains(what).then_some(events)
+        })
+    };
+    heard("UDEV");
+    // A program of the host that still has the old node open makes the key
+    // come back under another number.
     let held = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(format!("/dev/{}", key.name))
         .expect("open the key");
     let mut unbound = Unbound::unbind(&key.name);
+    let events = heard(&format!("/hidraw/{} (hidraw)", key.name));
+    assert!(
+        events.contains(" remove ") && !events.contains(" add "),
+        "{events}"
+    );
     unbound.bind();
-    let renumbered = wait_until(30, "the key under a new number", || {
+    let back = wait_until(30, "the key under a new number", || {
         host_hidraw()
             .into_iter()
             .filter(|node| node.key && node.name != key.name)
             .min_by(|a, b| a.name.cmp(&b.name))
     });
-    // Both names reach the key, and the old one through its new node.
+    let events = heard(&format!("/hidraw/{} (hidraw)", back.name));
+    assert!(events.contains(" add "), "{events}");
+    // The event follows the node, so the key answers at once.
     let printed = server.shell(&format!(
-        "for i in $(seq 100); do [ \"$(stat -c %i /dev/{old} 2>/dev/null)\" = {inode} ] && [ -c /dev/{new} ] && break; sleep 0.1; done
-{SESSION_HIDRAW}
-fido2-token -I /dev/{old} | head -3",
-        old = key.name,
-        new = renumbered.name,
-        inode = renumbered.inode,
+        "fido2-token -I /dev/{} | head -3\n{SESSION_HIDRAW}",
+        back.name
     ));
     drop(held);
-    let mut expected = BTreeSet::from([
-        format!("/dev/{} {}", key.name, renumbered.inode),
-        format!("/dev/{} {}", renumbered.name, renumbered.inode),
-    ]);
-    // Other keys the host has are shown as well.
-    for other in host_hidraw() {
-        if other.key && other.name != renumbered.name {
-            expected.insert(format!("/dev/{} {}", other.name, other.inode));
-        }
-    }
+    let expected: BTreeSet<String> = host_hidraw()
+        .iter()
+        .filter(|node| node.key)
+        .map(|node| format!("/dev/{} {}", node.name, node.inode))
+        .collect();
     assert_eq!(shown_nodes(&printed), expected, "{printed}");
     assert!(
         printed
             .lines()
-            .any(|line| line.starts_with(&format!("/dev/{}: ", renumbered.name))),
+            .any(|line| line.starts_with(&format!("/dev/{}: ", back.name))),
         "fido2-token -L does not list /dev/{}: {printed}",
-        renumbered.name
+        back.name
     );
     assert!(
         printed.contains("aaguid:") || printed.contains("proto:"),
         "fido2-token -I /dev/{} did not reach the key: {printed}",
-        key.name
+        back.name
     );
 }
