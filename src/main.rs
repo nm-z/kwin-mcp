@@ -308,6 +308,7 @@ mod secret_service;
 mod serial_devices;
 mod session_registry;
 mod ui_names;
+use kwin_mcp::input_clock;
 use kwin_mcp::remote;
 mod kwin_script {
     use std::collections::HashMap;
@@ -2937,25 +2938,6 @@ struct InputLog {
     state: std::sync::Mutex<InputLogState>,
 }
 
-fn input_clock() -> std::io::Result<(u64, u64)> {
-    let mut mono = nix::libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_MONOTONIC, &mut mono) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let ns = u64::try_from(mono.tv_sec).map_err(std::io::Error::other)? * 1_000_000_000
-        + u64::try_from(mono.tv_nsec).map_err(std::io::Error::other)?;
-    let wall = u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(std::io::Error::other)?
-            .as_nanos(),
-    )
-    .map_err(std::io::Error::other)?;
-    Ok((ns, wall))
-}
 fn input_log_path(session_id: &str) -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .filter(|value| !value.is_empty())
@@ -3189,6 +3171,9 @@ impl InputLog {
             }
         }
         event["type"] = serde_json::json!("event");
+        // Label the source so the log distinguishes agent events from the keys
+        // a viewer forwards, which it appends with source "viewer" (#1006).
+        event["source"] = serde_json::json!("agent");
         Self::write(&mut state, event, mono, wall)
     }
     fn finish(&self, outcome: &str) -> std::io::Result<()> {
@@ -3605,7 +3590,7 @@ impl Eis {
             for pressed in [true, false] {
                 log.event(
                     serde_json::json!({
-                        "event": "key", "keycode": code,
+                        "event": "key", "keycode": code, "source": "agent",
                         "pressed": pressed, "character": character
                     }),
                     &delivery,
@@ -7379,6 +7364,24 @@ fn test_stop_bwrap(child: &std::process::Child) {
     }
     signal_child(child.id(), false, nix::sys::signal::Signal::SIGSTOP);
     eprintln!("session_start: test stopped bwrap pid={}", child.id());
+}
+
+/// Modifier names a viewer currently holds down in the session, read from the
+/// file it maintains in the workdir; empty when none or unreadable (#1006).
+fn read_viewer_held(host_xdg_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(host_xdg_dir.join(kwin_mcp::VIEWER_HELD_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Every modifier held in the session, from the agent's EIS input and from a
+/// viewer, in a stable order and without duplicates (#1006).
+fn merged_held_modifiers(agent: &[&str], viewer: &[String]) -> Vec<&'static str> {
+    ["ctrl", "shift", "alt", "super"]
+        .into_iter()
+        .filter(|name| agent.contains(name) || viewer.iter().any(|held| held == name))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -12001,6 +12004,7 @@ async fn spawn_viewer(
     host_xdg_dir: &Path,
     width: u32,
     height: u32,
+    input_log: Option<&Path>,
 ) -> Result<SessionProcess, String> {
     let log_path = host_xdg_dir.join("viewer.log");
     let _ = std::fs::remove_file(host_xdg_dir.join(VIEWER_STATUS_FILE));
@@ -12025,8 +12029,13 @@ async fn spawn_viewer(
             // on another machine's screen. The command runs there, and starts
             // `kwin-viewer --serve` on this host over ssh.
             let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+            // Carry the session input log path to the `--serve` side so viewer
+            // keys reach the same log there too (#1006).
+            let log_hint = input_log
+                .map(|path| format!("KWIN_MCP_INPUT_LOG={} ", path.display()))
+                .unwrap_or_default();
             let remote = format!(
-                "run on the machine with the screen: KWIN_VIEWER_REMOTE_BIN={bin} {bin} --remote {host} {dir} {width} {height}",
+                "run on the machine with the screen: KWIN_VIEWER_REMOTE_BIN={bin} {log_hint}{bin} --remote {host} {dir} {width} {height}",
                 bin = bin.display(),
                 host = host.trim(),
                 dir = host_xdg_dir.display(),
@@ -12046,6 +12055,11 @@ async fn spawn_viewer(
         .env("WAYLAND_DISPLAY", display)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(log_file));
+    // The viewer appends the keys it forwards to the same session input log the
+    // server writes agent events to, labeled with their source (#1006).
+    if let Some(path) = input_log {
+        command.env("KWIN_MCP_INPUT_LOG", path);
+    }
     terminate_with_parent(&mut command);
     match spawn_session_child(command, false).await {
         Ok(child) => {
@@ -12074,6 +12088,7 @@ async fn spawn_frame_sender(
     socket: std::net::TcpStream,
     link_mbps: Option<u64>,
     links: &Arc<LinkScheduler>,
+    input_log: Option<&Path>,
 ) -> Result<SessionProcess, String> {
     let budget = socket
         .local_addr()
@@ -12114,6 +12129,11 @@ async fn spawn_frame_sender(
         )))
         .stdout(shared)
         .stderr(std::process::Stdio::from(log_file));
+    // The stream sender injects the remote viewer's keys into the session, so it
+    // appends them to the session input log like a local viewer (#1006).
+    if let Some(path) = input_log {
+        command.env("KWIN_MCP_INPUT_LOG", path);
+    }
     terminate_with_parent(&mut command);
     let child = spawn_session_child(command, false)
         .await
@@ -19320,6 +19340,7 @@ impl KwinMcp {
                 .map_err(|error| KwinError::Msg(format!("viewer cleanup task failed: {error}")))?;
         }
         let reused = existing.is_some();
+        let input_log = self.input_log.as_ref().map(|log| log.path.clone());
         let spawned = match (existing, frames) {
             (Some(child), _) => Ok(child),
             (None, Some((sockets, ticket))) => match sockets.claim(&ticket).await {
@@ -19331,12 +19352,13 @@ impl KwinMcp {
                         socket,
                         self.display.link_mbps,
                         &sockets.links,
+                        input_log.as_deref(),
                     )
                     .await
                 }
                 Err(reason) => Err(reason),
             },
-            (None, None) => spawn_viewer(&host_xdg_dir, width, height).await,
+            (None, None) => spawn_viewer(&host_xdg_dir, width, height, input_log.as_deref()).await,
         };
         let mut guard = self.session.write().await;
         let Some(sess) = guard
@@ -19853,6 +19875,20 @@ impl KwinMcp {
         if desktop_shown {
             text = format!("{SHOWING_DESKTOP_WARNING}\n{text}");
             data["warning"] = serde_json::json!(SHOWING_DESKTOP_WARNING);
+        }
+        // Modifiers still held in the session, from the agent's input or from a
+        // viewer. A held modifier turns later text into shortcuts, so a stuck
+        // one — a viewer that exited or lost a key-up — is visible here (#1006).
+        let agent_held = self
+            .with_session(|sess| Ok(sess.eis.held_modifiers()))
+            .await?;
+        let held = merged_held_modifiers(&agent_held, &read_viewer_held(&xdg));
+        if !held.is_empty() {
+            data["held_modifiers"] = serde_json::json!(held);
+            text.push_str(&format!(
+                "\nheld modifiers: {} (input would arrive as shortcuts until released)",
+                held.join("+")
+            ));
         }
         Ok(structured_result(&peer, text, data).await)
     }
@@ -34034,6 +34070,26 @@ mod default_profile_port_tests {
         ));
         assert_eq!(DefaultProfilePort::NotInvolved.refusal(refusal), None);
         assert_eq!(DefaultProfilePort::Linked.refusal(listening), None);
+    }
+}
+
+#[cfg(test)]
+mod held_modifier_report_tests {
+    use super::merged_held_modifiers;
+
+    #[test]
+    fn it_unions_agent_and_viewer_without_duplicates_in_order() {
+        let agent = ["shift"];
+        let viewer = ["ctrl".to_owned(), "shift".to_owned()];
+        assert_eq!(
+            merged_held_modifiers(&agent, &viewer),
+            vec!["ctrl", "shift"]
+        );
+    }
+
+    #[test]
+    fn it_is_empty_when_nothing_is_held() {
+        assert!(merged_held_modifiers(&[], &[]).is_empty());
     }
 }
 
