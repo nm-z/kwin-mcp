@@ -14654,7 +14654,6 @@ async fn page_runs_script(page: &chromiumoxide::Page) -> bool {
             .context_id(context)
             .return_by_value(true)
             .await_promise(true)
-            .repl_mode(true)
             .build()
             .ok()?;
         let reply = page.execute(probe).await.ok()?;
@@ -21484,7 +21483,6 @@ impl KwinMcp {
                 .context_id(context)
                 .return_by_value(true)
                 .await_promise(true)
-                .repl_mode(true)
                 .timeout(TimeDelta::new(PAGE_READ_TIMEOUT.as_secs_f64() * 1000.0))
                 .build()?;
             page.execute(run)
