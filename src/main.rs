@@ -7114,6 +7114,8 @@ struct DisplayConfig {
     memory_high: Option<u64>,
     memory_max: u64,
     memory_swap_max: u64,
+    /// Open viewers without a window frame or title bar by default.
+    viewer_frameless: bool,
 }
 
 const STARTUP_CHILD_TERMINATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -12001,6 +12003,7 @@ async fn spawn_viewer(
     host_xdg_dir: &Path,
     width: u32,
     height: u32,
+    frameless: bool,
 ) -> Result<SessionProcess, String> {
     let log_path = host_xdg_dir.join("viewer.log");
     let _ = std::fs::remove_file(host_xdg_dir.join(VIEWER_STATUS_FILE));
@@ -12041,7 +12044,11 @@ async fn spawn_viewer(
     command
         .arg(host_xdg_dir)
         .arg(width.to_string())
-        .arg(height.to_string())
+        .arg(height.to_string());
+    if frameless {
+        command.arg("--frameless");
+    }
+    command
         .env("XDG_RUNTIME_DIR", runtime)
         .env("WAYLAND_DISPLAY", display)
         .stdout(std::process::Stdio::null())
@@ -12129,6 +12136,7 @@ async fn spawn_remote_viewer(
     dir: &Path,
     host: &str,
     ticket: &str,
+    frameless: bool,
 ) -> Result<SessionProcess, String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let log_path = dir.join("viewer.log");
@@ -12153,6 +12161,9 @@ async fn spawn_remote_viewer(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(log_file));
+    if frameless {
+        command.arg("--frameless");
+    }
     terminate_with_parent(&mut command);
     let child = spawn_session_child(command, false)
         .await
@@ -13777,6 +13788,10 @@ impl ClipboardStore {
 struct ViewerOpenParams {
     /// A short instruction for the user. Displayed only in the viewer title.
     reason: Option<String>,
+    /// Open the viewer without a title bar or window border. Defaults to the
+    /// server's `--viewer-frameless` setting. The window can still be moved
+    /// with Meta+drag, and all window controls are in the taskbar entry menu.
+    frameless: Option<bool>,
     /// Sent by the kwin-mcp server that started this session on a `--listen`
     /// server: the ticket of the frame socket its viewer opens.
     #[schemars(skip)]
@@ -19336,7 +19351,13 @@ impl KwinMcp {
                 }
                 Err(reason) => Err(reason),
             },
-            (None, None) => spawn_viewer(&host_xdg_dir, width, height).await,
+            (None, None) => spawn_viewer(
+                &host_xdg_dir,
+                width,
+                height,
+                params.frameless.unwrap_or(self.display.viewer_frameless),
+            )
+            .await,
         };
         let mut guard = self.session.write().await;
         let Some(sess) = guard
@@ -24426,6 +24447,9 @@ Options:\n\
   --width N              Default session width in pixels (default: {VIRTUAL_SCREEN_WIDTH})\n\
   --height N             Default session height in pixels (default: {VIRTUAL_SCREEN_HEIGHT})\n\
   --no-override          Prevent session_start from overriding display dimensions\n\
+  --viewer-frameless     Open viewers without a title bar or window border by default;\n\
+                         use Meta+drag to move, right-click the taskbar entry for other\n\
+                         window controls; viewer_open frameless=true overrides per-call\n\
   --no-viewer            Compatibility option; the viewer already starts on demand\n\
   --autoclean            Clean up orphaned session workdirs\n\
   --ttl MINUTES          Expire the session after MINUTES; implies --autoclean\n\
@@ -24475,12 +24499,14 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
         memory_high: Some(DEFAULT_MEMORY_HIGH),
         memory_max: DEFAULT_MEMORY_MAX,
         memory_swap_max: DEFAULT_MEMORY_SWAP_MAX,
+        viewer_frameless: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--width" => cfg.width = parse_dim_arg(&mut args, "--width")?,
             "--height" => cfg.height = parse_dim_arg(&mut args, "--height")?,
             "--no-override" => cfg.locked = true,
+            "--viewer-frameless" => cfg.viewer_frameless = true,
             // Kept for callers that used it before viewer startup became opt-in.
             "--no-viewer" => {}
             "--autoclean" => cfg.autoclean = true,
@@ -27350,8 +27376,14 @@ impl SessionRouter {
             }
             viewer.close().await;
         }
+        let frameless = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("frameless"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(self.display.viewer_frameless);
         let ticket = remote::new_ticket();
-        let mut child = match spawn_remote_viewer(&viewer.dir, host, &ticket).await {
+        let mut child = match spawn_remote_viewer(&viewer.dir, host, &ticket, frameless).await {
             Ok(child) => child,
             Err(reason) => {
                 eprintln!("remote viewer unavailable: {reason}");
