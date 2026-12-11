@@ -928,6 +928,13 @@ fn is_leveldb(path: &Path) -> bool {
 fn origin_sequence(parts: &[PathBuf]) -> Result<Option<u64>> {
     for part in parts {
         if is_leveldb(part) && part.join("CURRENT").is_file() {
+            let Ok(current) = std::fs::read(part.join("CURRENT")) else {
+                continue;
+            };
+            let manifest = String::from_utf8_lossy(&current).trim().to_owned();
+            if !part.join(&manifest).is_file() {
+                continue;
+            }
             return Ok(Some(leveldb_state(part)?.last_sequence));
         }
     }
@@ -1587,6 +1594,19 @@ mod tests {
         ] {
             assert_eq!(std::fs::read_to_string(out.join(file))?, expected, "{file}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn origin_sequence_skips_manifest_that_is_a_directory() -> Result<()> {
+        let root = scratch("manifest-dir")?;
+        let origin = root.join("origin.indexeddb.leveldb");
+        private_dir(&origin)?;
+        std::fs::write(origin.join("CURRENT"), "MANIFEST-000001\n")?;
+        std::fs::create_dir(origin.join("MANIFEST-000001"))?;
+        let result = origin_sequence(&[origin])?;
+        assert_eq!(result, None);
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
