@@ -30130,16 +30130,18 @@ mod file_content_tests {
 mod host_wayland_scan_tests {
     use super::live_wayland_socket;
     use std::os::unix::net::{UnixDatagram, UnixListener};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
     fn the_live_numbered_socket_wins_over_stale_and_unrelated_names() -> std::io::Result<()> {
         // A directory of its own, so nothing left by another run can answer.
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
         let runtime = std::env::temp_dir().join(format!(
-            "kwin-mcp-wayland-scan-{}-{unique}",
-            std::process::id()
+            "kwin-mcp-wayland-scan-{}-{}",
+            std::process::id(),
+            counter
         ));
         let _ = std::fs::remove_dir_all(&runtime);
         std::fs::create_dir_all(&runtime)?;
