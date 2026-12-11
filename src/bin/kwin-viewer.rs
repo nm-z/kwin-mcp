@@ -938,6 +938,15 @@ fn main() -> anyhow::Result<()> {
             argv.next();
             run_remote(argv)
         }
+        Some("-V" | "--version") => {
+            println!(
+                "kwin-viewer v{}.{} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("BUILD_NUMBER"),
+                env!("GIT_HASH")
+            );
+            Ok(())
+        }
         _ => {
             let session_dir = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
             let session_path = std::path::PathBuf::from(&session_dir);
