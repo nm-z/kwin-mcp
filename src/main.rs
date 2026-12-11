@@ -16910,6 +16910,20 @@ fn append_session_lifecycle_event(
     Ok(())
 }
 
+/// Persist the directory entry of a lifecycle log, once its data is synced, so
+/// a log file created just before an unclean reboot survives with its record
+/// rather than with its name alone. A directory that cannot be synced (it is
+/// gone, or the filesystem does not support it) does not fail a record that is
+/// already on disk.
+fn sync_lifecycle_log_dir(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
 fn append_lifecycle_record(path: &Path, record: &SessionLifecycleRecord) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -16956,6 +16970,8 @@ fn append_lifecycle_record(path: &Path, record: &SessionLifecycleRecord) -> std:
         }
         retained.extend_from_slice(&line);
         rewrite_lifecycle_log(&mut file, &retained)?;
+        file.sync_all()?;
+        sync_lifecycle_log_dir(path);
         return Ok(());
     }
     // A writer killed in the middle of its record leaves it without the
@@ -16971,6 +16987,13 @@ fn append_lifecycle_record(path: &Path, record: &SessionLifecycleRecord) -> std:
     }
     file.seek(SeekFrom::End(0))?;
     file.write_all(&line)?;
+    // Persist the record before the server may exit. An append left only in
+    // the page cache turns into NUL bytes on an unclean reboot (#1014): the
+    // inode length reaches the disk while the data pages do not, and the gap
+    // reads back as a line that holds no record. For a session's own end that
+    // loses the record and leaves its cleanup status unconfirmed (#1029).
+    file.sync_all()?;
+    sync_lifecycle_log_dir(path);
     Ok(())
 }
 
@@ -35051,6 +35074,38 @@ mod lifecycle_log_tests {
         );
         let (none, error) = parse_lifecycle_line(&[0_u8; 40], true);
         assert!(none.is_none() && error.is_some());
+        Ok(())
+    }
+
+    // #1029: a session's own end record, written just before an unclean
+    // reboot, can reach the disk as a final line of NUL bytes with no record
+    // after it to salvage. The lookup then reads no end record for the session
+    // and names the one unreadable line, which is how a later caller learns the
+    // cleanup status is unconfirmed. The append path now fsyncs each record so
+    // a recorded end survives the reboot instead of becoming this line.
+    #[test]
+    fn a_final_nul_line_is_a_lost_end_record() -> Result<(), String> {
+        let log = Log::new("lost-end")?;
+        let mut contents = line(&record(1, "session_stopped", "session_stop", 100))?;
+        contents.extend(std::iter::repeat_n(0_u8, 128));
+        std::fs::write(&log.0, &contents).map_err(|error| error.to_string())?;
+
+        let lookup =
+            lifecycle_records_from_path(&log.0, "s9-9", true).map_err(|error| error.to_string())?;
+        assert!(
+            lookup.record.is_none(),
+            "a session whose only record is NUL bytes has no readable end record"
+        );
+        assert_eq!(lookup.unreadable_count, 1);
+        assert_eq!(lookup.unreadable[0].line, 2);
+        assert!(!lookup.unreadable[0].salvaged);
+        assert!(
+            lookup.unreadable[0]
+                .error
+                .contains("expected value at line 1 column 1"),
+            "{}",
+            lookup.unreadable[0].error
+        );
         Ok(())
     }
 }
