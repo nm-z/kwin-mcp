@@ -21479,8 +21479,9 @@ impl KwinMcp {
                 .context_id(context)
                 .build()?;
             page.execute(guard).await.map_err(|error| failed(&error))?;
+            let wrapped_expression = format!("(async () => {{ return await ({}) }})()", params.expression.trim());
             let run = EvaluateParams::builder()
-                .expression(params.expression.clone())
+                .expression(wrapped_expression)
                 .context_id(context)
                 .return_by_value(true)
                 .await_promise(true)
