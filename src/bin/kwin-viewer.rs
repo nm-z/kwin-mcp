@@ -1247,6 +1247,11 @@ fn run(session_dir: String, mut argv: impl Iterator<Item = String>) -> anyhow::R
         None,
     );
 
+    // Release any keys still held when the viewer exits, before the connection
+    // is shut down. Otherwise a key pressed in the viewer stays stuck in the
+    // session.
+    release_held_keys(&mut input_state, "exiting");
+
     // Ordered teardown, reached on every exit including a window error, which
     // is why the run result is held instead of propagated straight away.
     // Requesting shutdown lets every dispatch thread leave its poll within
@@ -2033,6 +2038,8 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         None,
         None,
     );
+    // Release any keys still held when the viewer exits.
+    release_held_keys(&mut input_state, "exiting");
     shutdown.request();
     // Closing the pipe ends `--serve` on the far side; ssh then exits.
     drop(input_state);
@@ -4272,6 +4279,8 @@ fn stream_viewer(authority: &str, status_dir: &std::path::Path) -> anyhow::Resul
         None,
         Some(&stats),
     );
+    // Release any keys still held when the viewer exits.
+    release_held_keys(&mut input_state, "exiting");
     shutdown.request();
     // Dropping the queue closes the socket, which ends the capture on the
     // session's host. The frame thread may still be parked on the socket; it
@@ -4507,6 +4516,22 @@ struct InputState {
     // session's. The `--remote` viewer has none, and neither has a stream
     // viewer whose machine or whose sender cannot bridge.
     clipboard: Option<ViewerClipboard>,
+}
+
+/// Release any keys still held in the session. Called when the viewer exits
+/// so a key pressed in the viewer does not stay stuck in the session.
+fn release_held_keys(state: &mut InputState, reason: &str) {
+    for &code in &state.held_keys {
+        state.out.send(Op::Key(code, 0));
+    }
+    if !state.held_keys.is_empty() {
+        eprintln!(
+            "kwin-viewer: {} — released {} held key(s)",
+            reason,
+            state.held_keys.len()
+        );
+        state.held_keys.clear();
+    }
 }
 
 fn map_window_to_virtual(
