@@ -5,16 +5,28 @@
 //! so the test needs neither KDE nor a display.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const EXIT_DEADLINE: Duration = Duration::from_secs(20);
+
+struct HomeGuard {
+    path: PathBuf,
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 struct Server {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<std::process::ChildStdout>,
     stderr: std::process::ChildStderr,
+    _home: HomeGuard,
 }
 
 fn start_server() -> Server {
@@ -63,6 +75,7 @@ fn start_server() -> Server {
         stdin: Some(stdin),
         stdout,
         stderr,
+        _home: HomeGuard { path: home },
     }
 }
 
