@@ -917,11 +917,24 @@ impl SenderClipboard {
     }
 }
 
-const USAGE: &str = "usage: kwin-viewer /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --remote HOST /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --serve /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --stream HOST:PORT STATUS_DIR          (started by kwin-mcp viewer_open)\n       kwin-viewer --stream-serve /tmp/kwin-mcp-<pid> width height [--link-mbps N]   (started by kwin-mcp --listen)";
+const USAGE: &str = "usage: kwin-viewer /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --remote HOST /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --serve /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --stream HOST:PORT STATUS_DIR          (started by kwin-mcp viewer_open)\n       kwin-viewer --stream-serve /tmp/kwin-mcp-<pid> width height [--link-mbps N]   (started by kwin-mcp --listen)\n       kwin-viewer --version | -V\n       kwin-viewer --help | -h";
 
 fn main() -> anyhow::Result<()> {
     let mut argv = std::env::args().skip(1).peekable();
     match argv.peek().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some("-V" | "--version") => {
+            println!(
+                "kwin-viewer v{}.{} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("BUILD_NUMBER"),
+                env!("GIT_HASH")
+            );
+            Ok(())
+        }
         Some("--serve") => {
             argv.next();
             serve(argv)
