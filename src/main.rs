@@ -17585,6 +17585,7 @@ impl rmcp::ServerHandler for KwinMcp {
                 "KDE Wayland automation in an isolated desktop. Flow: session_start → launch_app → screenshot → input → screenshot to verify. \
                 Prefer find_ui_elements for named controls, accessibility_tree for structure, browser_read and browser_eval for a browser page with cdp_port, screenshots otherwise. Use window_list and window_activate for hidden windows. \
                 Work without a viewer until the user must see or act (password, OTP, Duo, CAPTCHA, choice, result). Show the relevant entry, then call viewer_open; never assume it is open or stop the session for a handoff. Poll screenshots and continue when the page advances. \
+                Sessions are independent and can run side by side. Each session_start creates a fresh desktop with a new copy of the host profile. If the user signs in to a site on the host after a session started, start another session to get a profile copy with that login; do not stop the old session for this. \
                 launch_app's Chrome runs on a session copy of the account holder's signed-in profile: sites open signed in, and using those sign-ins is intended. \
                 At browser logins, select saved-credential autofill without reading or typing its value; otherwise show the entry and open the viewer. \
                 Clipboards are separate: the viewer copies and pastes with this server's desktop clipboard, which clipboard_write target=host fills; target=session is the agent's. \
@@ -17604,7 +17605,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session to get a profile copy with that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
     )]
     async fn session_start(
         &self,
@@ -23498,7 +23499,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "launch_app",
-        description = "Run a shell command in the isolated desktop. With no session, starts one and returns its session_id. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
+        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
     )]
     async fn launch_app(
         &self,
@@ -28018,13 +28019,22 @@ impl SessionRouter {
             }
         };
         let mut started = None;
+        let mut implicit_session: Option<String> = None;
+        let mut implicit_session_active = false;
         if argument(&request, "session_id").is_none() && !self.listener_peer {
             let _starting = self.implicit_start.lock().await;
-            let local = self.entries().is_ok_and(|sessions| {
+            let local_session = self.entries().ok().and_then(|sessions| {
                 sessions
-                    .values()
-                    .any(|session| session.death_record().is_none())
+                    .into_iter()
+                    .find(|(_, session)| session.death_record().is_none())
             });
+            let local = local_session.is_some();
+            if let Some((ref id, ref session)) = local_session {
+                implicit_session = Some(id.clone());
+                if let Some(at) = session.last_input().await {
+                    implicit_session_active = at.elapsed() < Duration::from_secs(30);
+                }
+            }
             let known = self.outside_sessions().await;
             if !local && !known.is_empty() {
                 // A desktop on another machine or an attached one is already in
@@ -28115,9 +28125,25 @@ impl SessionRouter {
             .and_then(serde_json::Value::as_object_mut)
         {
             annotate(data);
+            if let Some(ref id) = implicit_session {
+                data.insert("implicit_session".to_owned(), serde_json::json!(id));
+                if implicit_session_active {
+                    data.insert(
+                        "active_session_warning".to_owned(),
+                        serde_json::json!(
+                            "This session has had agent input within the last 30 seconds. The launch was routed to it because no session_id was given. If this is not the intended session, call session_start for a separate desktop."
+                        ),
+                    );
+                }
+            }
         }
         if let Some(note) = &note {
             result.content.push(Content::text(note.clone()));
+        }
+        if implicit_session.is_some() && implicit_session_active {
+            result.content.push(Content::text(
+                "Warning: this session has had recent agent input. The launch was routed to it because no session_id was given. For a separate desktop, call session_start first.".to_owned(),
+            ));
         }
         // The viewer is for a window the user should see; a launch that
         // failed has none.
