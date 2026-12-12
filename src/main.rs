@@ -14205,6 +14205,8 @@ struct BrowserEvalParams {
 
 /// Name of the world browser_eval runs in, as DevTools shows it.
 const PAGE_EVAL_WORLD: &str = "kwin-mcp browser_eval";
+/// Object group of the values browser_eval holds between its two steps.
+const PAGE_EVAL_OBJECT_GROUP: &str = "kwin-mcp browser_eval";
 
 /// Pages of the browser itself (settings, the password manager, extensions,
 /// DevTools). The element tools skip them and browser_read does not read them.
@@ -21431,7 +21433,10 @@ impl KwinMcp {
         peer: rmcp::Peer<rmcp::RoleServer>,
         Parameters(params): Parameters<BrowserEvalParams>,
     ) -> Result<CallToolResult, McpError> {
-        use chromiumoxide::cdp::js_protocol::runtime::{EvaluateParams, TimeDelta};
+        use chromiumoxide::cdp::js_protocol::runtime::{
+            CallFunctionOnParams, EvaluateParams, ReleaseObjectGroupParams, RemoteObjectSubtype,
+            TimeDelta,
+        };
         let refuse = |reason: &str, detail: String| {
             McpError::invalid_params(
                 format!("Nothing was evaluated: {detail}."),
@@ -21482,15 +21487,41 @@ impl KwinMcp {
             let run = EvaluateParams::builder()
                 .expression(params.expression.clone())
                 .context_id(context)
-                .return_by_value(true)
+                .object_group(PAGE_EVAL_OBJECT_GROUP)
                 .await_promise(true)
                 .repl_mode(true)
                 .timeout(TimeDelta::new(PAGE_READ_TIMEOUT.as_secs_f64() * 1000.0))
                 .build()?;
-            page.execute(run)
+            let ran = page
+                .execute(run)
                 .await
                 .map(|reply| reply.result)
-                .map_err(|error| failed(&error))
+                .map_err(|error| failed(&error))?;
+            // REPL mode awaits the script's top-level awaits and then hands
+            // back the last statement's value as it is, a promise included
+            // (#1019). So the value is fetched in a second step, which awaits
+            // it when it is a promise; a primitive has no object to fetch.
+            let outcome = match (&ran.exception_details, ran.result.object_id.clone()) {
+                (None, Some(object)) => {
+                    let settle = CallFunctionOnParams::builder()
+                        .function_declaration("function() { return this; }")
+                        .object_id(object)
+                        .return_by_value(true)
+                        .await_promise(true)
+                        .build()?;
+                    page.execute(settle)
+                        .await
+                        .map(|reply| (reply.result.result, reply.result.exception_details))
+                        .map_err(|error| failed(&error))
+                }
+                _ => Ok((ran.result, ran.exception_details)),
+            };
+            // The page holds a handle to every object of the group until then.
+            let release = ReleaseObjectGroupParams::new(PAGE_EVAL_OBJECT_GROUP);
+            if let Err(error) = page.execute(release).await {
+                eprintln!("kwin-mcp: browser_eval: object group not released: {error}");
+            }
+            outcome
         })
         .await;
         let evaluated = match evaluated {
@@ -21519,7 +21550,8 @@ impl KwinMcp {
                 ));
             }
         };
-        if let Some(exception) = &evaluated.exception_details {
+        let (value, exception) = evaluated;
+        if let Some(exception) = &exception {
             let message = exception
                 .exception
                 .as_ref()
@@ -21527,7 +21559,6 @@ impl KwinMcp {
                 .unwrap_or_else(|| exception.text.clone());
             return Err(refuse("exception", format!("the code threw {message}")));
         }
-        let value = &evaluated.result;
         let kind = serde_json::to_value(&value.r#type)
             .ok()
             .and_then(|kind| kind.as_str().map(str::to_owned))
@@ -21536,6 +21567,9 @@ impl KwinMcp {
             (Some(serde_json::Value::String(text)), _) => text.clone(),
             (Some(other), _) => other.to_string(),
             (None, Some(special)) => special.inner().clone(),
+            // null arrives as an absent value, like undefined, and is told
+            // apart by its subtype.
+            (None, None) if value.subtype == Some(RemoteObjectSubtype::Null) => "null".to_owned(),
             (None, None) => value.description.clone().unwrap_or_else(|| kind.clone()),
         };
         let total = text.chars().count();
