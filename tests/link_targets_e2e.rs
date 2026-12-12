@@ -775,6 +775,33 @@ fn eval_makes_rows_and_keeps_what_the_page_keeps(wire: &mut Wire) {
     let value: Value =
         serde_json::from_str(counted["content"].as_str().expect("JSON")).expect("JSON value");
     assert_eq!(value, json!({"cards": CARDS, "title": "Link fixture"}));
+    // A promise as the last statement is awaited like a top-level await
+    // (#1019): each of these came back as "{}" of type object.
+    for (expression, kind, content) in [
+        ("Promise.resolve('x')", "string", "x"),
+        ("(async () => 'x')()", "string", "x"),
+        ("(async () => ({a: 1}))()", "object", r#"{"a":1}"#),
+        (
+            "const run = async () => { await new Promise(r => setTimeout(r, 300)); return 'late'; }; run()",
+            "string",
+            "late",
+        ),
+        ("Promise.resolve(Promise.resolve(7))", "number", "7"),
+        ("await Promise.resolve('x')", "string", "x"),
+        ("[1, 'two']", "object", r#"[1,"two"]"#),
+        ("null", "object", "null"),
+    ] {
+        let settled = wire.data("browser_eval", json!({"expression": expression}));
+        assert_eq!(settled["content"], content, "{expression}: {settled}");
+        assert_eq!(settled["type"], kind, "{expression}: {settled}");
+    }
+    // A function that was never called is still a function, not its result.
+    let uncalled = wire.data("browser_eval", json!({"expression": "(async () => 'x')"}));
+    assert_eq!(uncalled["type"], "function", "{uncalled}");
+    let rejected = json!({"expression": "Promise.reject(new Error('later'))"});
+    let (reason, message) = wire.refused("browser_eval", rejected);
+    assert_eq!(reason, "exception");
+    assert!(message.contains("later"), "{message}");
     // Its own world: no page variable, and no cookie, storage or password.
     let kept = wire.data(
         "browser_eval",
