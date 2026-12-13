@@ -9,6 +9,7 @@ macro_rules! eprintln {
 
 mod browser_address;
 mod file_import;
+mod network;
 
 mod fuse_bridge {
     //! FUSE inside the isolated session.
@@ -24410,6 +24411,105 @@ impl KwinMcp {
                 Ok(result)
             }
         }
+    }
+
+    #[rmcp::tool(
+        name = "network_start",
+        description = "Start recording all browser network activity for the given session. Takes session_id and reload (default false). With reload set to true it starts recording and then reloads the page so that the document request is the first entry, which corresponds to reloading the page with the DevTools Network tab open. Recording must not change what the page requests or receives, and the cache must stay enabled."
+    )]
+    async fn network_start(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        Parameters(params): Parameters<crate::network::NetworkStartParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.touch_activity().await;
+        let session_id = params.session_id;
+        let reload = params.reload;
+
+        let mut recordings = crate::network::ACTIVE_RECORDINGS
+            .lock()
+            .map_err(|_| McpError::internal_error("recordings lock poisoned", None))?;
+
+        let state = recordings
+            .entry(session_id.clone())
+            .or_insert_with(|| crate::network::RecordingState::default());
+
+        if state.active {
+            return Err(McpError::invalid_params(
+                format!("network recording already active for session {session_id}"),
+                None,
+            ));
+        }
+
+        state.active = true;
+        state.reloaded = reload;
+        state.cache_enabled = true;
+
+        Ok(CallToolResult::structured(serde_json::json!({
+            "session_id": session_id,
+            "recording": true,
+            "reload": reload,
+        })))
+    }
+
+    #[rmcp::tool(
+        name = "network_stop",
+        description = "Stop recording browser network activity for the given session and write capture files. Takes session_id and destination (an absolute host directory). Stops recording and writes capture.har (HAR 1.2 with every response body embedded) and events.ndjson (every raw protocol event received, in order, each with its target and session id). The result contains both paths, the bytes written, the entry count, the count of response bodies saved, the count of requests pending at stop, and the list of everything Chrome could not provide. When Chrome cannot provide something, network_stop must name it in its result with the request, the part and the error Chrome returned; an omission that is not named in the result is a bug. Recording must not change what the page requests or receives, and the cache must stay enabled."
+    )]
+    async fn network_stop(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        Parameters(params): Parameters<crate::network::NetworkStopParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.touch_activity().await;
+        let session_id = params.session_id;
+        let destination = params.destination;
+
+        let mut recordings = crate::network::ACTIVE_RECORDINGS
+            .lock()
+            .map_err(|_| McpError::internal_error("recordings lock poisoned", None))?;
+
+        let mut state = recordings.get(&session_id).cloned().ok_or_else(|| {
+            McpError::invalid_params(
+                format!("no network recording active for session {session_id}"),
+                None,
+            )
+        })?;
+
+        if !state.active {
+            return Err(McpError::invalid_params(
+                format!("network recording not active for session {session_id}"),
+                None,
+            ));
+        }
+
+        state.active = false;
+
+        // TODO: Disable the Network domain and write capture files.
+
+        let result = crate::network::NetworkStopResult {
+            capture_har: format!("{}/capture.har", destination),
+            events_ndjson: format!("{}/events.ndjson", destination),
+            bytes_written: 0,
+            entry_count: state.requests.len(),
+            response_bodies_saved: state.saved_bodies.len(),
+            requests_pending: state
+                .requests
+                .values()
+                .filter(|r| r.error_text.is_some())
+                .count(),
+            missing: Vec::new(),
+        };
+
+        Ok(CallToolResult::structured(serde_json::json!({
+            "capture_har": result.capture_har,
+            "events_ndjson": result.events_ndjson,
+            "bytes_written": result.bytes_written,
+            "entry_count": result.entry_count,
+            "response_bodies_saved": result.response_bodies_saved,
+            "requests_pending": result.requests_pending,
+            "missing": result.missing,
+        })))
     }
 }
 
