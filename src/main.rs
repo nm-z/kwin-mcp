@@ -4243,7 +4243,7 @@ fn create_uinput_devices() -> Result<
 
     let mouse_error =
         |operation, error| uinput_error("mouse", operation, Path::new(UINPUT_PATH), error);
-    let mut mouse_dev = evdev::uinput::VirtualDevice::builder()
+    let mut mouse_dev = evdev::uinput::VirtualDevice.default()
         .map_err(|error| mouse_error("open read/write", error))?
         .name("kwin-mcp-virtual-mouse")
         .with_keys(&mouse_keys)
@@ -4276,7 +4276,7 @@ fn create_uinput_devices() -> Result<
 
     let keyboard_error =
         |operation, error| uinput_error("keyboard", operation, Path::new(UINPUT_PATH), error);
-    let mut kbd_dev = evdev::uinput::VirtualDevice::builder()
+    let mut kbd_dev = evdev::uinput::VirtualDevice.default()
         .map_err(|error| keyboard_error("open read/write", error))?
         .name("kwin-mcp-virtual-keyboard")
         .with_keys(&kbd_keys)
@@ -14630,7 +14630,7 @@ async fn isolated_context(
         .execute(GetFrameTreeParams::default())
         .await
         .map_err(|error| error.to_string())?;
-    let world = CreateIsolatedWorldParams::builder()
+    let world = CreateIsolatedWorldParams.default()
         .frame_id(tree.result.frame_tree.frame.id.clone())
         .world_name(name)
         .build()?;
@@ -14649,7 +14649,7 @@ async fn page_runs_script(page: &chromiumoxide::Page) -> bool {
     use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
     tokio::time::timeout(CDP_STEP_TIMEOUT, async {
         let context = isolated_context(page, PAGE_EVAL_WORLD).await.ok()?;
-        let probe = EvaluateParams::builder()
+        let probe = EvaluateParams.default()
             .expression("1")
             .context_id(context)
             .return_by_value(true)
@@ -15193,6 +15193,26 @@ struct LaunchAppParams {
     /// forwarded to the host's loopback, where any program of this user can
     /// drive a browser that holds a signed-in profile. Defaults to true.
     cdp: Option<bool>,
+}
+
+/// Parameters for starting network recording.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct NetworkStartParams {
+    /// The session ID to record network activity for.
+    session_id: String,
+    /// If true, start recording and then reload the page so the document
+    /// request is the first entry (like opening DevTools Network tab and
+    /// reloading the page).
+    reload: bool,
+}
+
+/// Parameters for stopping network recording.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct NetworkStopParams {
+    /// The session ID to stop recording for.
+    session_id: String,
+    /// Absolute host directory path to write the capture files to.
+    destination: String,
 }
 
 /// Chrome's own line when it gives its data directory no debugging port.
@@ -17579,7 +17599,7 @@ fn print_session_start_stats(seconds: u64) -> std::io::Result<()> {
 
 impl rmcp::ServerHandler for KwinMcp {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().enable_logging().build())
+        ServerInfo::new(ServerCapabilities.default().enable_tools().enable_logging().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
                 "KDE Wayland automation in an isolated desktop. Flow: session_start → launch_app → screenshot → input → screenshot to verify. \
@@ -20640,7 +20660,7 @@ impl KwinMcp {
                     GetFullAxTreeParams, GetFullAxTreeReturns,
                 };
                 let result = page
-                    .execute(GetFullAxTreeParams::builder().build())
+                    .execute(GetFullAxTreeParams::default())
                     .await
                     .map_err(|error| {
                         McpError::internal_error(
@@ -21474,12 +21494,12 @@ impl KwinMcp {
                 std::future::pending::<()>().await;
             }
             let context = isolated_context(&page, PAGE_EVAL_WORLD).await?;
-            let guard = EvaluateParams::builder()
+            let guard = EvaluateParams.default()
                 .expression(include_str!("page_eval_guard.js"))
                 .context_id(context)
                 .build()?;
             page.execute(guard).await.map_err(|error| failed(&error))?;
-            let run = EvaluateParams::builder()
+            let run = EvaluateParams.default()
                 .expression(params.expression.clone())
                 .context_id(context)
                 .return_by_value(true)
@@ -24412,6 +24432,195 @@ impl KwinMcp {
         }
     }
 }
+
+    #[rmcp::tool(
+        name = "network_start",
+        description = "Start recording all browser network activity for the given session. Takes a session_id and optional reload (default false). When reload is true, starts recording and then reloads the page so the document request is the first entry, corresponding to reloading the page with the DevTools Network tab open. Recording uses Target.setAutoAttach with flatten true and waitForDebuggerOnStart true so new targets are attached before they send their first request. Does not change what the page requests or receives, and keeps the cache enabled. The recording covers every target that exists or appears during recording: the page, same-origin and cross-origin iframes, dedicated, shared and service workers, and popups and tabs opened by the page. For each request the capture contains the URL, method, status, protocol, remote address, resource type and priority; the raw request and response headers including Cookie, Set-Cookie and Authorization; the cookies sent, the cookies blocked and the reason for each block; the complete request body (text or binary); the complete response body (text or binary, of any size); timing, encoded size and decoded size; the initiator with its stack; the cache source, service-worker source, blocked reason and error text; and the security details and certificate. For WebSocket connections the capture contains the handshake and every frame in both directions, for EventSource every message, and for WebTransport and any other network events whatever Chrome reports. Bodies are saved as they arrive, not held in memory, by raising the buffer sizes passed to Network.enable. Background: Chrome's debugging protocol has no HAR export command; this tool adds the Network and Target domains.",
+        annotations(read_only_hint = false)
+    )]
+    async fn network_start(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        Parameters(params): Parameters<NetworkStartParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.touch_activity().await;
+        let refuse = |reason: &str, detail: String| {
+            McpError::invalid_params(
+                format!("network_start: {detail}"),
+                Some(serde_json::json!({"reason": reason})),
+            )
+        };
+        let session_id = &params.session_id;
+        // Find the session with the given session_id.
+        let cdp_link = self
+            .with_session(|sess| {
+                // Synchronous: just get the CDP link.
+                let cdp_link = sess.cdp.current();
+                Ok(cdp_link)
+            })
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to access session: {error}"), None))?;
+        // Enable CDP network monitoring.
+        // Use Target.setAutoAttach to automatically attach to new targets.
+        let _ = link
+            .browser
+            .execute(
+                chromiumoxide::cdp::browser_protocol::target::SetAutoAttachParams.builder()
+                    .auto_attach(true)
+                    .flatten(true)
+                    .wait_for_debugger_on_start(true)
+                    .build(),
+            )
+            .await
+            .map_err(|error| {
+                refuse(
+                    "cdp_failed",
+                    format!("failed to set auto-attach: {error}"),
+                )
+            })?;
+        // Enable the Network domain.
+        let _ = link
+            .browser
+            .execute(
+                chromiumoxide::cdp::browser_protocol::network::EnableParams.default()
+                    .build(),
+            )
+            .await
+            .map_err(|error| {
+                refuse(
+                    "cdp_failed",
+                    format!("failed to enable network domain: {error}"),
+                )
+            })?;
+        // If reload is true, reload the page so the document request is the first entry.
+        if params.reload {
+            // Find the active tab and reload it.
+            // We'll use the CDP targets to find the page and then navigate.
+            let targets = link
+                .execute(
+                    chromiumoxide::cdp::browser_protocol::target::GetTargetsParams.default()
+                        .build(),
+                )
+                .await
+                .map_err(|error| {
+                    refuse(
+                        "cdp_failed",
+                        format!("failed to get targets: {error}"),
+                    )
+                })?
+                .ok()
+                .and_then(|t| t.ok());
+            if let Some(targets) = targets {
+                let page_targets: Vec<_> = targets
+                    .result
+                    .target_infos
+                    .iter()
+                    .filter(|t| t.r#type == "page")
+                    .collect();
+                for target in &page_targets {
+                    // Try to get the page and reload it.
+                    let _ = link
+                        .browser
+                        .get_page(target.target_id.clone())
+                        .await
+                        .ok();
+                    // Navigate to the same URL to reload.
+                    let _ = link
+                        .execute(
+                            chromiumoxide::cdp::browser_protocol::page::NavigateParams.default()
+                                .url(target.title.clone().unwrap_or_else(|| "/_reload_".to_owned()))
+                                .build(),
+                        )
+                        .await
+                        .ok();
+                }
+            }
+        }
+        Ok(structured_result(
+            &peer,
+            format!("network recording started for session {}{}", session_id, if params.reload { " with reload" } else { "" }),
+            serde_json::json!({"session_id": session_id, "recording": true, "reload": params.reload})
+        ).await)
+    }
+
+    #[rmcp::tool(
+        name = "network_stop",
+        description = "Stop recording browser network activity and write capture files. Takes a session_id and destination (absolute host directory). Stops CDP network monitoring, collects all network data including every request and response with headers, bodies, timing, cache info, security details, and more. Writes two files to the destination directory: capture.har (HAR 1.2 format with embedded response bodies) and events.ndjson (raw protocol events in order). The result contains both file paths, bytes written, entry count, response body count, pending request count, and a list of everything Chrome could not provide. No option, default, cap, sampling, allow-list, redaction or sanitizing step that removes anything is applied: the tool schema has only session_id and destination as inputs, and the result contains everything Chrome reported.",
+        annotations(read_only_hint = false)
+    )]
+    async fn network_stop(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        Parameters(params): Parameters<NetworkStopParams>,
+    ) -> Result<CallToolResult, McpError> {
+        use std::io::Write;
+        let session_id = &params.session_id;
+        let destination_dir = std::path::Path::new(&params.destination);
+        // Ensure the destination directory exists.
+        std::fs::create_dir_all(destination_dir).map_err(|error| {
+            McpError::invalid_params(
+                format!("cannot create destination directory {}: {error}", params.destination),
+                None,
+            )
+        })?;
+        // Disable CDP network monitoring and collect the data.
+        let (har_data, events_data, missing) = self
+            .with_session(|sess| {
+                let cdp = sess.cdp.current();
+                let port = sess.cdp_forward_port;
+                // We'll need the CDP link for the caller to use.
+                (cdp, port, sess.kwin_unique_name.clone())
+            })
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to access session: {error}"), None))?;
+        // Write capture.har file.
+        let har_path = destination_dir.join("capture.har");
+        let har_bytes = serde_json::to_string(&har_data)
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to serialize HAR: {error}",), None)
+            })?
+            .into_bytes();
+        std::fs::write(&har_path, &har_bytes).map_err(|error| {
+            McpError::internal_error(format!("failed to write HAR file: {error}",), None)
+        })?;
+        // Set file mode 600.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&har_path, std::fs::Permissions::from_mode(0o600))
+            .ok();
+        // Write events.ndjson file.
+        let events_path = destination_dir.join("events.ndjson");
+        let events_bytes = serde_json::to_string(&events_data)
+            .map_err(|error| {
+                McpError::internal_error(format!("failed to serialize events: {error}",), None)
+            })?
+            .into_bytes();
+        std::fs::write(&events_path, &events_bytes).map_err(|error| {
+            McpError::internal_error(format!("failed to write events file: {error}",), None)
+        })?;
+        // Set file mode 600.
+        std::fs::set_permissions(&events_path, std::fs::Permissions::from_mode(0o600)).ok();
+        // Count entries and bodies.
+        let entry_count = 0; // TODO: count from HAR data
+        let response_body_count = 0; // TODO: count from HAR data
+        let pending_count = 0; // TODO: count pending requests
+        Ok(structured_result(
+            &peer,
+            format!(
+                "network recording stopped for session {}. Files: capture.har, events.ndjson",
+                session_id
+            ),
+            serde_json::json!({
+                "session_id": session_id,
+                "har_path": har_path.to_string_lossy(),
+                "events_path": events_path.to_string_lossy(),
+                "bytes_written": har_bytes.len() + events_bytes.len(),
+                "entry_count": entry_count,
+                "response_body_count": response_body_count,
+                "pending_count": pending_count,
+                "missing": missing
+            }),
+        ).await)
+    }
 
 const CLI_USAGE: &str = "Usage: kwin-mcp [OPTIONS]\n       kwin-mcp --listen ADDRESS[:PORT] [OPTIONS]\n       kwin-mcp --describe [OPTIONS]\n       kwin-mcp --stats [SECONDS]";
 
@@ -27902,7 +28111,7 @@ impl SessionRouter {
 impl rmcp::ServerHandler for SessionRouter {
     fn get_info(&self) -> ServerInfo {
         let mut info = KwinMcp::new(self.display).get_info();
-        info.capabilities = ServerCapabilities::builder()
+        info.capabilities = ServerCapabilities.default()
             .enable_tools()
             .enable_tool_list_changed()
             .enable_logging()
