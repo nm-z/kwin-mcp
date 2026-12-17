@@ -958,6 +958,10 @@ which source produced it.
 
 ## Sessions and reloads
 
+### Multiple downloads
+
+In its own copy of each Chromium profile's `Preferences`, a session allows a site to start several downloads (`profile.default_content_setting_values.automatic_downloads` = 1) ([#1007](https://github.com/nm-z/kwin-mcp/issues/1007)). Without that setting, every scripted download after a page's first waited behind Chrome's "Download multiple files" prompt, and no tool reported the prompt. The host profile is not changed. A per-site Block that the user chose on the host still applies.
+
 ### Browser cookie continuity
 
 When a session stops, kwin-mcp saves its Chromium profile cookie databases under
