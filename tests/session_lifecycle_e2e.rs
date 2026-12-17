@@ -3944,17 +3944,14 @@ fn browser_cookie_deletion_survives_stale_sessions_and_expiry_is_pruned() {
         "{result}"
     );
     let restored = rusqlite::Connection::open(exported).expect("restored jar");
-    let removed: i64 = restored
+    let (live, expired, kept): (i64, i64, i64) = restored
         .query_row(
-            "SELECT count(*) FROM cookies WHERE name IN ('removed','expired')",
+            "SELECT sum(name='removed'),sum(name='expired'),max(CASE WHEN name='kept' AND top_frame_site_key='' THEN last_update_utc END) FROM cookies",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         )
-        .expect("deleted count");
-    assert_eq!(
-        removed, 0,
-        "old host jar resurrected removed or expired cookie"
-    );
+        .expect("check host precedence, expiry and failed session updates");
+    assert_eq!((live, expired, kept), (1, 0, 10));
     let hidden = call_tool(
         &mut client,
         11,
