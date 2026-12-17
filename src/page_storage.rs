@@ -928,7 +928,19 @@ fn is_leveldb(path: &Path) -> bool {
 fn origin_sequence(parts: &[PathBuf]) -> Result<Option<u64>> {
     for part in parts {
         if is_leveldb(part) && part.join("CURRENT").is_file() {
-            return Ok(Some(leveldb_state(part)?.last_sequence));
+            match leveldb_state(part) {
+                Ok(state) => return Ok(Some(state.last_sequence)),
+                // Empty CURRENT or a directory in place of the manifest.
+                // Skip this unusable database without hiding other I/O errors.
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::IsADirectory) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(None)
@@ -1587,6 +1599,19 @@ mod tests {
         ] {
             assert_eq!(std::fs::read_to_string(out.join(file))?, expected, "{file}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn origin_sequence_skips_manifest_that_is_a_directory() -> Result<()> {
+        let root = scratch("manifest-dir")?;
+        let origin = root.join("origin.indexeddb.leveldb");
+        private_dir(&origin)?;
+        std::fs::write(origin.join("CURRENT"), "MANIFEST-000001\n")?;
+        std::fs::create_dir(origin.join("MANIFEST-000001"))?;
+        let result = origin_sequence(&[origin])?;
+        assert_eq!(result, None);
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
