@@ -548,6 +548,21 @@ remain positive. For example:
 {"memory_high":8,"memory_max":10,"memory_swap_max":6}
 ```
 
+For Chrome on a copied, signed-in profile, use the default 8 GiB cap when
+possible. Budget at least 3 GiB per desktop for a normal launch. This is a
+planning minimum, not a guaranteed bound. Extensions, tabs and graphics
+can push it higher. [A 2 GiB cap killed Chrome during page load](https://github.com/nm-z/kwin-mcp/issues/1024).
+If constrained to 2 GiB, also set `memory_high` to 2 or less and try this
+`launch_app` command in a fresh session before any browser starts.
+
+```sh
+google-chrome-stable --disable-extensions --disable-gpu --renderer-process-limit=2 --disable-sync --disable-background-networking
+```
+
+These switches disable extension workers, hardware acceleration and sync.
+Use the normal launch for work that needs them. The wrapper already selects
+ANGLE OpenGL and disables Vulkan when no ANGLE backend was explicitly set.
+
 The result and `session_list` report the actual byte limits and owned scope.
 Input and screenshot calls sample the session cgroup before and after the
 operation. When RAM reaches `memory.high`, the cgroup's `memory.events high`
