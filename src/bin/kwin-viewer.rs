@@ -143,6 +143,150 @@ fn open_input_activity(session: &std::path::Path) -> anyhow::Result<std::fs::Fil
     }
 }
 
+/// Appends the keys a viewer forwards into the session input log and tracks
+/// which ones it currently holds down. The keys then appear in the log with
+/// source "viewer" so a stuck modifier can be traced, the held set drives the
+/// release-on-exit, and its modifier names go to the viewer-held file that
+/// window_list reads (#1006). The three injecting entry points — the local
+/// viewer, `--serve` and `--stream-serve` — each own one.
+struct KeyAudit {
+    log: Mutex<Option<std::fs::File>>,
+    held: Mutex<std::collections::BTreeSet<u32>>,
+    held_path: std::path::PathBuf,
+}
+
+impl KeyAudit {
+    /// Open the session input log named by KWIN_MCP_INPUT_LOG for appending (the
+    /// server sets it to the same file it writes agent events to) and start with
+    /// nothing held, clearing a stale held file an earlier viewer left.
+    fn new(session: &std::path::Path) -> Arc<Self> {
+        let log = std::env::var_os("KWIN_MCP_INPUT_LOG")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .inspect_err(|error| {
+                        eprintln!(
+                            "kwin-viewer: cannot append forwarded keys to input log {}: {error}",
+                            path.display()
+                        );
+                    })
+                    .ok()
+            });
+        let held_path = session.join(kwin_mcp::VIEWER_HELD_FILE);
+        let _ = std::fs::remove_file(&held_path);
+        Arc::new(Self {
+            log: Mutex::new(log),
+            held: Mutex::new(std::collections::BTreeSet::new()),
+            held_path,
+        })
+    }
+
+    /// Record one forwarded key transition: update the held set and its file and
+    /// append the event to the session input log. `released_by` names why a
+    /// release was synthesized rather than sent by the user (focus loss, exit).
+    fn record_key(&self, code: u32, pressed: bool, released_by: Option<&str>) {
+        let modifier = modifier_name(code);
+        {
+            let mut held = self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pressed {
+                held.insert(code);
+            } else {
+                held.remove(&code);
+            }
+            if modifier.is_some() {
+                self.write_held(&held);
+            }
+        }
+        let mut guard = self
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(file) = guard.as_mut() else {
+            return;
+        };
+        let Ok((mono, wall)) = kwin_mcp::input_clock() else {
+            return;
+        };
+        let mut record = serde_json::json!({
+            "type": "event", "source": "viewer", "event": "key",
+            "pressed": pressed,
+            "monotonic_ns": mono, "wall_time_unix_ns": wall,
+        });
+        // Keep non-modifier key identities in memory only. Viewers are used
+        // for passwords and OTPs; their text must not be reconstructible.
+        if modifier.is_some() {
+            record["keycode"] = serde_json::json!(code);
+        }
+        if let Some(reason) = released_by {
+            record["released_by"] = serde_json::json!(reason);
+        }
+        if let Ok(mut line) = serde_json::to_vec(&record) {
+            line.push(b'\n');
+            if let Err(error) = std::io::Write::write_all(file, &line) {
+                eprintln!("kwin-viewer: input log append failed: {error}");
+                *guard = None;
+            }
+        }
+    }
+
+    /// Publish the modifier names currently held to the viewer-held file, or
+    /// remove it when none remain, so window_list reports a live view.
+    fn write_held(&self, held: &std::collections::BTreeSet<u32>) {
+        let names = held_modifier_names(held);
+        if names.is_empty() {
+            let _ = std::fs::remove_file(&self.held_path);
+            return;
+        }
+        let temporary = self
+            .held_path
+            .with_extension(format!("{}.tmp", std::process::id()));
+        if let Ok(mut file) = std::fs::File::create_new(&temporary) {
+            if serde_json::to_writer(&mut file, &names).is_ok()
+                && std::fs::rename(&temporary, &self.held_path).is_ok()
+            {
+                return;
+            }
+            let _ = std::fs::remove_file(temporary);
+        }
+    }
+
+    /// The evdev codes the viewer still holds down, for release on exit.
+    fn held_keys(&self) -> Vec<u32> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+}
+
+/// The modifier names among a set of held evdev codes, in a stable order and
+/// with the left and right key of each modifier collapsed to one name, for the
+/// viewer-held file (#1006).
+fn modifier_name(code: u32) -> Option<&'static str> {
+    use evdev::KeyCode as K;
+    match K::new(u16::try_from(code).ok()?) {
+        K::KEY_LEFTCTRL | K::KEY_RIGHTCTRL => Some("ctrl"),
+        K::KEY_LEFTSHIFT | K::KEY_RIGHTSHIFT => Some("shift"),
+        K::KEY_LEFTALT | K::KEY_RIGHTALT => Some("alt"),
+        K::KEY_LEFTMETA | K::KEY_RIGHTMETA => Some("super"),
+        _ => None,
+    }
+}
+
+fn held_modifier_names(held: &std::collections::BTreeSet<u32>) -> Vec<&'static str> {
+    let names: std::collections::BTreeSet<_> =
+        held.iter().copied().filter_map(modifier_name).collect();
+    names.into_iter().collect()
+}
+
 /// Atomically publish the viewer's lifecycle state: starting,
 /// ready (the first session frame's render graph was submitted successfully), closed, or failed.
 fn write_status(session: &std::path::Path, state: &str, detail: &str) {
@@ -917,11 +1061,24 @@ impl SenderClipboard {
     }
 }
 
-const USAGE: &str = "usage: kwin-viewer /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --remote HOST /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --serve /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --stream HOST:PORT STATUS_DIR          (started by kwin-mcp viewer_open)\n       kwin-viewer --stream-serve /tmp/kwin-mcp-<pid> width height [--link-mbps N]   (started by kwin-mcp --listen)";
+const USAGE: &str = "usage: kwin-viewer /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --remote HOST /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --serve /tmp/kwin-mcp-<pid> [width height]\n       kwin-viewer --stream HOST:PORT STATUS_DIR          (started by kwin-mcp viewer_open)\n       kwin-viewer --stream-serve /tmp/kwin-mcp-<pid> width height [--link-mbps N]   (started by kwin-mcp --listen)\n       kwin-viewer --version | -V\n       kwin-viewer --help | -h";
 
 fn main() -> anyhow::Result<()> {
     let mut argv = std::env::args().skip(1).peekable();
     match argv.peek().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some("-V" | "--version") => {
+            println!(
+                "kwin-viewer v{}.{} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("BUILD_NUMBER"),
+                env!("GIT_HASH")
+            );
+            Ok(())
+        }
         Some("--serve") => {
             argv.next();
             serve(argv)
@@ -1170,8 +1327,17 @@ fn session_title(path: &std::path::Path) -> String {
         .unwrap_or_else(|_| session_title_fallback(path))
 }
 
-fn run(session_dir: String, mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
-    let virt = parse_size(&mut argv)?;
+fn viewer_options(argv: impl Iterator<Item = String>) -> anyhow::Result<((u32, u32), bool)> {
+    let mut args = argv.peekable();
+    let before = args.next_if(|v| v == "--frameless").is_some();
+    let size = parse_size(&mut args)?;
+    let after = args.next_if(|v| v == "--frameless").is_some();
+    anyhow::ensure!(args.next().is_none(), "{USAGE}");
+    Ok((size, before || after))
+}
+
+fn run(session_dir: String, argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let (virt, frameless) = viewer_options(argv)?;
     let session_path = std::path::PathBuf::from(&session_dir);
     anyhow::ensure!(
         session_path.join("wayland-0").exists(),
@@ -1189,6 +1355,21 @@ fn run(session_dir: String, mut argv: impl Iterator<Item = String>) -> anyhow::R
     // One signal for the whole process. Every thread created below watches it,
     // and every one of them sets it when its own connection ends.
     let shutdown = Shutdown::default();
+
+    // A server-initiated close (viewer_close, a session stop) sends SIGTERM.
+    // Catch the stop signals so the window loop leaves through its ordered
+    // teardown, which releases held keys, instead of the process dying and
+    // leaving a modifier stuck in the session (#1006). The handler only stores
+    // an atomic, which is async-signal-safe; the loop polls it and exits.
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let shutdown = shutdown.clone();
+        // SAFETY: Shutdown::request only does an atomic store.
+        if let Err(error) =
+            unsafe { signal_hook_registry::register(signal, move || shutdown.request()) }
+        {
+            eprintln!("kwin-viewer: cannot catch signal {signal}: {error}");
+        }
+    }
 
     let host_numlock = NumLockWatcher::spawn(Connection::connect_to_env()?, "host", &shutdown)?;
     let isolated_numlock_sock = UnixStream::connect(session_path.join("wayland-0"))?;
@@ -1228,6 +1409,7 @@ fn run(session_dir: String, mut argv: impl Iterator<Item = String>) -> anyhow::R
             fake_input: link.fake_input.clone(),
             conn: link.conn.clone(),
             activity: open_input_activity(&session_path)?,
+            audit: KeyAudit::new(&session_path),
         },
         last_pos: None,
         held_buttons: 0,
@@ -1245,7 +1427,13 @@ fn run(session_dir: String, mut argv: impl Iterator<Item = String>) -> anyhow::R
         &mut input_state,
         Some((&numlock, &link.fake_input, &link.conn)),
         None,
+        frameless,
     );
+
+    // Whatever ended the window loop — the user closing it, a caught stop
+    // signal, or an error — release any keys still held so a modifier does not
+    // stay stuck in the session (#1006). The Wayland link is still open here.
+    input_state.out.release_held("viewer exit");
 
     // Ordered teardown, reached on every exit including a window error, which
     // is why the run result is held instead of propagated straight away.
@@ -1332,6 +1520,7 @@ fn window_loop(
     input_state: &mut InputState,
     numlock: Option<(&NumLockSync, &OrgKdeKwinFakeInput, &Connection)>,
     stream: Option<&StreamStats>,
+    frameless: bool,
 ) -> anyhow::Result<()> {
     let initial_title = title.text();
     let initial_scale = (INITIAL_VIEWER_WIDTH / f64::from(virt.0))
@@ -1343,7 +1532,11 @@ fn window_loop(
     );
     let surface = Arc::new(Mutex::new(None::<vk::SurfaceFormatKHR>));
     let window = WindowBuilder::default()
-        .window(|wa| wa.with_title(&initial_title).with_inner_size(initial_size))
+        .window(|wa| {
+            wa.with_title(&initial_title)
+                .with_inner_size(initial_size)
+                .with_decorations(!frameless)
+        })
         // Mailbox presentation: a present never waits for the compositor to
         // show the previous one, which it does not do while the window is
         // not shown. Redraws of a shown window still follow the compositor's
@@ -1799,6 +1992,7 @@ fn serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         fake_input: link.fake_input.clone(),
         conn: link.conn.clone(),
         activity: open_input_activity(&session_path)?,
+        audit: KeyAudit::new(&session_path),
     };
 
     let submitted = Arc::new(AtomicBool::new(false));
@@ -1824,6 +2018,9 @@ fn serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
                         input.send(op);
                     }
                 }
+                // The client's ssh pipe closed: the remote viewer is gone.
+                // Release anything it left held before the capture ends (#1006).
+                input.release_held("remote viewer disconnect");
                 shutdown.request();
             })?;
     }
@@ -1932,7 +2129,7 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     ensure_host_display()?;
     let host = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
     let session_dir = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
-    let virt = parse_size(&mut argv)?;
+    let (virt, frameless) = viewer_options(argv)?;
     let plain = |text: &str| {
         !text.is_empty()
             && text
@@ -1962,7 +2159,13 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let title = Arc::new(Mutex::new(session_title_fallback(std::path::Path::new(
         &session_dir,
     ))));
-    let mut child = std::process::Command::new("ssh")
+    // Carry the session input log path to the `--serve` side, if the caller set
+    // it, so the keys it injects are appended to the same log there (#1006).
+    let input_log = std::env::var("KWIN_MCP_INPUT_LOG")
+        .ok()
+        .filter(|value| plain(value));
+    let mut command = std::process::Command::new("ssh");
+    command
         .args([
             "-T",
             "-o",
@@ -1972,7 +2175,12 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "-o",
             "ServerAliveCountMax=3",
         ])
-        .arg(&host)
+        .arg(&host);
+    if let Some(log) = &input_log {
+        // `env VAR=value cmd` sets it for the remote command only.
+        command.arg("env").arg(format!("KWIN_MCP_INPUT_LOG={log}"));
+    }
+    let mut child = command
         .arg(&remote_bin)
         .args([
             "--serve",
@@ -2032,6 +2240,7 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         &mut input_state,
         None,
         None,
+        frameless,
     );
     shutdown.request();
     // Closing the pipe ends `--serve` on the far side; ssh then exits.
@@ -2927,6 +3136,7 @@ fn stream_sender(
         fake_input: link.fake_input.clone(),
         conn: link.conn.clone(),
         activity: open_input_activity(session_path)?,
+        audit: KeyAudit::new(session_path),
     };
     // This session's clipboard, and no other: the frame socket was paired
     // with this session by its ticket. Without it the stream runs unbridged.
@@ -3004,7 +3214,9 @@ fn stream_sender(
                     Op::Motion(..) | Op::Button(..) | Op::Axis(..) | Op::Key(..) => input.send(op),
                 }
             }
-            // The frame socket ended: the capture ends with it.
+            // The frame socket ended: the capture ends with it. Release any
+            // keys the remote viewer left held before it does (#1006).
+            input.release_held("remote viewer disconnect");
             shutdown.request();
             mailbox.1.notify_all();
         }
@@ -3510,8 +3722,9 @@ fn receive_picture(
 fn run_stream(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let authority = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
     let status_dir = PathBuf::from(argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?);
+    let frameless = argv.next().as_deref() == Some("--frameless");
     write_status(&status_dir, "starting", "connecting to the session's host");
-    let result = stream_viewer(&authority, &status_dir);
+    let result = stream_viewer(&authority, &status_dir, frameless);
     match &result {
         Ok(()) => write_status(
             &status_dir,
@@ -3909,7 +4122,11 @@ enum Wrote {
     Replaced((FrameSink, Option<u64>)),
 }
 
-fn stream_viewer(authority: &str, status_dir: &std::path::Path) -> anyhow::Result<()> {
+fn stream_viewer(
+    authority: &str,
+    status_dir: &std::path::Path,
+    frameless: bool,
+) -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
     ensure_host_display()?;
     let ticket = std::env::var(remote::TICKET_ENV).map_err(|_| {
@@ -4271,6 +4488,7 @@ fn stream_viewer(authority: &str, status_dir: &std::path::Path) -> anyhow::Resul
         &mut input_state,
         None,
         Some(&stats),
+        frameless,
     );
     shutdown.request();
     // Dropping the queue closes the socket, which ends the capture on the
@@ -4435,6 +4653,7 @@ enum InputOut {
         fake_input: OrgKdeKwinFakeInput,
         conn: Connection,
         activity: std::fs::File,
+        audit: Arc<KeyAudit>,
     },
     Remote(OpSink),
 }
@@ -4446,7 +4665,11 @@ impl InputOut {
                 fake_input,
                 conn,
                 activity,
+                audit,
             } => {
+                if let Op::Key(code, state) = op {
+                    audit.record_key(code, state != 0, None);
+                }
                 if !matches!(op, Op::Presented | Op::Size(..)) {
                     // The marker's time is the last input; its content names the
                     // kind, so a pause the user did not cause can be traced.
@@ -4471,6 +4694,36 @@ impl InputOut {
             }
             InputOut::Remote(sink) => sink.send(op),
         }
+    }
+
+    /// Release every key the local injector still holds down, logging each as a
+    /// synthesized release named by `reason`, so a modifier held when the viewer
+    /// exits does not stay stuck in the session (#1006). A no-op for a remote
+    /// sink: the session-side `--serve`/`--stream-serve` injector releases when
+    /// its own frame socket or pipe closes.
+    fn release_held(&self, reason: &str) {
+        let InputOut::Local {
+            fake_input,
+            conn,
+            audit,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let held = audit.held_keys();
+        if held.is_empty() {
+            return;
+        }
+        for code in &held {
+            fake_input.keyboard_key(*code, 0);
+            audit.record_key(*code, false, Some(reason));
+        }
+        let _ = conn.flush();
+        eprintln!(
+            "kwin-viewer: {reason} — released {} held key(s) in the session",
+            held.len()
+        );
     }
 }
 
@@ -5424,5 +5677,95 @@ mod wire_tests {
         }
         assert!(read_frame(&mut input, None)?.is_none());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod key_audit_tests {
+    use super::*;
+
+    // Build a KeyAudit writing to a throwaway directory, bypassing the env the
+    // real one reads, so the log append and held tracking can be checked.
+    fn audit(dir: &std::path::Path) -> std::io::Result<Arc<KeyAudit>> {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("input.jsonl"))?;
+        Ok(Arc::new(KeyAudit {
+            log: Mutex::new(Some(log)),
+            held: Mutex::new(std::collections::BTreeSet::new()),
+            held_path: dir.join(kwin_mcp::VIEWER_HELD_FILE),
+        }))
+    }
+
+    fn records(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(dir.join("input.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    fn held_file(dir: &std::path::Path) -> Option<Vec<String>> {
+        std::fs::read_to_string(dir.join(kwin_mcp::VIEWER_HELD_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    fn scratch(name: &str) -> std::io::Result<std::path::PathBuf> {
+        let dir =
+            std::env::temp_dir().join(format!("kwin-mcp-keyaudit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn a_forwarded_key_is_logged_with_its_source() -> std::io::Result<()> {
+        let dir = scratch("logged")?;
+        let audit = audit(&dir)?;
+        let shift = evdev_code(evdev::KeyCode::KEY_LEFTSHIFT);
+        audit.record_key(shift, true, None);
+        let record = records(&dir).pop().ok_or(std::io::ErrorKind::NotFound)?;
+        assert_eq!(record["source"], "viewer");
+        assert_eq!(record["event"], "key");
+        assert_eq!(record["pressed"], true);
+        assert_eq!(record["keycode"], shift);
+        assert_eq!(held_file(&dir), Some(vec!["shift".to_owned()]));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_the_last_modifier_clears_the_held_file() -> std::io::Result<()> {
+        let dir = scratch("cleared")?;
+        let audit = audit(&dir)?;
+        let ctrl = evdev_code(evdev::KeyCode::KEY_LEFTCTRL);
+        audit.record_key(ctrl, true, None);
+        audit.record_key(30, true, None); // a letter: held, but not a modifier
+        assert!(
+            records(&dir)
+                .last()
+                .is_some_and(|r| r.get("keycode").is_none())
+        );
+        assert_eq!(held_file(&dir), Some(vec!["ctrl".to_owned()]));
+        assert!(audit.held_keys().contains(&ctrl));
+        audit.record_key(ctrl, false, Some("viewer exit"));
+        let record = records(&dir).pop().ok_or(std::io::ErrorKind::NotFound)?;
+        assert_eq!(record["pressed"], false);
+        assert_eq!(record["released_by"], "viewer exit");
+        assert_eq!(held_file(&dir), None);
+        assert!(!audit.held_keys().contains(&ctrl));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn the_held_file_collapses_left_and_right_modifiers() {
+        let mut held = std::collections::BTreeSet::new();
+        held.insert(evdev_code(evdev::KeyCode::KEY_RIGHTSHIFT));
+        held.insert(evdev_code(evdev::KeyCode::KEY_LEFTCTRL));
+        held.insert(30); // a letter is not a modifier
+        assert_eq!(held_modifier_names(&held), vec!["ctrl", "shift"]);
     }
 }
