@@ -928,14 +928,19 @@ fn is_leveldb(path: &Path) -> bool {
 fn origin_sequence(parts: &[PathBuf]) -> Result<Option<u64>> {
     for part in parts {
         if is_leveldb(part) && part.join("CURRENT").is_file() {
-            let Ok(current) = std::fs::read(part.join("CURRENT")) else {
-                continue;
-            };
-            let manifest = String::from_utf8_lossy(&current).trim().to_owned();
-            if !part.join(&manifest).is_file() {
-                continue;
+            match leveldb_state(part) {
+                Ok(state) => return Ok(Some(state.last_sequence)),
+                // Empty CURRENT or a directory in place of the manifest.
+                // Skip this unusable database without hiding other I/O errors.
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::IsADirectory) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
-            return Ok(Some(leveldb_state(part)?.last_sequence));
         }
     }
     Ok(None)
