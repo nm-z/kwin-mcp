@@ -1004,6 +1004,12 @@ fn normalize_accessible_text(text: &str) -> String {
         .collect()
 }
 
+// Rich math editors can expose only cursor padding through AT-SPI (#1027).
+// Padding never proves that any particular character was entered.
+fn math_padding(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c == '\u{2000}')
+}
+
 /// Whether `after` is `before` with `inserted` added at one position. The
 /// candidate positions are those where `before`'s prefix and suffix both
 /// survive in `after`; a typing receipt then needs the inserted text there.
@@ -1997,6 +2003,9 @@ impl TextReceipt {
                 if normalized_observed == self.expected {
                     return Ok::<&'static str, anyhow::Error>("atspi_focused_text");
                 }
+                if poll_count >= 5 && math_padding(&observed) && !self.input.trim().is_empty() {
+                    return Ok("atspi_math_padding");
+                }
                 if normalized_observed != self.before
                     && !self.ambiguous_frame
                     && reformatted_text(&self.expected, &normalized_observed)
@@ -2083,6 +2092,9 @@ impl TextReceipt {
             TEXT_DELIVERY_TIMEOUT
         };
         let mut delivery = match tokio::time::timeout(timeout, check).await {
+            Ok(Ok("atspi_math_padding")) => TextDelivery::rich_text_unavailable(
+                expected_count, observed_count, None,
+            ),
             Ok(Ok(method @ "atspi_transformed_blank_line")) => TextDelivery {
                 status: "unverified",
                 method,

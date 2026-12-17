@@ -1245,6 +1245,8 @@ verified in accessible descendants while `observed_field_characters` continues
 to report the focused node's text length; an embedded-object placeholder can
 therefore report one observed character alongside a verified full value.
 Otherwise `unverified` warns that the application text has not been confirmed.
+An editor exposing only U+2000 padding after typing returns an unverified
+rich-text receipt. Inspect the visible expression before submitting it.
 When a timed-out check has seen U+FFFC in the focused text or a descendant, it
 reports `unverified` because embedded rich-text content may not be fully
 exposed through AT-SPI. When multiple accessibility windows have the same
