@@ -33534,6 +33534,23 @@ mod overlay_floor_tests {
 }
 
 #[cfg(test)]
+fn spawn_retry(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    // A concurrent fork can inherit the writer until exec. A permanent
+    // writer must still report its original error rather than hang the suite.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match cmd.output() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY)
+                && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result,
+        }
+    }
+}
+
+#[cfg(test)]
 mod browser_alias_tests {
     use super::create_browser_wrappers;
     use std::os::unix::fs::PermissionsExt;
@@ -33548,14 +33565,14 @@ mod browser_alias_tests {
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
         let bin = create_browser_wrappers(&root)?;
         // Only google-chrome-stable exists; the caller typed google-chrome.
-        let run = |name: &str| {
-            std::process::Command::new(bin.join(name))
-                .env(
-                    "PATH",
-                    format!("{}:{}:/usr/bin:/bin", bin.display(), stubs.display()),
-                )
-                .env_remove("KWIN_MCP_CDP_PORT")
-                .output()
+        let run = |name: &str| -> std::io::Result<std::process::Output> {
+            let mut cmd = std::process::Command::new(bin.join(name));
+            cmd.env(
+                "PATH",
+                format!("{}:{}:/usr/bin:/bin", bin.display(), stubs.display()),
+            )
+            .env_remove("KWIN_MCP_CDP_PORT");
+            super::spawn_retry(&mut cmd)
         };
         let aliased = run("google-chrome")?;
         let missing = run("brave")?;
@@ -33642,7 +33659,8 @@ mod browser_substitute_tests {
         /// Runs `name` through the wrapper as launch_app does.
         fn run(&self, name: &str) -> std::io::Result<Ran> {
             let marker = self.root.join("browser-launch-0");
-            let output = std::process::Command::new(self.bin.join(name))
+            let mut command = std::process::Command::new(self.bin.join(name));
+            command
                 .arg("about:blank")
                 .env(
                     "PATH",
@@ -33652,8 +33670,8 @@ mod browser_substitute_tests {
                 .env_remove("CHROME_CONFIG_HOME")
                 .env_remove("XDG_CONFIG_HOME")
                 .env("KWIN_MCP_CDP_PORT", "4321")
-                .env("KWIN_MCP_BROWSER_MARKER", &marker)
-                .output()?;
+                .env("KWIN_MCP_BROWSER_MARKER", &marker);
+            let output = super::spawn_retry(&mut command)?;
             let written = std::fs::read(&marker).ok();
             let _ = std::fs::remove_file(&marker);
             Ok(Ran {
@@ -33848,7 +33866,7 @@ mod default_profile_port_tests {
             if let Some(config_home) = config_home {
                 command.env("CHROME_CONFIG_HOME", config_home);
             }
-            let output = command.output()?;
+            let output = super::spawn_retry(&mut command)?;
             assert!(
                 output.status.success(),
                 "{}",
