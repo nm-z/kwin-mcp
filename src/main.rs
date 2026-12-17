@@ -30206,16 +30206,9 @@ mod host_wayland_scan_tests {
 
     #[test]
     fn the_live_numbered_socket_wins_over_stale_and_unrelated_names() -> std::io::Result<()> {
-        // A directory of its own, so nothing left by another run can answer.
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let runtime = std::env::temp_dir().join(format!(
-            "kwin-mcp-wayland-scan-{}-{unique}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&runtime);
-        std::fs::create_dir_all(&runtime)?;
+        // Even TMPDIR alone may exceed the Unix socket path limit.
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let runtime = directory.path().to_owned();
         // A socket file nothing answers a stream connect on, like a dead
         // compositor's. It must never listen: a dropped listener stays open in
         // any child another test has forked and not yet exec'd, and then
@@ -30225,7 +30218,7 @@ mod host_wayland_scan_tests {
         std::fs::write(runtime.join("wayland-0.lock"), [])?;
         std::fs::write(runtime.join("wayland-x"), [])?;
         let found = live_wayland_socket(&runtime);
-        std::fs::remove_dir_all(&runtime)?;
+        directory.close()?;
         assert_eq!(found.as_deref(), Some(std::ffi::OsStr::new("wayland-1")));
         assert_eq!(live_wayland_socket(&runtime), None);
         Ok(())
