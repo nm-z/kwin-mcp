@@ -5942,6 +5942,11 @@ fn is_saved_tabs_dir(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|name| name == "Sessions" || name.starts_with("Sessions_"))
 }
 
+/// Chromium's content setting for a page starting several downloads, and its
+/// value for allowed (`CONTENT_SETTING_ALLOW`).
+const AUTOMATIC_DOWNLOADS: &str = "automatic_downloads";
+const CONTENT_SETTING_ALLOW: i64 = 1;
+
 fn mark_browser_exits_clean(
     plan: &OverlayPlan,
     target: &Path,
@@ -5975,6 +5980,10 @@ fn mark_browser_exits_clean(
                 let profile_prefs = profile_prefs
                     .as_object_mut()
                     .ok_or_else(|| anyhow::anyhow!("profile is not an object"))?;
+                let downloads_configured = profile_prefs
+                    .get("default_content_setting_values")
+                    .and_then(|values| values.get(AUTOMATIC_DOWNLOADS))
+                    .is_some();
                 if profile_prefs
                     .get("exit_type")
                     .and_then(serde_json::Value::as_str)
@@ -5983,6 +5992,7 @@ fn mark_browser_exits_clean(
                         .get("exited_cleanly")
                         .and_then(serde_json::Value::as_bool)
                         == Some(true)
+                    && downloads_configured
                 {
                     return Ok(false);
                 }
@@ -5991,6 +6001,17 @@ fn mark_browser_exits_clean(
                     serde_json::Value::String("Normal".to_owned()),
                 );
                 profile_prefs.insert("exited_cleanly".to_owned(), serde_json::Value::Bool(true));
+                // A page's second scripted download waits on a "Download multiple
+                // files" prompt that no tool reports (#1007). This copy is the
+                // session's, so allowing it changes nothing on the host.
+                let defaults = profile_prefs
+                    .entry("default_content_setting_values")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(defaults) = defaults.as_object_mut() {
+                    defaults
+                        .entry(AUTOMATIC_DOWNLOADS)
+                        .or_insert_with(|| serde_json::json!(CONTENT_SETTING_ALLOW));
+                }
                 let upper = upper_file(plan, &preferences)?;
                 let temporary = upper.with_file_name(".Preferences.kwin-mcp");
                 std::fs::write(&temporary, serde_json::to_vec(&json)?)?;
@@ -33659,8 +33680,9 @@ fn spawn_retry(cmd: &mut std::process::Command) -> std::io::Result<std::process:
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
         match cmd.output() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY)
-                && std::time::Instant::now() < deadline =>
+            Err(e)
+                if e.raw_os_error() == Some(libc::ETXTBSY)
+                    && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }

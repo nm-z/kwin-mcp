@@ -1246,3 +1246,48 @@ fn security_key_replugged() {
         back.name
     );
 }
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome and python3"]
+fn automatic_downloads() {
+    // #1007: a page's second scripted download waited on Chrome's "Download
+    // multiple files" prompt, which no tool reported.
+    require_e2e();
+    let home = test_root().join(format!("kso-dl-{}-{:x}", std::process::id(), nonce()));
+    let profile = home.join(".config/google-chrome/Default");
+    std::fs::create_dir_all(&profile).expect("create profile");
+    std::fs::write(profile.join("Preferences"), "{}").expect("write Preferences");
+    let mut server = Server::start_in(home, &[]);
+    server.start_session();
+    let site = server.workdir.join("site");
+    std::fs::create_dir_all(&site).expect("create site");
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        std::fs::write(site.join(name), name).expect("write download");
+    }
+    std::fs::write(
+        site.join("index.html"),
+        "<title>downloads</title><script>onload=()=>['one.txt','two.txt','three.txt'].forEach((n,i)=>setTimeout(()=>{const a=document.createElement('a');a.href=n;a.download=n;document.body.append(a);a.click()},300*i))</script>",
+    )
+    .expect("write page");
+    server.data(
+        "launch_app",
+        json!({"command": format!("cd {} && python3 -m http.server 38517 --bind 127.0.0.1", site.display()), "expect_window": false}),
+    );
+    server.data(
+        "launch_app",
+        json!({"command": "google-chrome-stable --profile-directory=Default http://127.0.0.1:38517/", "window_timeout_seconds": 60}),
+    );
+    let printed = server.shell(
+        "for i in $(seq 150); do [ -f ~/Downloads/three.txt ] && break; sleep 0.1; done; ls ~/Downloads",
+    );
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        assert!(
+            printed.lines().any(|line| line == name),
+            "{name} missing: {printed}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(profile.join("Preferences")).expect("host profile"),
+        "{}"
+    );
+}
