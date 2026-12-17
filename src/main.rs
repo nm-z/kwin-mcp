@@ -33703,8 +33703,9 @@ fn spawn_retry(cmd: &mut std::process::Command) -> std::io::Result<std::process:
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
         match cmd.output() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY)
-                && std::time::Instant::now() < deadline =>
+            Err(e)
+                if e.raw_os_error() == Some(libc::ETXTBSY)
+                    && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }

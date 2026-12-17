@@ -188,6 +188,7 @@ impl KeyAudit {
     /// append the event to the session input log. `released_by` names why a
     /// release was synthesized rather than sent by the user (focus loss, exit).
     fn record_key(&self, code: u32, pressed: bool, released_by: Option<&str>) {
+        let modifier = modifier_name(code);
         {
             let mut held = self
                 .held
@@ -198,7 +199,9 @@ impl KeyAudit {
             } else {
                 held.remove(&code);
             }
-            self.write_held(&held);
+            if modifier.is_some() {
+                self.write_held(&held);
+            }
         }
         let mut guard = self
             .log
@@ -217,7 +220,7 @@ impl KeyAudit {
         });
         // Keep non-modifier key identities in memory only. Viewers are used
         // for passwords and OTPs; their text must not be reconstructible.
-        if !held_modifier_names(&[code].into_iter().collect()).is_empty() {
+        if modifier.is_some() {
             record["keycode"] = serde_json::json!(code);
         }
         if let Some(reason) = released_by {
@@ -240,10 +243,13 @@ impl KeyAudit {
             let _ = std::fs::remove_file(&self.held_path);
             return;
         }
-        let temporary = self.held_path.with_extension(format!("{}.tmp",std::process::id()));
+        let temporary = self
+            .held_path
+            .with_extension(format!("{}.tmp", std::process::id()));
         if let Ok(mut file) = std::fs::File::create_new(&temporary) {
             if serde_json::to_writer(&mut file, &names).is_ok()
-                && std::fs::rename(&temporary, &self.held_path).is_ok() {
+                && std::fs::rename(&temporary, &self.held_path).is_ok()
+            {
                 return;
             }
             let _ = std::fs::remove_file(temporary);
@@ -264,23 +270,21 @@ impl KeyAudit {
 /// The modifier names among a set of held evdev codes, in a stable order and
 /// with the left and right key of each modifier collapsed to one name, for the
 /// viewer-held file (#1006).
-fn held_modifier_names(held: &std::collections::BTreeSet<u32>) -> Vec<&'static str> {
+fn modifier_name(code: u32) -> Option<&'static str> {
     use evdev::KeyCode as K;
-    let any = |keys: &[K]| keys.iter().any(|key| held.contains(&evdev_code(*key)));
-    let mut names = Vec::new();
-    if any(&[K::KEY_LEFTCTRL, K::KEY_RIGHTCTRL]) {
-        names.push("ctrl");
+    match K::new(u16::try_from(code).ok()?) {
+        K::KEY_LEFTCTRL | K::KEY_RIGHTCTRL => Some("ctrl"),
+        K::KEY_LEFTSHIFT | K::KEY_RIGHTSHIFT => Some("shift"),
+        K::KEY_LEFTALT | K::KEY_RIGHTALT => Some("alt"),
+        K::KEY_LEFTMETA | K::KEY_RIGHTMETA => Some("super"),
+        _ => None,
     }
-    if any(&[K::KEY_LEFTSHIFT, K::KEY_RIGHTSHIFT]) {
-        names.push("shift");
-    }
-    if any(&[K::KEY_LEFTALT, K::KEY_RIGHTALT]) {
-        names.push("alt");
-    }
-    if any(&[K::KEY_LEFTMETA, K::KEY_RIGHTMETA]) {
-        names.push("super");
-    }
-    names
+}
+
+fn held_modifier_names(held: &std::collections::BTreeSet<u32>) -> Vec<&'static str> {
+    let names: std::collections::BTreeSet<_> =
+        held.iter().copied().filter_map(modifier_name).collect();
+    names.into_iter().collect()
 }
 
 /// Atomically publish the viewer's lifecycle state: starting,
@@ -5739,6 +5743,11 @@ mod key_audit_tests {
         let ctrl = evdev_code(evdev::KeyCode::KEY_LEFTCTRL);
         audit.record_key(ctrl, true, None);
         audit.record_key(30, true, None); // a letter: held, but not a modifier
+        assert!(
+            records(&dir)
+                .last()
+                .is_some_and(|r| r.get("keycode").is_none())
+        );
         assert_eq!(held_file(&dir), Some(vec!["ctrl".to_owned()]));
         assert!(audit.held_keys().contains(&ctrl));
         audit.record_key(ctrl, false, Some("viewer exit"));
