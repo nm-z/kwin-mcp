@@ -7455,6 +7455,7 @@ struct KwinMcp {
     path: PathBuf,
     input_gate: Arc<tokio::sync::Mutex<()>>,
     input_order: Arc<InputOrder>,
+    needs_observation: Arc<std::sync::atomic::AtomicBool>,
     session: Arc<tokio::sync::RwLock<Option<Session>>>,
     /// Cleanup ownership of the session workdir under --autoclean. Claimed
     /// before session_start creates the directory and released only once the
@@ -8122,6 +8123,7 @@ impl KwinMcp {
             path: session_workdir_path(),
             input_gate: Arc::new(tokio::sync::Mutex::new(())),
             input_order: Arc::new(InputOrder::default()),
+            needs_observation: Arc::default(),
             workdir: Arc::new(WorkdirOwnership::default()),
             start_gate: Arc::new(tokio::sync::Mutex::new(())),
             start_stage: Arc::new(std::sync::Mutex::new(StartStage {
@@ -19375,7 +19377,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "viewer_open",
-        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. First navigate to the relevant form and show the entry; pass reason with a short instruction for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
+        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. After agent input or a launch, inspect the session with screenshot, browser_read, browser_eval, accessibility_tree or find_ui_elements before opening a new viewer, or it returns not_opened. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
     )]
     async fn viewer_open(
         &self,
@@ -19447,6 +19449,20 @@ impl KwinMcp {
                     &peer,
                     message,
                     serde_json::json!({"status": "already_open", "viewer": viewer}),
+                )
+                .await);
+            }
+            if !running
+                && self
+                    .needs_observation
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                drop(guard);
+                let message = "Inspect the screen after the last input first. Take a screenshot or read the page, then open the viewer only if the user needs to see or act.";
+                return Ok(structured_result(
+                    &peer,
+                    message.to_owned(),
+                    serde_json::json!({"status":"not_opened","retry_safe":true,"reason":message}),
                 )
                 .await);
             }
@@ -25474,7 +25490,7 @@ fn input_tool(name: &str) -> bool {
 }
 
 fn ordered_tool(name: &str) -> bool {
-    input_tool(name) || matches!(name, "clipboard_write" | "clipboard_read")
+    input_tool(name) || matches!(name, "clipboard_write" | "clipboard_read" | "launch_app")
 }
 
 const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other agents' sessions. Use IDs from your own session_start calls, or explicitly attach to a specific existing session authorized by the user with session_attach. Attachment transfers no lifecycle ownership.";
@@ -27598,6 +27614,16 @@ impl SessionRouter {
             }
             viewer.close().await;
         }
+        // Without a ticket the listener only checks the session. It cannot
+        // create a viewer. Ask before spawning a window on the caller's host.
+        let check = self.remote.call(listener, host, request.clone()).await?;
+        if check
+            .structured_content
+            .as_ref()
+            .is_some_and(|v| v["status"] == "not_opened")
+        {
+            return Ok(check);
+        }
         let frameless = request
             .arguments
             .as_ref()
@@ -28115,7 +28141,7 @@ impl SessionRouter {
             if let Some(properties) = properties.as_object_mut() {
                 properties.insert("session_id".to_owned(), serde_json::json!({"type": "string", "description": "Session returned by session_start. Required when several sessions exist. Requests for a live session owned by another same-user kwin-mcp process are forwarded to its owner."}));
                 if tool.name == "launch_app" {
-                    properties.insert("viewer".to_owned(), serde_json::json!({"type": "boolean", "description": "true also opens the live viewer (viewer_open) once the launch has its window, for a user who asked to watch. Defaults to false."}));
+                    properties.insert("viewer".to_owned(), serde_json::json!({"type": "boolean", "description": "Request viewer_open after launch. A new viewer needs an observation first, so take a screenshot and call viewer_open separately if the result says not_opened. Defaults to false."}));
                 }
             }
             let description = tool.description.take().unwrap_or_default();
@@ -28642,6 +28668,16 @@ impl SessionRouter {
                 ));
             }
         }
+        // Mark before submitting even if the operation subsequently fails
+        // after partial input. Only a successful observation can clear it.
+        if agent_input
+            || request.name == "launch_app"
+            || (request.name == "clipboard_write" && !writes_host_clipboard(&request))
+        {
+            session
+                .needs_observation
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let execution = session.clone();
         let operation = request.name.to_string();
         let result = {
@@ -28692,6 +28728,22 @@ impl SessionRouter {
                 call.await
             }
         };
+        if matches!(
+            operation.as_str(),
+            "screenshot"
+                | "browser_read"
+                | "browser_eval"
+                | "accessibility_tree"
+                | "find_ui_elements"
+        ) && result
+            .as_ref()
+            .is_ok_and(|response| response.is_error != Some(true))
+            && let Ok(_idle) = session.input_gate.try_lock()
+        {
+            session
+                .needs_observation
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         let result = if !start && !stop && result.is_err() {
             match session.check_liveness().await {
                 Some(mut death) => result.map_err(|error| {
@@ -29081,7 +29133,8 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
                             state.incoming.insert(request.id.clone());
                             if let rmcp::model::ClientRequest::CallToolRequest(call) =
                                 &mut request.request
-                                && ordered_tool(&call.params.name)
+                                && (ordered_tool(&call.params.name)
+                                    || call.params.name == "viewer_open")
                             {
                                 let mut params = call.params.clone();
                                 if let Ok((_, session)) = self.router.resolve(&mut params) {
