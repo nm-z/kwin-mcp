@@ -2844,6 +2844,7 @@ async fn type_with_profile(
     let mut shifted = false;
     let mut submitted = 0;
     let mut attempted = 0;
+    let editor = target.filter(|field| field.is_padded_editor());
     let result: anyhow::Result<()> = {
         let typing = async {
             let mut held = SentInput::new(eis);
@@ -2857,6 +2858,9 @@ async fn type_with_profile(
                 // Wait only between complete keystrokes. Scheduler delays must
                 // not extend a printable key hold into application autorepeat.
                 tokio::time::sleep_until(began + next_down).await;
+                if let Some(field) = editor {
+                    field.wait_for_editor().await?;
+                }
                 if shift != shifted {
                     held.key(LINUX_KEY_LEFTSHIFT, shift, None)?;
                     shifted = shift;
@@ -2874,14 +2878,18 @@ async fn type_with_profile(
                 held.key(LINUX_KEY_LEFTSHIFT, false, None)?;
             }
             recheck_typing_window(window).await?;
-            if let Some(target) = target {
+            if let Some(field) = editor {
+                field.wait_for_editor().await?;
+            } else if let Some(target) = target {
                 target.recheck_focus().await?;
             }
             Ok(())
         };
         tokio::select! {
             biased;
-            error = watch_typing_target(target, window) => Err(error.into()),
+            // Padded editors check focus synchronously at every send above.
+            // Their window and page guards still run throughout the operation.
+            error = watch_typing_target(target.filter(|_| editor.is_none()), window) => Err(error.into()),
             result = typing => result,
         }
     };
