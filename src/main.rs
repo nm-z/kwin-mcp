@@ -305,8 +305,11 @@ mod input_bridge;
 mod loopback_forward;
 mod netns_holder;
 mod secret_service;
+mod security_keys;
 mod serial_devices;
+mod session_dev;
 mod session_registry;
+mod session_udev;
 mod ui_names;
 use kwin_mcp::remote;
 mod kwin_script {
@@ -4139,6 +4142,23 @@ async fn exec_on_main(command: std::process::Command) -> std::io::Result<std::io
         .map_err(|_| std::io::Error::other("session process owner stopped"))
 }
 
+/// Start a host process of this image that keeps a session's /dev in step
+/// with the host's devices (see session_dev), with its stderr in `log`.
+async fn spawn_device_watcher(
+    log: &Path,
+    arguments: impl IntoIterator<Item = String>,
+) -> std::io::Result<std::process::Child> {
+    let log = std::fs::File::create(log);
+    let mut watcher = std::process::Command::new("/proc/self/exe");
+    watcher
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log.map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from));
+    terminate_with_parent(&mut watcher);
+    spawn_session_child(watcher, false).await
+}
+
 fn terminate_with_parent(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     unsafe {
@@ -4525,6 +4545,8 @@ fn compact_session_result(payload: &mut serde_json::Value) {
             "host_access",
             "serial_devices",
             "serial_warning",
+            "security_keys",
+            "security_key_warning",
         ],
     );
 }
@@ -16651,6 +16673,11 @@ struct SessionStartParams {
     /// optional :port, of a kwin-mcp started there with --listen. Omit for this
     /// machine. Paths in results and arguments then name that machine's files.
     host: Option<String>,
+    /// FIDO security keys to show, as USB vendor:product IDs in hex
+    /// ("1050:0407"). Omit for every hidraw device udev marks as a FIDO token
+    /// that this user may open; [] for none. Other raw HID devices never reach
+    /// a session. A key plugged in or switched on later works as well.
+    security_keys: Option<Vec<String>>,
 }
 
 impl SessionStartParams {
@@ -17778,6 +17805,8 @@ impl KwinMcp {
     ) -> Result<CallToolResult, McpError> {
         let memory = params.memory_config(self.display)?;
         let window_mode = params.window_mode;
+        let key_selection = security_keys::Selection::parse(params.security_keys.as_deref())
+            .map_err(|message| McpError::invalid_params(message, None))?;
         eprintln!(
             "kwin-mcp v{}.{} ({}) session_start",
             env!("CARGO_PKG_VERSION"),
@@ -18511,6 +18540,10 @@ impl KwinMcp {
         // Every host serial device and udev's links to them (#981).
         let serial = serial_devices::host_devices();
         cmd.args(serial_devices::bwrap_args(&serial));
+        // The FIDO security keys selected, and no other raw HID device (#1025).
+        let keys = security_keys::host_keys(&key_selection);
+        cmd.args(security_keys::bwrap_args(&keys));
+        cmd.args(session_udev::bwrap_args());
         cmd.args([
             "--dev-bind",
             "/dev/uinput",
@@ -18714,28 +18747,52 @@ impl KwinMcp {
             }
         };
         // Serial devices plugged in from now on (see serial_devices).
-        let serial_warning = {
-            let log = std::fs::File::create(host_xdg_dir.join("serial-devices.log"));
-            let mut watcher = std::process::Command::new("/proc/self/exe");
-            watcher
-                .arg(serial_devices::WATCH_FLAG)
-                .arg(sandbox_pid.to_string())
-                .args(serial.keys())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(
-                    log.map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from),
-                );
-            terminate_with_parent(&mut watcher);
-            match spawn_session_child(watcher, false).await {
+        let serial_warning = match spawn_device_watcher(
+            &host_xdg_dir.join("serial-devices.log"),
+            [
+                serial_devices::WATCH_FLAG.to_owned(),
+                sandbox_pid.to_string(),
+            ]
+            .into_iter()
+            .chain(serial.keys().cloned()),
+        )
+        .await
+        {
+            Ok(child) => {
+                startup.add_proxy(child);
+                None
+            }
+            Err(error) => {
+                eprintln!("session_start: serial device watcher: {error}");
+                Some(format!(
+                    "serial devices plugged in after session_start are not shown in this session: the watcher did not start ({error})"
+                ))
+            }
+        };
+        // Security keys plugged in, or re-enumerated, from now on.
+        let security_key_warning = if key_selection.is_empty() {
+            None
+        } else {
+            match spawn_device_watcher(
+                &host_xdg_dir.join("security-keys.log"),
+                [
+                    security_keys::WATCH_FLAG.to_owned(),
+                    sandbox_pid.to_string(),
+                    key_selection.argument(),
+                ]
+                .into_iter()
+                .chain(keys.keys().cloned()),
+            )
+            .await
+            {
                 Ok(child) => {
                     startup.add_proxy(child);
                     None
                 }
                 Err(error) => {
-                    eprintln!("session_start: serial device watcher: {error}");
+                    eprintln!("session_start: security key watcher: {error}");
                     Some(format!(
-                        "serial devices plugged in after session_start are not shown in this session: the watcher did not start ({error})"
+                        "security keys plugged in or re-enumerated after session_start are not shown in this session: the watcher did not start ({error})"
                     ))
                 }
             }
@@ -19098,6 +19155,8 @@ impl KwinMcp {
             "host_loopback_warning": host_loopback_warning,
             "serial_devices": serial_devices::report(&serial),
             "serial_warning": serial_warning,
+            "security_keys": security_keys::report(&keys),
+            "security_key_warning": security_key_warning,
             "browsers": browsers,
             "wallet": {
                 "mode": if wallet_snapshot.wallet.is_some() { "session-local copy" } else { "disabled" },
@@ -24827,6 +24886,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Single-threaded as well: it enters the session's user namespace.
         Some(serial_devices::BIND_FLAG) => {
             serial_devices::run_binder(argv)?;
+            return Ok(());
+        }
+        Some(security_keys::WATCH_FLAG) => {
+            security_keys::run_watcher(argv)?;
+            return Ok(());
+        }
+        // Single-threaded as well: it enters the session's user namespace.
+        Some(security_keys::BIND_FLAG) => {
+            security_keys::run_binder(argv)?;
+            return Ok(());
+        }
+        // And this one, to send events in the session's network namespace.
+        Some(session_udev::SEND_FLAG) => {
+            session_udev::run_sender(argv)?;
             return Ok(());
         }
         // One orphan sweep, then exit: kwin-mcp-shim runs this on a timer so

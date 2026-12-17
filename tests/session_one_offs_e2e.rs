@@ -13,6 +13,11 @@
 //!   serial_devices (#981) every host serial device and /dev/serial link is in a session
 //!   serial_hotplug (#981) a serial device plugged in while the session runs can be
 //!                 opened there, and is gone from it once unplugged
+//!   security_keys (#1025) the host's FIDO security keys the user can open are in a
+//!                 session and libfido2 lists them; no other hidraw device is
+//!   security_key_replugged (#1025) a key unplugged and plugged in again while the
+//!                 session runs is announced there by udev events, and answers under
+//!                 its new number
 //!
 //! Run a case with `systemd-run --user --wait --pipe --collect env KWIN_MCP_E2E=1
 //! KWIN_MCP_E2E_SERVER=<binary> <test exe> --ignored --test-threads=1 NAME`.
@@ -1005,5 +1010,239 @@ true"
         printed.matches("No such file").count(),
         2,
         "unplugged ports are still in the session: {printed}"
+    );
+}
+
+/// A host hidraw node: its name, its inode, and whether it is a security key
+/// a session shows, one udev marks as a FIDO token that this user can open
+/// for reading and writing.
+struct Hidraw {
+    name: String,
+    inode: u64,
+    key: bool,
+}
+
+fn host_hidraw() -> Vec<Hidraw> {
+    use std::os::unix::fs::MetadataExt;
+    let mut nodes = Vec::new();
+    for entry in std::fs::read_dir("/dev").expect("read /dev").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("hidraw") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let (_, properties) = output_of(
+            Command::new("udevadm")
+                .args(["info", "--query=property", "--name"])
+                .arg(entry.path()),
+        );
+        let key = properties.lines().any(|line| line == "ID_FIDO_TOKEN=1")
+            && std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+                .is_ok();
+        nodes.push(Hidraw {
+            name,
+            inode: metadata.ino(),
+            key,
+        });
+    }
+    nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    nodes
+}
+
+/// The session's hidraw nodes as `stat` prints them ("/dev/hidraw6 1234"),
+/// then libfido2's list of the keys it reaches.
+const SESSION_HIDRAW: &str =
+    "for node in /dev/hidraw*; do [ -c \"$node\" ] && stat -c '%n %i' \"$node\"; done
+fido2-token -L
+true";
+
+/// The `stat` lines of `SESSION_HIDRAW`'s output.
+fn shown_nodes(printed: &str) -> BTreeSet<String> {
+    printed
+        .lines()
+        .filter(|line| line.starts_with("/dev/hidraw") && !line.contains(':'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, fido2-tools, and a FIDO security key the user can open"]
+fn security_keys() {
+    require_e2e();
+    let host = host_hidraw();
+    let keys: Vec<&Hidraw> = host.iter().filter(|node| node.key).collect();
+    assert!(!keys.is_empty(), "this case needs a FIDO security key");
+    let mut server = Server::start(&[]);
+    let started = server.start_session();
+    let listed: BTreeSet<String> = started["security_keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|key| key["path"].as_str().map(str::to_owned))
+        .collect();
+    let paths: BTreeSet<String> = keys
+        .iter()
+        .map(|key| format!("/dev/{}", key.name))
+        .collect();
+    assert_eq!(listed, paths, "session_start lists other keys: {started}");
+    let printed = server.shell(SESSION_HIDRAW);
+    // The keys, each the host's inode, and no other raw HID device.
+    let expected: BTreeSet<String> = keys
+        .iter()
+        .map(|key| format!("/dev/{} {}", key.name, key.inode))
+        .collect();
+    assert_eq!(shown_nodes(&printed), expected, "{printed}");
+    // libfido2 lists them from sysfs without the host's udev database, as
+    // Chrome does.
+    for path in &paths {
+        assert!(
+            printed
+                .lines()
+                .any(|line| line.starts_with(&format!("{path}: "))),
+            "fido2-token -L does not list {path}: {printed}"
+        );
+    }
+}
+
+/// Write `text` to a sysfs file as root.
+fn sudo_write(path: &Path, text: &str) -> bool {
+    let child = Command::new("sudo")
+        .args(["-n", "tee"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    child.wait().is_ok_and(|status| status.success()) && written
+}
+
+/// A key's HID device unbound from its driver; bound again when the case
+/// ends, however it ends.
+struct Unbound {
+    device: String,
+    driver: PathBuf,
+    bound: bool,
+}
+
+impl Unbound {
+    fn unbind(name: &str) -> Self {
+        let class = PathBuf::from(format!("/sys/class/hidraw/{name}/device"));
+        let device = std::fs::canonicalize(&class)
+            .expect("the key's HID device")
+            .file_name()
+            .expect("HID device name")
+            .to_string_lossy()
+            .into_owned();
+        let driver = std::fs::canonicalize(class.join("driver")).expect("the key's HID driver");
+        assert!(
+            sudo_write(&driver.join("unbind"), &device),
+            "sudo -n tee {}/unbind failed",
+            driver.display()
+        );
+        Self {
+            device,
+            driver,
+            bound: false,
+        }
+    }
+
+    fn bind(&mut self) {
+        assert!(
+            sudo_write(&self.driver.join("bind"), &self.device),
+            "sudo -n tee {}/bind failed",
+            self.driver.display()
+        );
+        self.bound = true;
+    }
+}
+
+impl Drop for Unbound {
+    fn drop(&mut self) {
+        if !self.bound {
+            let _ = sudo_write(&self.driver.join("bind"), &self.device);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, fido2-tools, a FIDO security key the user can open, and root through sudo -n"]
+fn security_key_replugged() {
+    require_e2e();
+    let key = host_hidraw()
+        .into_iter()
+        .filter(|node| node.key)
+        .min_by(|a, b| a.name.cmp(&b.name))
+        .expect("this case needs a FIDO security key");
+    let mut server = Server::start(&[]);
+    server.start_session();
+    // What a browser that runs in the session hears: it lists the devices
+    // once and follows udev's events after that.
+    server.shell(
+        "udevadm monitor --udev --subsystem-match=hidraw > \"$XDG_RUNTIME_DIR/events\" 2>&1 &",
+    );
+    let heard = server.workdir.join("events");
+    let heard = |what: &str| {
+        wait_until(30, what, || {
+            let events = std::fs::read_to_string(&heard).unwrap_or_default();
+            events.contains(what).then_some(events)
+        })
+    };
+    heard("UDEV");
+    // A program of the host that still has the old node open makes the key
+    // come back under another number.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/{}", key.name))
+        .expect("open the key");
+    let mut unbound = Unbound::unbind(&key.name);
+    let events = heard(&format!("/hidraw/{} (hidraw)", key.name));
+    assert!(
+        events.contains(" remove ") && !events.contains(" add "),
+        "{events}"
+    );
+    unbound.bind();
+    let back = wait_until(30, "the key under a new number", || {
+        host_hidraw()
+            .into_iter()
+            .filter(|node| node.key && node.name != key.name)
+            .min_by(|a, b| a.name.cmp(&b.name))
+    });
+    let events = heard(&format!("/hidraw/{} (hidraw)", back.name));
+    assert!(events.contains(" add "), "{events}");
+    // The event follows the node, so the key answers at once.
+    let printed = server.shell(&format!(
+        "fido2-token -I /dev/{} | head -3\n{SESSION_HIDRAW}",
+        back.name
+    ));
+    drop(held);
+    let expected: BTreeSet<String> = host_hidraw()
+        .iter()
+        .filter(|node| node.key)
+        .map(|node| format!("/dev/{} {}", node.name, node.inode))
+        .collect();
+    assert_eq!(shown_nodes(&printed), expected, "{printed}");
+    assert!(
+        printed
+            .lines()
+            .any(|line| line.starts_with(&format!("/dev/{}: ", back.name))),
+        "fido2-token -L does not list /dev/{}: {printed}",
+        back.name
+    );
+    assert!(
+        printed.contains("aaguid:") || printed.contains("proto:"),
+        "fido2-token -I /dev/{} did not reach the key: {printed}",
+        back.name
     );
 }
