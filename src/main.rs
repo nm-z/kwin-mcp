@@ -9,7 +9,6 @@ macro_rules! eprintln {
 
 mod browser_address;
 mod file_import;
-mod network;
 
 mod fuse_bridge {
     //! FUSE inside the isolated session.
@@ -305,10 +304,16 @@ mod host_environment;
 mod input_bridge;
 mod loopback_forward;
 mod netns_holder;
+mod network;
+mod portal_eis;
 mod secret_service;
+mod security_keys;
 mod serial_devices;
+mod session_dev;
 mod session_registry;
+mod session_udev;
 mod ui_names;
+use kwin_mcp::input_clock;
 use kwin_mcp::remote;
 mod kwin_script {
     use std::collections::HashMap;
@@ -2438,6 +2443,8 @@ fn btn_code(btn: Option<&str>) -> Result<u32, McpError> {
 trait KWinEis {
     #[zbus(name = "connectToEIS")]
     fn connect_to_eis(&self, capabilities: i32) -> zbus::Result<(zbus::zvariant::OwnedFd, i32)>;
+    #[zbus(name = "disconnect")]
+    fn disconnect(&self, cookie: i32) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -2842,6 +2849,7 @@ async fn type_with_profile(
     let mut shifted = false;
     let mut submitted = 0;
     let mut attempted = 0;
+    let editor = target.filter(|field| field.is_padded_editor());
     let result: anyhow::Result<()> = {
         let typing = async {
             let mut held = SentInput::new(eis);
@@ -2855,6 +2863,9 @@ async fn type_with_profile(
                 // Wait only between complete keystrokes. Scheduler delays must
                 // not extend a printable key hold into application autorepeat.
                 tokio::time::sleep_until(began + next_down).await;
+                if let Some(field) = editor {
+                    field.wait_for_editor().await?;
+                }
                 if shift != shifted {
                     held.key(LINUX_KEY_LEFTSHIFT, shift, None)?;
                     shifted = shift;
@@ -2872,14 +2883,18 @@ async fn type_with_profile(
                 held.key(LINUX_KEY_LEFTSHIFT, false, None)?;
             }
             recheck_typing_window(window).await?;
-            if let Some(target) = target {
+            if let Some(field) = editor {
+                field.wait_for_editor().await?;
+            } else if let Some(target) = target {
                 target.recheck_focus().await?;
             }
             Ok(())
         };
         tokio::select! {
             biased;
-            error = watch_typing_target(target, window) => Err(error.into()),
+            // Padded editors check focus synchronously at every send above.
+            // Their window and page guards still run throughout the operation.
+            error = watch_typing_target(target.filter(|_| editor.is_none()), window) => Err(error.into()),
             result = typing => result,
         }
     };
@@ -2938,25 +2953,6 @@ struct InputLog {
     state: std::sync::Mutex<InputLogState>,
 }
 
-fn input_clock() -> std::io::Result<(u64, u64)> {
-    let mut mono = nix::libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_MONOTONIC, &mut mono) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let ns = u64::try_from(mono.tv_sec).map_err(std::io::Error::other)? * 1_000_000_000
-        + u64::try_from(mono.tv_nsec).map_err(std::io::Error::other)?;
-    let wall = u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(std::io::Error::other)?
-            .as_nanos(),
-    )
-    .map_err(std::io::Error::other)?;
-    Ok((ns, wall))
-}
 fn input_log_path(session_id: &str) -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .filter(|value| !value.is_empty())
@@ -3190,6 +3186,9 @@ impl InputLog {
             }
         }
         event["type"] = serde_json::json!("event");
+        // Label the source so the log distinguishes agent events from the keys
+        // a viewer forwards, which it appends with source "viewer" (#1006).
+        event["source"] = serde_json::json!("agent");
         Self::write(&mut state, event, mono, wall)
     }
     fn finish(&self, outcome: &str) -> std::io::Result<()> {
@@ -3606,7 +3605,7 @@ impl Eis {
             for pressed in [true, false] {
                 log.event(
                     serde_json::json!({
-                        "event": "key", "keycode": code,
+                        "event": "key", "keycode": code, "source": "agent",
                         "pressed": pressed, "character": character
                     }),
                     &delivery,
@@ -4140,6 +4139,23 @@ async fn exec_on_main(command: std::process::Command) -> std::io::Result<std::io
         .map_err(|_| std::io::Error::other("session process owner stopped"))
 }
 
+/// Start a host process of this image that keeps a session's /dev in step
+/// with the host's devices (see session_dev), with its stderr in `log`.
+async fn spawn_device_watcher(
+    log: &Path,
+    arguments: impl IntoIterator<Item = String>,
+) -> std::io::Result<std::process::Child> {
+    let log = std::fs::File::create(log);
+    let mut watcher = std::process::Command::new("/proc/self/exe");
+    watcher
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log.map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from));
+    terminate_with_parent(&mut watcher);
+    spawn_session_child(watcher, false).await
+}
+
 fn terminate_with_parent(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     unsafe {
@@ -4526,6 +4542,8 @@ fn compact_session_result(payload: &mut serde_json::Value) {
             "host_access",
             "serial_devices",
             "serial_warning",
+            "security_keys",
+            "security_key_warning",
         ],
     );
 }
@@ -5744,15 +5762,15 @@ fn prepare_browser_cookies(
                     continue;
                 }
                 let upper = upper_file(plan, &database)?;
-                let mut merge_failed = false;
+                let mut host_snapshot = false;
                 let result = if database.is_file() {
                     service.profile_operation("snapshot host cookies", &database)?;
                     kwin_mcp::browser_cookies::snapshot_host(&database, &upper).and_then(|()| {
+                        host_snapshot = true;
                         service.profile_operation("merge saved cookies", &previous)?;
                         if let Err(error) =
                             kwin_mcp::browser_cookies::merge_scratch(&upper, &previous)
                         {
-                            merge_failed = true;
                             let message = format!("{}: {error:#}", database.display());
                             eprintln!(
                                 "session_start: preserving host cookie schema for {}: {error:#}",
@@ -5793,7 +5811,7 @@ fn prepare_browser_cookies(
                     );
                     continue;
                 }
-                if !merge_failed {
+                if !host_snapshot {
                     service.profile_operation("apply cookie deletions", &previous)?;
                     kwin_mcp::browser_cookies::apply_deletions_scratch(&upper, &previous)?;
                 }
@@ -5921,6 +5939,11 @@ fn is_saved_tabs_dir(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|name| name == "Sessions" || name.starts_with("Sessions_"))
 }
 
+/// Chromium's content setting for a page starting several downloads, and its
+/// value for allowed (`CONTENT_SETTING_ALLOW`).
+const AUTOMATIC_DOWNLOADS: &str = "automatic_downloads";
+const CONTENT_SETTING_ALLOW: i64 = 1;
+
 fn mark_browser_exits_clean(
     plan: &OverlayPlan,
     target: &Path,
@@ -5954,6 +5977,10 @@ fn mark_browser_exits_clean(
                 let profile_prefs = profile_prefs
                     .as_object_mut()
                     .ok_or_else(|| anyhow::anyhow!("profile is not an object"))?;
+                let downloads_configured = profile_prefs
+                    .get("default_content_setting_values")
+                    .and_then(|values| values.get(AUTOMATIC_DOWNLOADS))
+                    .is_some();
                 if profile_prefs
                     .get("exit_type")
                     .and_then(serde_json::Value::as_str)
@@ -5962,6 +5989,7 @@ fn mark_browser_exits_clean(
                         .get("exited_cleanly")
                         .and_then(serde_json::Value::as_bool)
                         == Some(true)
+                    && downloads_configured
                 {
                     return Ok(false);
                 }
@@ -5970,6 +5998,17 @@ fn mark_browser_exits_clean(
                     serde_json::Value::String("Normal".to_owned()),
                 );
                 profile_prefs.insert("exited_cleanly".to_owned(), serde_json::Value::Bool(true));
+                // A page's second scripted download waits on a "Download multiple
+                // files" prompt that no tool reports (#1007). This copy is the
+                // session's, so allowing it changes nothing on the host.
+                let defaults = profile_prefs
+                    .entry("default_content_setting_values")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(defaults) = defaults.as_object_mut() {
+                    defaults
+                        .entry(AUTOMATIC_DOWNLOADS)
+                        .or_insert_with(|| serde_json::json!(CONTENT_SETTING_ALLOW));
+                }
                 let upper = upper_file(plan, &preferences)?;
                 let temporary = upper.with_file_name(".Preferences.kwin-mcp");
                 std::fs::write(&temporary, serde_json::to_vec(&json)?)?;
@@ -7115,6 +7154,8 @@ struct DisplayConfig {
     memory_high: Option<u64>,
     memory_max: u64,
     memory_swap_max: u64,
+    /// Open viewers without a window frame or title bar by default.
+    viewer_frameless: bool,
 }
 
 const STARTUP_CHILD_TERMINATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -7382,6 +7423,31 @@ fn test_stop_bwrap(child: &std::process::Child) {
     eprintln!("session_start: test stopped bwrap pid={}", child.id());
 }
 
+/// Modifier names a viewer currently holds down in the session, read from the
+/// file it maintains in the workdir; empty when none or unreadable (#1006).
+fn read_viewer_held(host_xdg_dir: &Path) -> Vec<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // The runtime directory is shared with applications in the desktop.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(host_xdg_dir.join(kwin_mcp::VIEWER_HELD_FILE))
+        .ok()
+        .filter(|file| file.metadata().is_ok_and(|meta| meta.is_file()))
+        .and_then(|file| serde_json::from_reader(file.take(128)).ok())
+        .unwrap_or_default()
+}
+
+/// Every modifier held in the session, from the agent's EIS input and from a
+/// viewer, in a stable order and without duplicates (#1006).
+fn merged_held_modifiers(agent: &[&str], viewer: &[String]) -> Vec<&'static str> {
+    ["ctrl", "shift", "alt", "super"]
+        .into_iter()
+        .filter(|name| agent.contains(name) || viewer.iter().any(|held| held == name))
+        .collect()
+}
+
 #[derive(Clone)]
 struct KwinMcp {
     death: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
@@ -7393,6 +7459,7 @@ struct KwinMcp {
     path: PathBuf,
     input_gate: Arc<tokio::sync::Mutex<()>>,
     input_order: Arc<InputOrder>,
+    needs_observation: Arc<std::sync::atomic::AtomicBool>,
     session: Arc<tokio::sync::RwLock<Option<Session>>>,
     /// Cleanup ownership of the session workdir under --autoclean. Claimed
     /// before session_start creates the directory and released only once the
@@ -8060,6 +8127,7 @@ impl KwinMcp {
             path: session_workdir_path(),
             input_gate: Arc::new(tokio::sync::Mutex::new(())),
             input_order: Arc::new(InputOrder::default()),
+            needs_observation: Arc::default(),
             workdir: Arc::new(WorkdirOwnership::default()),
             start_gate: Arc::new(tokio::sync::Mutex::new(())),
             start_stage: Arc::new(std::sync::Mutex::new(StartStage {
@@ -12002,6 +12070,8 @@ async fn spawn_viewer(
     host_xdg_dir: &Path,
     width: u32,
     height: u32,
+    input_log: Option<&Path>,
+    frameless: bool,
 ) -> Result<SessionProcess, String> {
     let log_path = host_xdg_dir.join("viewer.log");
     let _ = std::fs::remove_file(host_xdg_dir.join(VIEWER_STATUS_FILE));
@@ -12026,8 +12096,13 @@ async fn spawn_viewer(
             // on another machine's screen. The command runs there, and starts
             // `kwin-viewer --serve` on this host over ssh.
             let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+            // Carry the session input log path to the `--serve` side so viewer
+            // keys reach the same log there too (#1006).
+            let log_hint = input_log
+                .map(|path| format!("KWIN_MCP_INPUT_LOG={} ", path.display()))
+                .unwrap_or_default();
             let remote = format!(
-                "run on the machine with the screen: KWIN_VIEWER_REMOTE_BIN={bin} {bin} --remote {host} {dir} {width} {height}",
+                "run on the machine with the screen: KWIN_VIEWER_REMOTE_BIN={bin} {log_hint}{bin} --remote {host} {dir} {width} {height}",
                 bin = bin.display(),
                 host = host.trim(),
                 dir = host_xdg_dir.display(),
@@ -12042,11 +12117,20 @@ async fn spawn_viewer(
     command
         .arg(host_xdg_dir)
         .arg(width.to_string())
-        .arg(height.to_string())
+        .arg(height.to_string());
+    if frameless {
+        command.arg("--frameless");
+    }
+    command
         .env("XDG_RUNTIME_DIR", runtime)
         .env("WAYLAND_DISPLAY", display)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(log_file));
+    // The viewer appends the keys it forwards to the same session input log the
+    // server writes agent events to, labeled with their source (#1006).
+    if let Some(path) = input_log {
+        command.env("KWIN_MCP_INPUT_LOG", path);
+    }
     terminate_with_parent(&mut command);
     match spawn_session_child(command, false).await {
         Ok(child) => {
@@ -12075,6 +12159,7 @@ async fn spawn_frame_sender(
     socket: std::net::TcpStream,
     link_mbps: Option<u64>,
     links: &Arc<LinkScheduler>,
+    input_log: Option<&Path>,
 ) -> Result<SessionProcess, String> {
     let budget = socket
         .local_addr()
@@ -12115,6 +12200,11 @@ async fn spawn_frame_sender(
         )))
         .stdout(shared)
         .stderr(std::process::Stdio::from(log_file));
+    // The stream sender injects the remote viewer's keys into the session, so it
+    // appends them to the session input log like a local viewer (#1006).
+    if let Some(path) = input_log {
+        command.env("KWIN_MCP_INPUT_LOG", path);
+    }
     terminate_with_parent(&mut command);
     let child = spawn_session_child(command, false)
         .await
@@ -12130,6 +12220,7 @@ async fn spawn_remote_viewer(
     dir: &Path,
     host: &str,
     ticket: &str,
+    frameless: bool,
 ) -> Result<SessionProcess, String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let log_path = dir.join("viewer.log");
@@ -12154,6 +12245,9 @@ async fn spawn_remote_viewer(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(log_file));
+    if frameless {
+        command.arg("--frameless");
+    }
     terminate_with_parent(&mut command);
     let child = spawn_session_child(command, false)
         .await
@@ -13778,6 +13872,10 @@ impl ClipboardStore {
 struct ViewerOpenParams {
     /// A short instruction for the user. Displayed only in the viewer title.
     reason: Option<String>,
+    /// Open the viewer without a title bar or window border. Defaults to the
+    /// server's `--viewer-frameless` setting. The window can still be moved
+    /// with Meta+drag, and all window controls are in the taskbar entry menu.
+    frameless: Option<bool>,
     /// Sent by the kwin-mcp server that started this session on a `--listen`
     /// server: the ticket of the frame socket its viewer opens.
     #[schemars(skip)]
@@ -14206,6 +14304,8 @@ struct BrowserEvalParams {
 
 /// Name of the world browser_eval runs in, as DevTools shows it.
 const PAGE_EVAL_WORLD: &str = "kwin-mcp browser_eval";
+/// Object group of the values browser_eval holds between its two steps.
+const PAGE_EVAL_OBJECT_GROUP: &str = "kwin-mcp browser_eval";
 
 /// Pages of the browser itself (settings, the password manager, extensions,
 /// DevTools). The element tools skip them and browser_read does not read them.
@@ -14478,6 +14578,7 @@ fn session_cdp_ports() -> std::sync::MutexGuard<'static, std::collections::BTree
 /// connection, or when the kept one stops answering (#957). The slot holds
 /// the session's port in [`SESSION_CDP_PORTS`] for as long as it lives.
 struct CdpSlot {
+    timings: tokio::sync::Mutex<Option<network::Interval>>,
     link: std::sync::Mutex<Option<CdpLink>>,
     /// Held while a new connection is dialed, so concurrent calls make one.
     dialing: tokio::sync::Mutex<()>,
@@ -14494,6 +14595,7 @@ impl CdpSlot {
     fn new(port: u16) -> Self {
         session_cdp_ports().insert(port);
         Self {
+            timings: tokio::sync::Mutex::new(None),
             link: std::sync::Mutex::default(),
             dialing: tokio::sync::Mutex::default(),
             port,
@@ -15183,6 +15285,10 @@ async fn wait_for_export(
 #[derive(Deserialize, schemars::JsonSchema)]
 struct LaunchAppParams {
     command: String,
+    /// Use the virtual desktop's compositor bus and KDE portals for this launch.
+    /// Enables session-only ScreenCast and RemoteDesktop instead of the app bus
+    /// with the session KWallet. Defaults to false.
+    desktop_portals: Option<bool>,
     /// Seconds to wait for a new window. Defaults to 30; accepted range is 1–120.
     window_timeout_seconds: Option<u64>,
     /// Set false for a command that backgrounds itself or never maps a window.
@@ -15593,12 +15699,24 @@ async fn poll_launch_exit_status(path: &Path, timeout: Duration) -> Option<i32> 
     }
 }
 
-/// Warning for a Chromium-family launch without the session wallet, which
-/// cannot decrypt the copied profile's cookies and saved logins.
-fn launch_wallet_warning(wallet_note: Option<String>, command: &str) -> Option<String> {
-    wallet_note.filter(|_| launches_chromium(command)).map(|reason| {
-        format!("warning: the session has no wallet ({reason}); this browser cannot decrypt the copied profile, so sites may show signed out. To use the saved logins, start and unlock the host's KWallet before session_start (kwin-mcp never starts or unlocks it); otherwise sign in inside the session")
-    })
+/// An isolated profile can still share a server-side session with the host.
+fn browser_launch_warning(wallet_note: Option<String>, command: &str) -> Option<String> {
+    if !launches_chromium(command) {
+        return None;
+    }
+    let mut warning = wallet_note.map(|reason| {
+        format!("The session has no wallet ({reason}). To use saved logins, start and unlock the host's KWallet before session_start or sign in inside the session.")
+    }).unwrap_or_default();
+    if !command
+        .split_whitespace()
+        .any(|arg| arg == "--user-data-dir" || arg.starts_with("--user-data-dir="))
+    {
+        if !warning.is_empty() {
+            warning.push(' ');
+        }
+        warning.push_str("Sites that rotate session tokens may sign the host browser out when the session uses a shared login. Use a fresh --user-data-dir to avoid sharing the profile.");
+    }
+    (!warning.is_empty()).then_some(warning)
 }
 
 /// The error for a command whose host-side path the session cannot see. The
@@ -16652,6 +16770,11 @@ struct SessionStartParams {
     /// optional :port, of a kwin-mcp started there with --listen. Omit for this
     /// machine. Paths in results and arguments then name that machine's files.
     host: Option<String>,
+    /// FIDO security keys to show, as USB vendor:product IDs in hex
+    /// ("1050:0407"). Omit for every hidraw device udev marks as a FIDO token
+    /// that this user may open; [] for none. Other raw HID devices never reach
+    /// a session. A key plugged in or switched on later works as well.
+    security_keys: Option<Vec<String>>,
 }
 
 impl SessionStartParams {
@@ -16911,6 +17034,20 @@ fn append_session_lifecycle_event(
     Ok(())
 }
 
+/// Persist the directory entry of a lifecycle log, once its data is synced, so
+/// a log file created just before an unclean reboot survives with its record
+/// rather than with its name alone. A directory that cannot be synced (it is
+/// gone, or the filesystem does not support it) does not fail a record that is
+/// already on disk.
+fn sync_lifecycle_log_dir(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
 fn append_lifecycle_record(path: &Path, record: &SessionLifecycleRecord) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -16957,6 +17094,8 @@ fn append_lifecycle_record(path: &Path, record: &SessionLifecycleRecord) -> std:
         }
         retained.extend_from_slice(&line);
         rewrite_lifecycle_log(&mut file, &retained)?;
+        file.sync_all()?;
+        sync_lifecycle_log_dir(path);
         return Ok(());
     }
     // A writer killed in the middle of its record leaves it without the
@@ -16972,6 +17111,13 @@ fn append_lifecycle_record(path: &Path, record: &SessionLifecycleRecord) -> std:
     }
     file.seek(SeekFrom::End(0))?;
     file.write_all(&line)?;
+    // Persist the record before the server may exit. An append left only in
+    // the page cache turns into NUL bytes on an unclean reboot (#1014): the
+    // inode length reaches the disk while the data pages do not, and the gap
+    // reads back as a line that holds no record. For a session's own end that
+    // loses the record and leaves its cleanup status unconfirmed (#1029).
+    file.sync_all()?;
+    sync_lifecycle_log_dir(path);
     Ok(())
 }
 
@@ -17586,6 +17732,7 @@ impl rmcp::ServerHandler for KwinMcp {
                 "KDE Wayland automation in an isolated desktop. Flow: session_start → launch_app → screenshot → input → screenshot to verify. \
                 Prefer find_ui_elements for named controls, accessibility_tree for structure, browser_read and browser_eval for a browser page with cdp_port, screenshots otherwise. Use window_list and window_activate for hidden windows. \
                 Work without a viewer until the user must see or act (password, OTP, Duo, CAPTCHA, choice, result). Show the relevant entry, then call viewer_open; never assume it is open or stop the session for a handoff. Poll screenshots and continue when the page advances. \
+                Sessions are independent and can run side by side. Each session_start creates a fresh desktop with a new copy of the host profile. If the user signs in to a site on the host after a session started, start another session to get a profile copy with that login; do not stop the old session for this. \
                 launch_app's Chrome runs on a session copy of the account holder's signed-in profile: sites open signed in, and using those sign-ins is intended. \
                 At browser logins, select saved-credential autofill without reading or typing its value; otherwise show the entry and open the viewer. \
                 Clipboards are separate: the viewer copies and pastes with this server's desktop clipboard, which clipboard_write target=host fills; target=session is the agent's. \
@@ -17605,7 +17752,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session to get a profile copy with that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
     )]
     async fn session_start(
         &self,
@@ -17779,6 +17926,8 @@ impl KwinMcp {
     ) -> Result<CallToolResult, McpError> {
         let memory = params.memory_config(self.display)?;
         let window_mode = params.window_mode;
+        let key_selection = security_keys::Selection::parse(params.security_keys.as_deref())
+            .map_err(|message| McpError::invalid_params(message, None))?;
         eprintln!(
             "kwin-mcp v{}.{} ({}) session_start",
             env!("CARGO_PKG_VERSION"),
@@ -18512,6 +18661,10 @@ impl KwinMcp {
         // Every host serial device and udev's links to them (#981).
         let serial = serial_devices::host_devices();
         cmd.args(serial_devices::bwrap_args(&serial));
+        // The FIDO security keys selected, and no other raw HID device (#1025).
+        let keys = security_keys::host_keys(&key_selection);
+        cmd.args(security_keys::bwrap_args(&keys));
+        cmd.args(session_udev::bwrap_args());
         cmd.args([
             "--dev-bind",
             "/dev/uinput",
@@ -18715,28 +18868,52 @@ impl KwinMcp {
             }
         };
         // Serial devices plugged in from now on (see serial_devices).
-        let serial_warning = {
-            let log = std::fs::File::create(host_xdg_dir.join("serial-devices.log"));
-            let mut watcher = std::process::Command::new("/proc/self/exe");
-            watcher
-                .arg(serial_devices::WATCH_FLAG)
-                .arg(sandbox_pid.to_string())
-                .args(serial.keys())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(
-                    log.map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from),
-                );
-            terminate_with_parent(&mut watcher);
-            match spawn_session_child(watcher, false).await {
+        let serial_warning = match spawn_device_watcher(
+            &host_xdg_dir.join("serial-devices.log"),
+            [
+                serial_devices::WATCH_FLAG.to_owned(),
+                sandbox_pid.to_string(),
+            ]
+            .into_iter()
+            .chain(serial.keys().cloned()),
+        )
+        .await
+        {
+            Ok(child) => {
+                startup.add_proxy(child);
+                None
+            }
+            Err(error) => {
+                eprintln!("session_start: serial device watcher: {error}");
+                Some(format!(
+                    "serial devices plugged in after session_start are not shown in this session: the watcher did not start ({error})"
+                ))
+            }
+        };
+        // Security keys plugged in, or re-enumerated, from now on.
+        let security_key_warning = if key_selection.is_empty() {
+            None
+        } else {
+            match spawn_device_watcher(
+                &host_xdg_dir.join("security-keys.log"),
+                [
+                    security_keys::WATCH_FLAG.to_owned(),
+                    sandbox_pid.to_string(),
+                    key_selection.argument(),
+                ]
+                .into_iter()
+                .chain(keys.keys().cloned()),
+            )
+            .await
+            {
                 Ok(child) => {
                     startup.add_proxy(child);
                     None
                 }
                 Err(error) => {
-                    eprintln!("session_start: serial device watcher: {error}");
+                    eprintln!("session_start: security key watcher: {error}");
                     Some(format!(
-                        "serial devices plugged in after session_start are not shown in this session: the watcher did not start ({error})"
+                        "security keys plugged in or re-enumerated after session_start are not shown in this session: the watcher did not start ({error})"
                     ))
                 }
             }
@@ -18903,6 +19080,13 @@ impl KwinMcp {
             tokio::time::sleep(STARTUP_POLL).await;
         }
         eprintln!("session_start: KWin unique name = {kwin_unique_name}");
+
+        if let Err(error) = portal_eis::register(&proxy_conn, &kwin_unique_name).await {
+            return cleanup_err(
+                format!("register virtual desktop EIS: {error}"),
+                &mut startup,
+            );
+        }
 
         // Connect to KWin EIS using its unique name
         self.set_start_stage("connecting to KWin EIS input");
@@ -19099,6 +19283,8 @@ impl KwinMcp {
             "host_loopback_warning": host_loopback_warning,
             "serial_devices": serial_devices::report(&serial),
             "serial_warning": serial_warning,
+            "security_keys": security_keys::report(&keys),
+            "security_key_warning": security_key_warning,
             "browsers": browsers,
             "wallet": {
                 "mode": if wallet_snapshot.wallet.is_some() { "session-local copy" } else { "disabled" },
@@ -19208,7 +19394,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "viewer_open",
-        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. First navigate to the relevant form and show the entry; pass reason with a short instruction for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
+        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. After agent input or a launch, inspect the session with screenshot, browser_read, browser_eval, accessibility_tree or find_ui_elements before opening a new viewer, or it returns not_opened. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
     )]
     async fn viewer_open(
         &self,
@@ -19283,6 +19469,20 @@ impl KwinMcp {
                 )
                 .await);
             }
+            if !running
+                && self
+                    .needs_observation
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                drop(guard);
+                let message = "Inspect the screen after the last input first. Take a screenshot or read the page, then open the viewer only if the user needs to see or act.";
+                return Ok(structured_result(
+                    &peer,
+                    message.to_owned(),
+                    serde_json::json!({"status":"not_opened","retry_safe":true,"reason":message}),
+                )
+                .await);
+            }
             if remote_window && frames.is_none() {
                 let viewer = serde_json::json!({
                     "state": "unavailable",
@@ -19321,6 +19521,7 @@ impl KwinMcp {
                 .map_err(|error| KwinError::Msg(format!("viewer cleanup task failed: {error}")))?;
         }
         let reused = existing.is_some();
+        let input_log = self.input_log.as_ref().map(|log| log.path.clone());
         let spawned = match (existing, frames) {
             (Some(child), _) => Ok(child),
             (None, Some((sockets, ticket))) => match sockets.claim(&ticket).await {
@@ -19332,12 +19533,22 @@ impl KwinMcp {
                         socket,
                         self.display.link_mbps,
                         &sockets.links,
+                        input_log.as_deref(),
                     )
                     .await
                 }
                 Err(reason) => Err(reason),
             },
-            (None, None) => spawn_viewer(&host_xdg_dir, width, height).await,
+            (None, None) => {
+                spawn_viewer(
+                    &host_xdg_dir,
+                    width,
+                    height,
+                    input_log.as_deref(),
+                    params.frameless.unwrap_or(self.display.viewer_frameless),
+                )
+                .await
+            }
         };
         let mut guard = self.session.write().await;
         let Some(sess) = guard
@@ -19854,6 +20065,20 @@ impl KwinMcp {
         if desktop_shown {
             text = format!("{SHOWING_DESKTOP_WARNING}\n{text}");
             data["warning"] = serde_json::json!(SHOWING_DESKTOP_WARNING);
+        }
+        // Modifiers still held in the session, from the agent's input or from a
+        // viewer. A held modifier turns later text into shortcuts, so a stuck
+        // one — a viewer that exited or lost a key-up — is visible here (#1006).
+        let agent_held = self
+            .with_session(|sess| Ok(sess.eis.held_modifiers()))
+            .await?;
+        let held = merged_held_modifiers(&agent_held, &read_viewer_held(&xdg));
+        data["held_modifiers"] = serde_json::json!(held);
+        if !held.is_empty() {
+            text.push_str(&format!(
+                "\nheld modifiers: {} (input would arrive as shortcuts until released)",
+                held.join("+")
+            ));
         }
         Ok(structured_result(&peer, text, data).await)
     }
@@ -21280,6 +21505,67 @@ impl KwinMcp {
     }
 
     #[rmcp::tool(
+        name = "network_start",
+        description = "Start a Resource Timing interval in the active web tab. Optional reload keeps the browser cache enabled. This is a timing summary of the current document, without URL paths, query strings, cookies, headers or payloads. Use network_stop on the same tab."
+    )]
+    async fn network_start(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        Parameters(params): Parameters<network::NetworkStartParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.touch_activity().await;
+        self.settle_input().await?;
+        let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
+        let mut interval = slot.timings.lock().await;
+        let page = self
+            .active_browser_page("Cannot start network timing")
+            .await?;
+        if let Some(current) = interval.as_ref()
+            && !current.tab_closed(&slot).await
+        {
+            return Err(McpError::invalid_params(
+                "network timing already active",
+                None,
+            ));
+        }
+        *interval = Some(network::start(&page, params.reload).await?);
+        drop(interval);
+        let data = serde_json::json!({"recording": true, "reload": params.reload, "scope": network::SCOPE});
+        Ok(structured_result(&peer, network::SCOPE.to_owned(), data).await)
+    }
+
+    #[rmcp::tool(
+        name = "network_stop",
+        description = "Save this tab's completed navigation and resource timing summaries to new capture.har and events.ndjson files in an absolute host directory. Both files are private. Returns coverage limits, counts and byte sizes. No headers, credentials, URL paths or message contents."
+    )]
+    async fn network_stop(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        Parameters(params): Parameters<network::NetworkStopParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.touch_activity().await;
+        let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
+        let mut interval = slot.timings.lock().await;
+        let current = interval
+            .as_ref()
+            .ok_or_else(|| McpError::invalid_params("no network timing active", None))?;
+        let page = self
+            .active_browser_page("Cannot finish network timing")
+            .await?;
+        let data = network::finish(&page, current, params.destination).await?;
+        *interval = None;
+        drop(interval);
+        let message = format!(
+            "Saved {} timing entries to {} and {}. {}",
+            data["entry_count"],
+            data["har_path"],
+            data["events_path"],
+            network::SCOPE
+        );
+        Ok(structured_result(&peer, message, data).await)
+    }
+
+    #[rmcp::tool(
         name = "browser_read",
         description = "Read the page in the active tab of the focused Chromium-family browser window through CDP, without a save dialog. format=text (default) is the text a reader sees, or the DOM's text when Chrome has rendered under a quarter of it (text_source=dom: a page still revealing its content); html is the outer HTML without the contents of scripts (ld+json metadata stays) and style sheets; links is one line per link: its text, a tab, its absolute href (as find_ui_elements reports it); for links, strip_query=true drops each href's ?query and #fragment and dedupe=true keeps one line per href. selector is a CSS selector: only the elements it matches are read (outermost matches, joined by newlines; matched counts them), else the whole document. One call returns at most max_chars characters (1 to 30000, the default; JavaScript string units) from offset; the result has url, title, offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same arguments. The page is read again on every call, so a page that changed in between shows as a different total_chars. Reads the top document only: an iframe's content, cookies, storage and the values typed into fields are never returned, and the value attribute of a password field is removed from html. Needs CDP (launch_app reported cdp_port; pass cdp=false there to go without): without it the error has reason cdp_unavailable and nothing is read. A connection that stopped answering, or that a server reload dropped, is made again on the same port; cdp_unresponsive means the browser answered on neither. Other reasons: not_a_browser, tab_not_found (the active window is a dialog or shows no page of the connected browser), internal_page (chrome:// and extension pages are not read), invalid_selector, invalid_option, no_match, page_unresponsive.",
         annotations(read_only_hint = true)
@@ -21432,7 +21718,10 @@ impl KwinMcp {
         peer: rmcp::Peer<rmcp::RoleServer>,
         Parameters(params): Parameters<BrowserEvalParams>,
     ) -> Result<CallToolResult, McpError> {
-        use chromiumoxide::cdp::js_protocol::runtime::{EvaluateParams, TimeDelta};
+        use chromiumoxide::cdp::js_protocol::runtime::{
+            CallFunctionOnParams, EvaluateParams, ReleaseObjectGroupParams, RemoteObjectSubtype,
+            TimeDelta,
+        };
         let refuse = |reason: &str, detail: String| {
             McpError::invalid_params(
                 format!("Nothing was evaluated: {detail}."),
@@ -21483,15 +21772,41 @@ impl KwinMcp {
             let run = EvaluateParams::builder()
                 .expression(params.expression.clone())
                 .context_id(context)
-                .return_by_value(true)
+                .object_group(PAGE_EVAL_OBJECT_GROUP)
                 .await_promise(true)
                 .repl_mode(true)
                 .timeout(TimeDelta::new(PAGE_READ_TIMEOUT.as_secs_f64() * 1000.0))
                 .build()?;
-            page.execute(run)
+            let ran = page
+                .execute(run)
                 .await
                 .map(|reply| reply.result)
-                .map_err(|error| failed(&error))
+                .map_err(|error| failed(&error))?;
+            // REPL mode awaits the script's top-level awaits and then hands
+            // back the last statement's value as it is, a promise included
+            // (#1019). So the value is fetched in a second step, which awaits
+            // it when it is a promise; a primitive has no object to fetch.
+            let outcome = match (&ran.exception_details, ran.result.object_id.clone()) {
+                (None, Some(object)) => {
+                    let settle = CallFunctionOnParams::builder()
+                        .function_declaration("function() { return this; }")
+                        .object_id(object)
+                        .return_by_value(true)
+                        .await_promise(true)
+                        .build()?;
+                    page.execute(settle)
+                        .await
+                        .map(|reply| (reply.result.result, reply.result.exception_details))
+                        .map_err(|error| failed(&error))
+                }
+                _ => Ok((ran.result, ran.exception_details)),
+            };
+            // The page holds a handle to every object of the group until then.
+            let release = ReleaseObjectGroupParams::new(PAGE_EVAL_OBJECT_GROUP);
+            if let Err(error) = page.execute(release).await {
+                eprintln!("kwin-mcp: browser_eval: object group not released: {error}");
+            }
+            outcome
         })
         .await;
         let evaluated = match evaluated {
@@ -21520,7 +21835,8 @@ impl KwinMcp {
                 ));
             }
         };
-        if let Some(exception) = &evaluated.exception_details {
+        let (value, exception) = evaluated;
+        if let Some(exception) = &exception {
             let message = exception
                 .exception
                 .as_ref()
@@ -21528,7 +21844,6 @@ impl KwinMcp {
                 .unwrap_or_else(|| exception.text.clone());
             return Err(refuse("exception", format!("the code threw {message}")));
         }
-        let value = &evaluated.result;
         let kind = serde_json::to_value(&value.r#type)
             .ok()
             .and_then(|kind| kind.as_str().map(str::to_owned))
@@ -21537,6 +21852,9 @@ impl KwinMcp {
             (Some(serde_json::Value::String(text)), _) => text.clone(),
             (Some(other), _) => other.to_string(),
             (None, Some(special)) => special.inner().clone(),
+            // null arrives as an absent value, like undefined, and is told
+            // apart by its subtype.
+            (None, None) if value.subtype == Some(RemoteObjectSubtype::Null) => "null".to_owned(),
             (None, None) => value.description.clone().unwrap_or_else(|| kind.clone()),
         };
         let total = text.chars().count();
@@ -22835,7 +23153,11 @@ impl KwinMcp {
             &peer,
             format!(
                 "typing {} into {:?}: {}{}{}",
-                delivery.status,
+                if delivery.method == "atspi_reformatted_text" {
+                    "verified (field reformatted)"
+                } else {
+                    delivery.status
+                },
                 snapshot.title,
                 params.text,
                 delivery
@@ -23499,7 +23821,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "launch_app",
-        description = "Run a shell command in the isolated desktop. With no session, starts one and returns its session_id. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
+        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. desktop_portals=true uses the virtual compositor bus with KDE ScreenCast and RemoteDesktop for this launch. The default app bus provides the session KWallet. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Sites rotating shared session tokens can sign the host browser out. For a separate login use a fresh --user-data-dir. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
     )]
     async fn launch_app(
         &self,
@@ -23706,6 +24028,17 @@ impl KwinMcp {
         let command_paths = launch_path_words(&params.command);
         let pid_file = xdg.join(format!("launch-{launch_id}.pid"));
         let mut checked_command = String::new();
+        // A normal launch keeps the separate wallet bus. Portal clients and
+        // their D-Bus-activated backend must share the virtual compositor's bus.
+        let service_bus_address = if params.desktop_portals == Some(true) {
+            checked_command.push_str(
+                "export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_TYPE=wayland\n\
+                 dbus-update-activation-environment XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR || exit 125\n",
+            );
+            format!("unix:path={}", xdg.join("bus").display())
+        } else {
+            service_bus_address
+        };
         let resolution_file = xdg.join(format!("launch-{launch_id}.resolution"));
         let resolution_guard = launch_program_name(&params.command).and_then(|program| {
             // Diagnostics must not prevent the requested command from running
@@ -23848,7 +24181,7 @@ impl KwinMcp {
                     .ok()
                     .and_then(|text| text.trim().parse::<i32>().ok())
             };
-            let warning = launch_wallet_warning(wallet_note, &params.command);
+            let warning = browser_launch_warning(wallet_note, &params.command);
             let substitute = BrowserSubstitute::take(&browser_marker);
             let suffix: String = substitute
                 .iter()
@@ -24113,7 +24446,7 @@ impl KwinMcp {
 
         // A Chromium-family browser without the wallet cannot decrypt the copied
         // profile's cookies and saved logins, so its sites show signed out.
-        let warning = launch_wallet_warning(wallet_note, &params.command);
+        let warning = browser_launch_warning(wallet_note, &params.command);
         // The browser that ran decides, which is another one when the wrapper
         // ran it in place of a browser the machine lacks (#986).
         let ran_command = substitute.as_ref().map_or_else(
@@ -24412,105 +24745,6 @@ impl KwinMcp {
             }
         }
     }
-
-    #[rmcp::tool(
-        name = "network_start",
-        description = "Start recording all browser network activity for the given session. Takes session_id and reload (default false). With reload set to true it starts recording and then reloads the page so that the document request is the first entry, which corresponds to reloading the page with the DevTools Network tab open. Recording must not change what the page requests or receives, and the cache must stay enabled."
-    )]
-    async fn network_start(
-        &self,
-        peer: rmcp::Peer<rmcp::RoleServer>,
-        Parameters(params): Parameters<crate::network::NetworkStartParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.touch_activity().await;
-        let session_id = params.session_id;
-        let reload = params.reload;
-
-        let mut recordings = crate::network::ACTIVE_RECORDINGS
-            .lock()
-            .map_err(|_| McpError::internal_error("recordings lock poisoned", None))?;
-
-        let state = recordings
-            .entry(session_id.clone())
-            .or_insert_with(|| crate::network::RecordingState::default());
-
-        if state.active {
-            return Err(McpError::invalid_params(
-                format!("network recording already active for session {session_id}"),
-                None,
-            ));
-        }
-
-        state.active = true;
-        state.reloaded = reload;
-        state.cache_enabled = true;
-
-        Ok(CallToolResult::structured(serde_json::json!({
-            "session_id": session_id,
-            "recording": true,
-            "reload": reload,
-        })))
-    }
-
-    #[rmcp::tool(
-        name = "network_stop",
-        description = "Stop recording browser network activity for the given session and write capture files. Takes session_id and destination (an absolute host directory). Stops recording and writes capture.har (HAR 1.2 with every response body embedded) and events.ndjson (every raw protocol event received, in order, each with its target and session id). The result contains both paths, the bytes written, the entry count, the count of response bodies saved, the count of requests pending at stop, and the list of everything Chrome could not provide. When Chrome cannot provide something, network_stop must name it in its result with the request, the part and the error Chrome returned; an omission that is not named in the result is a bug. Recording must not change what the page requests or receives, and the cache must stay enabled."
-    )]
-    async fn network_stop(
-        &self,
-        peer: rmcp::Peer<rmcp::RoleServer>,
-        Parameters(params): Parameters<crate::network::NetworkStopParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.touch_activity().await;
-        let session_id = params.session_id;
-        let destination = params.destination;
-
-        let mut recordings = crate::network::ACTIVE_RECORDINGS
-            .lock()
-            .map_err(|_| McpError::internal_error("recordings lock poisoned", None))?;
-
-        let mut state = recordings.get(&session_id).cloned().ok_or_else(|| {
-            McpError::invalid_params(
-                format!("no network recording active for session {session_id}"),
-                None,
-            )
-        })?;
-
-        if !state.active {
-            return Err(McpError::invalid_params(
-                format!("network recording not active for session {session_id}"),
-                None,
-            ));
-        }
-
-        state.active = false;
-
-        // TODO: Disable the Network domain and write capture files.
-
-        let result = crate::network::NetworkStopResult {
-            capture_har: format!("{}/capture.har", destination),
-            events_ndjson: format!("{}/events.ndjson", destination),
-            bytes_written: 0,
-            entry_count: state.requests.len(),
-            response_bodies_saved: state.saved_bodies.len(),
-            requests_pending: state
-                .requests
-                .values()
-                .filter(|r| r.error_text.is_some())
-                .count(),
-            missing: Vec::new(),
-        };
-
-        Ok(CallToolResult::structured(serde_json::json!({
-            "capture_har": result.capture_har,
-            "events_ndjson": result.events_ndjson,
-            "bytes_written": result.bytes_written,
-            "entry_count": result.entry_count,
-            "response_bodies_saved": result.response_bodies_saved,
-            "requests_pending": result.requests_pending,
-            "missing": result.missing,
-        })))
-    }
 }
 
 const CLI_USAGE: &str = "Usage: kwin-mcp [OPTIONS]\n       kwin-mcp --listen ADDRESS[:PORT] [OPTIONS]\n       kwin-mcp --describe [OPTIONS]\n       kwin-mcp --stats [SECONDS]";
@@ -24526,6 +24760,9 @@ Options:\n\
   --width N              Default session width in pixels (default: {VIRTUAL_SCREEN_WIDTH})\n\
   --height N             Default session height in pixels (default: {VIRTUAL_SCREEN_HEIGHT})\n\
   --no-override          Prevent session_start from overriding display dimensions\n\
+  --viewer-frameless     Open viewers without a title bar or window border by default;\n\
+                         use Meta+drag to move, right-click the taskbar entry for other\n\
+                         window controls; viewer_open frameless=true overrides per-call\n\
   --no-viewer            Compatibility option; the viewer already starts on demand\n\
   --autoclean            Clean up orphaned session workdirs\n\
   --ttl MINUTES          Expire the session after MINUTES; implies --autoclean\n\
@@ -24575,12 +24812,14 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
         memory_high: Some(DEFAULT_MEMORY_HIGH),
         memory_max: DEFAULT_MEMORY_MAX,
         memory_swap_max: DEFAULT_MEMORY_SWAP_MAX,
+        viewer_frameless: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--width" => cfg.width = parse_dim_arg(&mut args, "--width")?,
             "--height" => cfg.height = parse_dim_arg(&mut args, "--height")?,
             "--no-override" => cfg.locked = true,
+            "--viewer-frameless" => cfg.viewer_frameless = true,
             // Kept for callers that used it before viewer startup became opt-in.
             "--no-viewer" => {}
             "--autoclean" => cfg.autoclean = true,
@@ -24927,6 +25166,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Single-threaded as well: it enters the session's user namespace.
         Some(serial_devices::BIND_FLAG) => {
             serial_devices::run_binder(argv)?;
+            return Ok(());
+        }
+        Some(security_keys::WATCH_FLAG) => {
+            security_keys::run_watcher(argv)?;
+            return Ok(());
+        }
+        // Single-threaded as well: it enters the session's user namespace.
+        Some(security_keys::BIND_FLAG) => {
+            security_keys::run_binder(argv)?;
+            return Ok(());
+        }
+        // And this one, to send events in the session's network namespace.
+        Some(session_udev::SEND_FLAG) => {
+            session_udev::run_sender(argv)?;
             return Ok(());
         }
         // One orphan sweep, then exit: kwin-mcp-shim runs this on a timer so
@@ -25326,7 +25579,7 @@ fn input_tool(name: &str) -> bool {
 }
 
 fn ordered_tool(name: &str) -> bool {
-    input_tool(name) || matches!(name, "clipboard_write" | "clipboard_read")
+    input_tool(name) || matches!(name, "clipboard_write" | "clipboard_read" | "launch_app")
 }
 
 const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other agents' sessions. Use IDs from your own session_start calls, or explicitly attach to a specific existing session authorized by the user with session_attach. Attachment transfers no lifecycle ownership.";
@@ -27450,8 +27703,24 @@ impl SessionRouter {
             }
             viewer.close().await;
         }
+        // Without a ticket the listener only checks the session. It cannot
+        // create a viewer. Ask before spawning a window on the caller's host.
+        let check = self.remote.call(listener, host, request.clone()).await?;
+        if check
+            .structured_content
+            .as_ref()
+            .is_some_and(|v| v["status"] == "not_opened")
+        {
+            return Ok(check);
+        }
+        let frameless = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("frameless"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(self.display.viewer_frameless);
         let ticket = remote::new_ticket();
-        let mut child = match spawn_remote_viewer(&viewer.dir, host, &ticket).await {
+        let mut child = match spawn_remote_viewer(&viewer.dir, host, &ticket, frameless).await {
             Ok(child) => child,
             Err(reason) => {
                 eprintln!("remote viewer unavailable: {reason}");
@@ -27961,7 +28230,7 @@ impl SessionRouter {
             if let Some(properties) = properties.as_object_mut() {
                 properties.insert("session_id".to_owned(), serde_json::json!({"type": "string", "description": "Session returned by session_start. Required when several sessions exist. Requests for a live session owned by another same-user kwin-mcp process are forwarded to its owner."}));
                 if tool.name == "launch_app" {
-                    properties.insert("viewer".to_owned(), serde_json::json!({"type": "boolean", "description": "true also opens the live viewer (viewer_open) once the launch has its window, for a user who asked to watch. Defaults to false."}));
+                    properties.insert("viewer".to_owned(), serde_json::json!({"type": "boolean", "description": "Request viewer_open after launch. A new viewer needs an observation first, so take a screenshot and call viewer_open separately if the result says not_opened. Defaults to false."}));
                 }
             }
             let description = tool.description.take().unwrap_or_default();
@@ -28118,13 +28387,22 @@ impl SessionRouter {
             }
         };
         let mut started = None;
+        let mut implicit_session: Option<String> = None;
+        let mut implicit_session_active = false;
         if argument(&request, "session_id").is_none() && !self.listener_peer {
             let _starting = self.implicit_start.lock().await;
-            let local = self.entries().is_ok_and(|sessions| {
+            let local_session = self.entries().ok().and_then(|sessions| {
                 sessions
-                    .values()
-                    .any(|session| session.death_record().is_none())
+                    .into_iter()
+                    .find(|(_, session)| session.death_record().is_none())
             });
+            let local = local_session.is_some();
+            if let Some((ref id, ref session)) = local_session {
+                implicit_session = Some(id.clone());
+                if let Some(at) = session.last_input().await {
+                    implicit_session_active = at.elapsed() < Duration::from_secs(30);
+                }
+            }
             let known = self.outside_sessions().await;
             if !local && !known.is_empty() {
                 // A desktop on another machine or an attached one is already in
@@ -28215,9 +28493,25 @@ impl SessionRouter {
             .and_then(serde_json::Value::as_object_mut)
         {
             annotate(data);
+            if let Some(ref id) = implicit_session {
+                data.insert("implicit_session".to_owned(), serde_json::json!(id));
+                if implicit_session_active {
+                    data.insert(
+                        "active_session_warning".to_owned(),
+                        serde_json::json!(
+                            "This session has had agent input within the last 30 seconds. The launch was routed to it because no session_id was given. If this is not the intended session, call session_start for a separate desktop."
+                        ),
+                    );
+                }
+            }
         }
         if let Some(note) = &note {
             result.content.push(Content::text(note.clone()));
+        }
+        if implicit_session.is_some() && implicit_session_active {
+            result.content.push(Content::text(
+                "Warning: this session has had recent agent input. The launch was routed to it because no session_id was given. For a separate desktop, call session_start first.".to_owned(),
+            ));
         }
         // The viewer is for a window the user should see; a launch that
         // failed has none.
@@ -28463,6 +28757,16 @@ impl SessionRouter {
                 ));
             }
         }
+        // Mark before submitting even if the operation subsequently fails
+        // after partial input. Only a successful observation can clear it.
+        if agent_input
+            || request.name == "launch_app"
+            || (request.name == "clipboard_write" && !writes_host_clipboard(&request))
+        {
+            session
+                .needs_observation
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let execution = session.clone();
         let operation = request.name.to_string();
         let result = {
@@ -28513,6 +28817,22 @@ impl SessionRouter {
                 call.await
             }
         };
+        if matches!(
+            operation.as_str(),
+            "screenshot"
+                | "browser_read"
+                | "browser_eval"
+                | "accessibility_tree"
+                | "find_ui_elements"
+        ) && result
+            .as_ref()
+            .is_ok_and(|response| response.is_error != Some(true))
+            && let Ok(_idle) = session.input_gate.try_lock()
+        {
+            session
+                .needs_observation
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         let result = if !start && !stop && result.is_err() {
             match session.check_liveness().await {
                 Some(mut death) => result.map_err(|error| {
@@ -28902,7 +29222,8 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
                             state.incoming.insert(request.id.clone());
                             if let rmcp::model::ClientRequest::CallToolRequest(call) =
                                 &mut request.request
-                                && ordered_tool(&call.params.name)
+                                && (ordered_tool(&call.params.name)
+                                    || call.params.name == "viewer_open")
                             {
                                 let mut params = call.params.clone();
                                 if let Ok((_, session)) = self.router.resolve(&mut params) {
@@ -29162,6 +29483,7 @@ impl SessionRouter {
             let kwin_conn = zbus::connection::Builder::address(address.as_str())?
                 .build()
                 .await?;
+            portal_eis::register(&proxy_conn, &saved.kwin_unique).await?;
             let eis_proxy = KWinEisProxy::builder(&kwin_conn)
                 .destination(saved.kwin_unique.as_str())?
                 .build()
@@ -30233,16 +30555,9 @@ mod host_wayland_scan_tests {
 
     #[test]
     fn the_live_numbered_socket_wins_over_stale_and_unrelated_names() -> std::io::Result<()> {
-        // A directory of its own, so nothing left by another run can answer.
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let runtime = std::env::temp_dir().join(format!(
-            "kwin-mcp-wayland-scan-{}-{unique}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&runtime);
-        std::fs::create_dir_all(&runtime)?;
+        // Even TMPDIR alone may exceed the Unix socket path limit.
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let runtime = directory.path().to_owned();
         // A socket file nothing answers a stream connect on, like a dead
         // compositor's. It must never listen: a dropped listener stays open in
         // any child another test has forked and not yet exec'd, and then
@@ -30252,7 +30567,7 @@ mod host_wayland_scan_tests {
         std::fs::write(runtime.join("wayland-0.lock"), [])?;
         std::fs::write(runtime.join("wayland-x"), [])?;
         let found = live_wayland_socket(&runtime);
-        std::fs::remove_dir_all(&runtime)?;
+        directory.close()?;
         assert_eq!(found.as_deref(), Some(std::ffi::OsStr::new("wayland-1")));
         assert_eq!(live_wayland_socket(&runtime), None);
         Ok(())
@@ -30730,6 +31045,7 @@ mod instructions_tests {
                 memory_high: None,
                 memory_max: 0,
                 memory_swap_max: 0,
+                viewer_frameless: false,
             });
             let text = server.get_info().instructions.unwrap_or_default();
             assert!(!text.is_empty());
@@ -31313,14 +31629,14 @@ mod user_namespace_guidance_tests {
 #[cfg(test)]
 mod launch_warning_tests {
     use super::{
-        launch_wallet_warning, launches_chromium, requests_blocked_google_chrome_extension_load,
+        browser_launch_warning, launches_chromium, requests_blocked_google_chrome_extension_load,
     };
 
     #[test]
     fn a_walletless_chromium_launch_says_how_to_get_the_saved_logins() -> Result<(), String> {
         let reason = "org.kde.ksecretd is not running on the host; kwin-mcp does not start it";
         let warning =
-            launch_wallet_warning(Some(reason.to_owned()), "google-chrome-stable about:blank")
+            browser_launch_warning(Some(reason.to_owned()), "google-chrome-stable about:blank")
                 .ok_or("a Chromium launch without a wallet warns")?;
         assert!(warning.contains(reason), "{warning}");
         assert!(
@@ -31329,10 +31645,17 @@ mod launch_warning_tests {
         );
         assert!(warning.contains("sign in inside the session"), "{warning}");
         assert_eq!(
-            launch_wallet_warning(Some(reason.to_owned()), "kate notes.txt"),
+            browser_launch_warning(Some(reason.to_owned()), "kate notes.txt"),
             None
         );
-        assert_eq!(launch_wallet_warning(None, "google-chrome-stable"), None);
+        assert!(
+            browser_launch_warning(None, "google-chrome-stable")
+                .is_some_and(|warning| warning.contains("rotate session tokens"))
+        );
+        assert_eq!(
+            browser_launch_warning(None, "google-chrome-stable --user-data-dir=/tmp/profile"),
+            None
+        );
         Ok(())
     }
 
@@ -31395,6 +31718,7 @@ mod startup_report_tests {
             memory_high: None,
             memory_max: 0,
             memory_swap_max: 0,
+            viewer_frameless: false,
         })
     }
 
@@ -33568,6 +33892,24 @@ mod overlay_floor_tests {
 }
 
 #[cfg(test)]
+fn spawn_retry(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    // A concurrent fork can inherit the writer until exec. A permanent
+    // writer must still report its original error rather than hang the suite.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match cmd.output() {
+            Err(e)
+                if e.raw_os_error() == Some(libc::ETXTBSY)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result,
+        }
+    }
+}
+
+#[cfg(test)]
 mod browser_alias_tests {
     use super::create_browser_wrappers;
     use std::os::unix::fs::PermissionsExt;
@@ -33582,14 +33924,14 @@ mod browser_alias_tests {
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
         let bin = create_browser_wrappers(&root)?;
         // Only google-chrome-stable exists; the caller typed google-chrome.
-        let run = |name: &str| {
-            std::process::Command::new(bin.join(name))
-                .env(
-                    "PATH",
-                    format!("{}:{}:/usr/bin:/bin", bin.display(), stubs.display()),
-                )
-                .env_remove("KWIN_MCP_CDP_PORT")
-                .output()
+        let run = |name: &str| -> std::io::Result<std::process::Output> {
+            let mut cmd = std::process::Command::new(bin.join(name));
+            cmd.env(
+                "PATH",
+                format!("{}:{}:/usr/bin:/bin", bin.display(), stubs.display()),
+            )
+            .env_remove("KWIN_MCP_CDP_PORT");
+            super::spawn_retry(&mut cmd)
         };
         let aliased = run("google-chrome")?;
         let missing = run("brave")?;
@@ -33676,7 +34018,8 @@ mod browser_substitute_tests {
         /// Runs `name` through the wrapper as launch_app does.
         fn run(&self, name: &str) -> std::io::Result<Ran> {
             let marker = self.root.join("browser-launch-0");
-            let output = std::process::Command::new(self.bin.join(name))
+            let mut command = std::process::Command::new(self.bin.join(name));
+            command
                 .arg("about:blank")
                 .env(
                     "PATH",
@@ -33686,8 +34029,8 @@ mod browser_substitute_tests {
                 .env_remove("CHROME_CONFIG_HOME")
                 .env_remove("XDG_CONFIG_HOME")
                 .env("KWIN_MCP_CDP_PORT", "4321")
-                .env("KWIN_MCP_BROWSER_MARKER", &marker)
-                .output()?;
+                .env("KWIN_MCP_BROWSER_MARKER", &marker);
+            let output = super::spawn_retry(&mut command)?;
             let written = std::fs::read(&marker).ok();
             let _ = std::fs::remove_file(&marker);
             Ok(Ran {
@@ -33882,7 +34225,7 @@ mod default_profile_port_tests {
             if let Some(config_home) = config_home {
                 command.env("CHROME_CONFIG_HOME", config_home);
             }
-            let output = command.output()?;
+            let output = super::spawn_retry(&mut command)?;
             assert!(
                 output.status.success(),
                 "{}",
@@ -34134,6 +34477,26 @@ mod default_profile_port_tests {
         ));
         assert_eq!(DefaultProfilePort::NotInvolved.refusal(refusal), None);
         assert_eq!(DefaultProfilePort::Linked.refusal(listening), None);
+    }
+}
+
+#[cfg(test)]
+mod held_modifier_report_tests {
+    use super::merged_held_modifiers;
+
+    #[test]
+    fn it_unions_agent_and_viewer_without_duplicates_in_order() {
+        let agent = ["shift"];
+        let viewer = ["ctrl".to_owned(), "shift".to_owned()];
+        assert_eq!(
+            merged_held_modifiers(&agent, &viewer),
+            vec!["ctrl", "shift"]
+        );
+    }
+
+    #[test]
+    fn it_is_empty_when_nothing_is_held() {
+        assert!(merged_held_modifiers(&[], &[]).is_empty());
     }
 }
 
@@ -35151,6 +35514,38 @@ mod lifecycle_log_tests {
         );
         let (none, error) = parse_lifecycle_line(&[0_u8; 40], true);
         assert!(none.is_none() && error.is_some());
+        Ok(())
+    }
+
+    // #1029: a session's own end record, written just before an unclean
+    // reboot, can reach the disk as a final line of NUL bytes with no record
+    // after it to salvage. The lookup then reads no end record for the session
+    // and names the one unreadable line, which is how a later caller learns the
+    // cleanup status is unconfirmed. The append path now fsyncs each record so
+    // a recorded end survives the reboot instead of becoming this line.
+    #[test]
+    fn a_final_nul_line_is_a_lost_end_record() -> Result<(), String> {
+        let log = Log::new("lost-end")?;
+        let mut contents = line(&record(1, "session_stopped", "session_stop", 100))?;
+        contents.extend(std::iter::repeat_n(0_u8, 128));
+        std::fs::write(&log.0, &contents).map_err(|error| error.to_string())?;
+
+        let lookup =
+            lifecycle_records_from_path(&log.0, "s9-9", true).map_err(|error| error.to_string())?;
+        assert!(
+            lookup.record.is_none(),
+            "a session whose only record is NUL bytes has no readable end record"
+        );
+        assert_eq!(lookup.unreadable_count, 1);
+        assert_eq!(lookup.unreadable[0].line, 2);
+        assert!(!lookup.unreadable[0].salvaged);
+        assert!(
+            lookup.unreadable[0]
+                .error
+                .contains("expected value at line 1 column 1"),
+            "{}",
+            lookup.unreadable[0].error
+        );
         Ok(())
     }
 }

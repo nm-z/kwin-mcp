@@ -1,276 +1,211 @@
-//! Network recording for browser CDP events.
+//! The browser's Resource Timing API describes completed loads in one
+//! document. Read that timeline in an isolated world without intercepting
+//! traffic or touching the page's timing buffers, cookies or request data.
+use crate::{McpError, PAGE_READ_TIMEOUT, read_in_isolated_world};
+use chromiumoxide::Page;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::PathBuf;
+use tempfile::NamedTempFile;
 
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use serde_json::Value;
+pub const SCOPE: &str = "Active document only, completed entries still in Chrome's timing buffer. Origins and timing metadata only. Other tabs, previous documents, pending requests, headers and payloads are unavailable.";
 
-use crate::McpError;
-
-// ── Recording state ──────────────────────────────────────────────────
-
-/// State for a single network recording session.
-#[derive(Clone, Default)]
-pub struct RecordingState {
-    /// Whether recording is active.
-    pub active: bool,
-    /// Whether we reloaded the page on start.
-    pub reloaded: bool,
-    /// Collected request metadata.
-    pub requests: HashMap<String, RecordedRequest>,
-    /// Collected response metadata.
-    pub responses: HashMap<String, RecordedResponse>,
-    /// Raw CDP events for events.ndjson.
-    pub raw_events: Vec<RawCdpEvent>,
-    /// Whether cache is enabled (must stay enabled per requirements).
-    pub cache_enabled: bool,
-    /// Request bodies saved to disk, keyed by request ID.
-    pub saved_bodies: HashMap<String, String>,
-}
-
-/// A recorded HTTP request with all its details.
-#[derive(Clone, Default)]
-pub struct RecordedRequest {
-    /// The request ID.
-    pub request_id: String,
-    /// URL of the request.
-    pub url: String,
-    /// HTTP method.
-    pub method: String,
-    /// Request headers as sent on the wire.
-    pub request_headers: Vec<(String, String)>,
-    /// Request body, if any.
-    pub request_body: Option<Vec<u8>>,
-    /// Initiator of the request.
-    pub initiator: Option<String>,
-    /// Cache source.
-    pub cache_source: Option<String>,
-    /// Security details.
-    pub security_details: Option<String>,
-    /// Error text if the request failed.
-    pub error_text: Option<String>,
-    /// Priority.
-    pub priority: Option<String>,
-    /// Redirect chain.
-    pub redirect_chain: Vec<RecordedRequest>,
-    /// Cookies sent with the request.
-    pub cookies_sent: Vec<String>,
-    /// Cookies blocked and reasons.
-    pub cookies_blocked: Vec<(String, String)>,
-    /// Timing information.
-    pub timing: Option<RecordedTiming>,
-    /// WebSocket connection ID if applicable.
-    pub websocket_connection: Option<String>,
-}
-
-/// A recorded HTTP response with all its details.
-#[derive(Clone, Default)]
-pub struct RecordedResponse {
-    /// The request ID.
-    pub request_id: String,
-    /// URL of the response.
-    pub url: String,
-    /// HTTP status code.
-    pub status: i32,
-    /// Response protocol.
-    pub protocol: Option<String>,
-    /// Remote address.
-    pub remote_address: Option<String>,
-    /// Resource type.
-    pub resource_type: Option<String>,
-    /// Response headers as sent on the wire.
-    pub response_headers: Vec<(String, String)>,
-    /// Response body bytes.
-    pub response_body: Option<Vec<u8>>,
-    /// Encoding.
-    pub encoding: Option<String>,
-    /// MIME type.
-    pub mime_type: Option<String>,
-    /// Status text.
-    pub status_text: Option<String>,
-    /// Timing information.
-    pub timing: Option<RecordedTiming>,
-    /// Cache source.
-    pub cache_source: Option<String>,
-    /// Service worker source.
-    pub service_worker_source: Option<String>,
-    /// Blocked reason.
-    pub blocked_reason: Option<String>,
-    /// Error text.
-    pub error_text: Option<String>,
-    /// Security details.
-    pub security_details: Option<String>,
-    /// Encoded size.
-    pub encoded_size: Option<usize>,
-    /// Decoded size.
-    pub decoded_size: Option<usize>,
-    /// Whether body was lost (removed from Chrome's buffer).
-    pub body_lost: bool,
-}
-
-/// Timing information for a request/response.
-#[derive(Clone, Default)]
-pub struct RecordedTiming {
-    /// Time spent in various phases.
-    pub wait: Option<i64>,
-    /// SSL negotiation time.
-    pub ssl: Option<i64>,
-    /// Time waiting for connection.
-    pub connection: Option<i64>,
-    /// Time waiting for request.
-    pub send: Option<i64>,
-    /// Time waiting for first byte.
-    pub receive: Option<i64>,
-    /// SSL protocol.
-    pub ssl_protocol: Option<String>,
-    /// Blocked time.
-    pub blocked: Option<i64>,
-}
-
-/// A raw CDP event for events.ndjson.
-#[derive(Clone)]
-pub struct RawCdpEvent {
-    /// The event method name.
-    pub method: String,
-    /// The event parameters.
-    pub params: Value,
-    /// The target ID this event came from.
-    pub target_id: String,
-    /// The session ID.
-    pub session_id: String,
-}
-
-// ── Active recordings ────────────────────────────────────────────────
-
-/// Active network recording sessions, keyed by session ID.
-pub static ACTIVE_RECORDINGS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, RecordingState>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-// ── Tool parameter structs ──────────────────────────────────────────
-
-/// Start network recording parameters.
-#[derive(Deserialize, schemars::JsonSchema, Default)]
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct NetworkStartParams {
-    /// The session ID to record network activity for.
-    pub session_id: String,
-    /// When true, start recording and then reload the page so that the document
-    /// request is the first entry.
+    /// Reload the active page once after starting the interval.
     #[serde(default)]
     pub reload: bool,
 }
 
-/// Stop network recording parameters.
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct NetworkStopParams {
-    /// The session ID to stop recording for.
-    pub session_id: String,
-    /// Absolute host directory to write capture files into.
-    pub destination: String,
+    /// Absolute directory on the server. Existing files are never overwritten.
+    pub destination: PathBuf,
 }
 
-// ── Public API ───────────────────────────────────────────────────────
-
-/// Start recording browser network activity for a session.
-///
-/// # Parameters
-///
-/// - `session_id`: The kwin-mcp session ID to record network activity for.
-/// - `reload`: When true, start recording and then reload the page so that the
-///   document request is the first entry.
-pub async fn network_start(
-    session_id: &str,
+pub struct Interval {
+    target: String,
+    start: f64,
+    document: f64,
     reload: bool,
-) -> Result<(), McpError> {
-    let mut recordings = ACTIVE_RECORDINGS
-        .lock()
-        .map_err(|_| McpError::internal_error("recordings lock poisoned", None))?;
-
-    let state = recordings.entry(session_id.to_owned()).or_insert_with(|| RecordingState::default());
-
-    if state.active {
-        return Err(McpError::invalid_params(
-            format!("network recording already active for session {session_id}"),
-            None,
-        ));
-    }
-
-    state.active = true;
-    state.reloaded = reload;
-    state.cache_enabled = true;
-
-    Ok(())
 }
 
-/// Stop recording browser network activity for a session and write capture files.
-///
-/// # Parameters
-///
-/// - `session_id`: The kwin-mcp session ID to stop recording for.
-/// - `destination`: Absolute host directory to write capture files into.
-pub async fn network_stop(
-    session_id: &str,
-    destination: &str,
-) -> Result<crate::network::NetworkStopResult, McpError> {
-    let recordings = ACTIVE_RECORDINGS
-        .lock()
-        .map_err(|_| McpError::internal_error("recordings lock poisoned", None))?;
-
-    let mut state = recordings.get(session_id).cloned().ok_or_else(|| {
-        McpError::invalid_params(
-            format!("no network recording active for session {session_id}"),
-            None,
-        )
-    })?;
-
-    if !state.active {
-        return Err(McpError::invalid_params(
-            format!("network recording not active for session {session_id}"),
-            None,
-        ));
+impl Interval {
+    pub async fn tab_closed(&self, slot: &crate::CdpSlot) -> bool {
+        let Some(link) = slot.current() else {
+            return false;
+        };
+        crate::cdp_targets(&link.browser)
+            .await
+            .is_some_and(|tabs| !tabs.iter().any(|t| t.target_id.inner() == &self.target))
     }
+}
 
-    state.active = false;
+fn error(message: impl Into<String>) -> McpError {
+    McpError::invalid_params(message.into(), None)
+}
 
-    // TODO: Disable the Network domain and write capture files.
+async fn read(page: &Page, script: String) -> Result<Value, McpError> {
+    let data = tokio::time::timeout(PAGE_READ_TIMEOUT, read_in_isolated_world(page, script))
+        .await
+        .map_err(|_| error("timing read timed out"))?
+        .map_err(error)?;
+    let report: Value = data
+        .value()
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| error("timing read returned no data"))?;
+    if report.is_null() {
+        return Err(error("network timing requires an HTTP or HTTPS document"));
+    }
+    Ok(report)
+}
 
-    Ok(crate::network::NetworkStopResult {
-        capture_har: String::new(),
-        events_ndjson: String::new(),
-        bytes_written: 0,
-        entry_count: 0,
-        response_bodies_saved: 0,
-        requests_pending: 0,
-        missing: Vec::new(),
+pub async fn start(page: &Page, reload: bool) -> Result<Interval, McpError> {
+    let clock = read(
+        page,
+        r#"JSON.stringify(/^https?:$/.test(location.protocol) ?
+        [performance.timeOrigin, performance.now()] : null)"#
+            .into(),
+    )
+    .await?;
+    let document = clock[0]
+        .as_f64()
+        .ok_or_else(|| error("no document time origin"))?;
+    let start = clock[1]
+        .as_f64()
+        .ok_or_else(|| error("no performance clock"))?;
+    if reload {
+        use chromiumoxide::cdp::browser_protocol::page::ReloadParams;
+        tokio::time::timeout(PAGE_READ_TIMEOUT, page.execute(ReloadParams::default()))
+            .await
+            .map_err(|_| error("reload timed out"))?
+            .map_err(|e| error(format!("reload failed: {e}")))?;
+    }
+    Ok(Interval {
+        target: page.target_id().inner().to_owned(),
+        start,
+        document,
+        reload,
     })
 }
 
-// ── NetworkStopResult ────────────────────────────────────────────────
-
-/// Result of network_stop.
-#[derive(Clone, Serialize, Default)]
-pub struct NetworkStopResult {
-    /// Path to the HAR file.
-    pub capture_har: String,
-    /// Path to the events NDJSON file.
-    pub events_ndjson: String,
-    /// Bytes written.
-    pub bytes_written: u64,
-    /// Number of entries in the HAR.
-    pub entry_count: usize,
-    /// Number of response bodies saved.
-    pub response_bodies_saved: usize,
-    /// Number of requests pending at stop.
-    pub requests_pending: usize,
-    /// List of everything Chrome could not provide.
-    pub missing: Vec<MissingItem>,
+pub async fn finish(page: &Page, timing: &Interval, dir: PathBuf) -> Result<Value, McpError> {
+    if !dir.is_absolute() {
+        return Err(error("destination must be an absolute host directory"));
+    }
+    if page.target_id().inner() != &timing.target {
+        return Err(error("switch back to the tab where timing started"));
+    }
+    // The RPC packet size is independent of the total number of entries.
+    const BATCH: usize = 128;
+    let mut output = disk(move || Export::open(dir)).await?;
+    let mut cursor = 0;
+    loop {
+        let args = json!({"document": timing.document, "start": timing.start,
+            "cursor": cursor, "batch": BATCH});
+        let script = format!("{}({args})", include_str!("resource_timing.js").trim_end());
+        let mut data = read(page, script).await?;
+        if timing.reload && data["sameDocument"] == true {
+            return Err(error(
+                "reload has not committed yet, retry network_stop after the page loads",
+            ));
+        }
+        let end = data["end"]
+            .as_u64()
+            .ok_or_else(|| error("the document changed during export, no capture published"))?;
+        let rows = data["entries"].take();
+        output = disk(move || output.append(rows)).await?;
+        if data["done"] == true {
+            return disk(move || output.finish()).await;
+        }
+        if end <= cursor {
+            return Err(error("timing export stopped advancing"));
+        }
+        cursor = end;
+    }
 }
 
-/// An item that Chrome could not provide, recorded in the stop result.
-#[derive(Clone, Serialize, Default)]
-struct MissingItem {
-    /// The request ID.
-    request_id: String,
-    /// The part that was missing.
-    part: String,
-    /// The error Chrome returned.
-    error: String,
+async fn disk<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, McpError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| error(e.to_string()))?
+        .map_err(|e| error(format!("could not write network timing: {e}")))
+}
+
+fn har_entry(row: &Value) -> Value {
+    let duration = row["duration"].as_f64().unwrap_or_default();
+    let wait = row["wait"]
+        .as_f64()
+        .unwrap_or_default()
+        .clamp(0.0, duration);
+    json!({
+        "startedDateTime": row["start"], "time": duration,
+        "request":{"method":"UNKNOWN","url":row["origin"],"httpVersion":"",
+            "cookies":[],"headers":[],"queryString":[],"headersSize":-1,"bodySize":-1},
+        "response":{"status":row["status"],"statusText":"","httpVersion":row["protocol"],
+            "cookies":[],"headers":[],"content":{"size":row["decoded"],"mimeType":""},
+            "redirectURL":"","headersSize":-1,"bodySize":row["encoded"],"_transferSize":row["transfer"]},
+        "cache":{},"timings":{"send":0,"wait":wait,"receive":duration-wait},
+        "_initiatorType":row["initiator"],"_source":row["type"],"comment":SCOPE
+    })
+}
+
+struct Export {
+    har: NamedTempFile,
+    events: NamedTempFile,
+    har_path: PathBuf,
+    events_path: PathBuf,
+    count: usize,
+}
+
+impl Export {
+    fn open(dir: PathBuf) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let har_path = dir.join("capture.har");
+        let events_path = dir.join("events.ndjson");
+        if har_path.try_exists()? || events_path.try_exists()? {
+            anyhow::bail!("destination already contains a capture");
+        }
+        let mut har = NamedTempFile::new_in(&dir)?;
+        let events = NamedTempFile::new_in(&dir)?;
+        har.write_all(br#"{"log":{"version":"1.2","creator":{"name":"kwin-mcp resource timing","version":"1"},"entries":["#)?;
+        Ok(Self {
+            har,
+            events,
+            har_path,
+            events_path,
+            count: 0,
+        })
+    }
+
+    fn append(mut self, batch: Value) -> anyhow::Result<Self> {
+        let rows = batch
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing timeline"))?;
+        for row in rows {
+            if self.count > 0 {
+                self.har.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut self.har, &har_entry(row))?;
+            serde_json::to_writer(&mut self.events, row)?;
+            self.events.write_all(b"\n")?;
+            self.count += 1;
+        }
+        Ok(self)
+    }
+
+    fn finish(mut self) -> anyhow::Result<Value> {
+        self.har.write_all(b"]}}\n")?;
+        let hf = self.har.persist_noclobber(&self.har_path)?;
+        let ef = self.events.persist_noclobber(&self.events_path)?;
+        Ok(json!({
+            "har_path":self.har_path,"events_path":self.events_path,"entry_count":self.count,
+            "har_bytes":hf.metadata()?.len(),"events_bytes":ef.metadata()?.len(),
+            "response_bodies_saved":0,"pending_requests":null,"scope":SCOPE
+        }))
+    }
 }

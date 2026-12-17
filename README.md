@@ -140,7 +140,7 @@ A link's target is part of what the element tools report ([#947](https://github.
 
 `browser_read` reads the DOM only. It never reads `document.cookie`, `localStorage` or `sessionStorage`, and it returns no field's current value; in `html` the `value` attribute a page wrote on a password field is removed (also on a field that a "show password" switch turned into a text field, recognised by `autocomplete`, `name` or `id`, and inside a `<template>`). `format=links` lists every `a[href]` of the document, including links the accessibility tree leaves out (collapsed menus, links without a name), so it can list more targets than the tree does; every target the tree shows is in it.
 
-`browser_eval` takes `expression`, JavaScript run as a script with `Runtime.evaluate` in a world `Page.createIsolatedWorld` makes for each call (DevTools names it "kwin-mcp browser_eval"): the value of its last statement is returned, top-level `await` works (REPL mode), and a promise is awaited, within 10 seconds. The world has the page's DOM and none of its scripts' variables, so a listing is turned into rows with selectors and attributes (`[...document.querySelectorAll('[data-listingid]')].map(card => card.dataset.listingid + '\t' + card.querySelector('h3')?.innerText).join('\n')`), and a page script that watches its own globals or prototypes sees nothing of the call. Before the expression runs, the world's `document.cookie` is made to read empty, `localStorage`, `sessionStorage`, `indexedDB`, `caches` and `cookieStore` to read `undefined`, and a password field's `value` (recognised as for `browser_read`) to read empty. The value comes back as it is when it is a string and as JSON otherwise (`type` names its JavaScript type; a DOM node has no JSON form), at most `max_chars` characters from `offset`, with `total_chars` and `next_offset`; every call runs the expression again. A thrown error is refused with `reason: exception` and its message.
+`browser_eval` takes `expression`, JavaScript run as a script with `Runtime.evaluate` in a world `Page.createIsolatedWorld` makes for each call (DevTools names it "kwin-mcp browser_eval"): the value of its last statement is returned, top-level `await` works (REPL mode), and a promise is awaited, within 10 seconds. REPL mode returns a promise that is the last statement's value as it is, so the value is fetched in a second step (`Runtime.callFunctionOn` with `awaitPromise`), which gives what the promise resolved to, or `reason: exception` when it rejected (#1019); `null` comes back as `null`. The world has the page's DOM and none of its scripts' variables, so a listing is turned into rows with selectors and attributes (`[...document.querySelectorAll('[data-listingid]')].map(card => card.dataset.listingid + '\t' + card.querySelector('h3')?.innerText).join('\n')`), and a page script that watches its own globals or prototypes sees nothing of the call. Before the expression runs, the world's `document.cookie` is made to read empty, `localStorage`, `sessionStorage`, `indexedDB`, `caches` and `cookieStore` to read `undefined`, and a password field's `value` (recognised as for `browser_read`) to read empty. The value comes back as it is when it is a string and as JSON otherwise (`type` names its JavaScript type; a DOM node has no JSON form), at most `max_chars` characters from `offset`, with `total_chars` and `next_offset`; every call runs the expression again. A thrown error is refused with `reason: exception` and its message.
 
 ## Element names in `accessibility_tree` and `find_ui_elements`
 
@@ -548,6 +548,21 @@ remain positive. For example:
 {"memory_high":8,"memory_max":10,"memory_swap_max":6}
 ```
 
+For Chrome on a copied, signed-in profile, use the default 8 GiB cap when
+possible. Budget at least 3 GiB per desktop for a normal launch. This is a
+planning minimum, not a guaranteed bound. Extensions, tabs and graphics
+can push it higher. [A 2 GiB cap killed Chrome during page load](https://github.com/nm-z/kwin-mcp/issues/1024).
+If constrained to 2 GiB, also set `memory_high` to 2 or less and try this
+`launch_app` command in a fresh session before any browser starts.
+
+```sh
+google-chrome-stable --disable-extensions --disable-gpu --renderer-process-limit=2 --disable-sync --disable-background-networking
+```
+
+These switches disable extension workers, hardware acceleration and sync.
+Use the normal launch for work that needs them. The wrapper already selects
+ANGLE OpenGL and disables Vulkan when no ANGLE backend was explicitly set.
+
 The result and `session_list` report the actual byte limits and owned scope.
 Input and screenshot calls sample the session cgroup before and after the
 operation. When RAM reaches `memory.high`, the cgroup's `memory.events high`
@@ -656,13 +671,60 @@ namespace; they do not restore the hidden host runtime bus, keyring, or p11-kit.
 Startup timeout errors name the active preparation stage: host mounts, HOME
 overlays, host sockets and processes, or browser profiles.
 
+### Web resource timing
+
+`network_start` begins an interval in the focused web tab. Pass `reload=true`
+to include the next document load. Chrome keeps its normal cache settings.
+Finish in the same tab with `network_stop` and an absolute host directory in
+`destination`. The session ID selects the isolated desktop as usual.
+
+The two new files, `capture.har` and `events.ndjson`, have mode 0600.
+The first contains HAR 1.2 timing entries. The second has one Resource
+Timing summary per entry. If either name already exists, choose another
+directory and retry the stop call. The browser's timeline stays intact.
+The server writes one batch at a time. Closing the recorded tab lets
+you start another interval. Switching tabs alone keeps the interval
+associated with the original tab.
+
+This reports completed HTTP(S) loads in the current document's timing
+buffer. Navigation replaces that buffer. Other tabs, previous documents,
+pending loads, headers, cookies, message contents, URL paths and query
+strings are outside this view. Chrome can withhold cross-origin details,
+including status and sizes. The HAR method is `UNKNOWN` because the
+Resource Timing API does not provide it. A null pending count means
+the number is unknown.
+
 ### Two-phase D-Bus startup
 
-Launched applications share a private app bus with the session-local KWallet.
+By default, launched applications share a private app bus with the session-local KWallet.
 They can register service names and communicate with other session apps; this
 bus has no connection to host desktop services. The host system-bus proxy keeps
 its NetworkManager filter. Qt applications log to stderr so launch failures can
 report their diagnostics even without a journal socket in the sandbox.
+
+Set `desktop_portals` to `true` on a `launch_app` call for a Wayland client
+that needs ScreenCast or RemoteDesktop. That process and its children use the
+virtual compositor's private bus. KDE handles the permission dialog on the
+virtual display, and PipeWire and EIS serve that display. This launch has no
+access to the app bus's KWallet through its default bus connection. Other
+launches keep their original bus. No host portal or display socket is used.
+
+For example, with the KDE portal backend installed, use this launch to
+inspect the available interfaces in an existing session.
+
+```json
+{
+  "session_id": "replace-with-session-id",
+  "desktop_portals": true,
+  "expect_window": false,
+  "command": "busctl --user introspect org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop"
+}
+```
+
+The virtual input bridge owns `org.kde.KWin`. It accepts the KDE portal
+backend's EIS calls on this session's bus and routes them to the virtual
+KWin instance by its unique name. The server restores that route after
+an in-place reload. [Manual check](tests/desktop_portals.md).
 
 The private KWallet bus records `dbus-daemon` diagnostics in the session
 workdir's `kwallet-bus.stderr`. If the daemon exits before readiness or its
@@ -706,7 +768,13 @@ Screenshots check the active window identity and geometry before and after the f
 
 No serial device is virtual, so every session shows all of the host's ([#981](https://github.com/nm-z/kwin-mcp/issues/981)): each tty of a driver the kernel types `serial` in `/proc/tty/drivers` (`ttyACM*`, `ttyUSB*`, `ttyS*`, `ttyAMA*`, `ttyGS*`, `rfcomm*`, ...) at its host path, and `/dev/serial`, whose `by-id` and `by-path` links resolve to them. A program in the session opens the host's node, with the host's owner, mode and ACL and the user's groups (`uucp`, `dialout`), so it sets the line speed and the control lines (DTR, RTS) as on the host. A port that another process holds in exclusive mode (serialport and pyserial open ports that way by default) refuses a second open with `Device or resource busy`, in a session as on the host.
 
-`session_start` lists the ports that have hardware behind them in `serial_devices`, each with its udev `links`; legacy `ttyS` ports without a UART (type 0) are in the session but not in the list. A device plugged in while the session runs appears in it within a moment, one that is unplugged disappears (a program that has it open keeps its descriptor), and one that comes back as a new node replaces the old one: a watcher process per session (log: `serial-devices.log` in `host_shared_dir`) binds each change into the running session. When the watcher cannot start, `serial_warning` says so and only the devices present at `session_start` are shown. No other host device node is in the session; `launch_app` names a `/dev` path that the session cannot see.
+`session_start` lists the ports that have hardware behind them in `serial_devices`, each with its udev `links`; legacy `ttyS` ports without a UART (type 0) are in the session but not in the list. A device plugged in while the session runs appears in it within a moment, one that is unplugged disappears (a program that has it open keeps its descriptor), and one that comes back as a new node replaces the old one: a watcher process per session (log: `serial-devices.log` in `host_shared_dir`) binds each change into the running session. When the watcher cannot start, `serial_warning` says so and only the devices present at `session_start` are shown. Apart from these and the security keys below, no host device node is in the session; `launch_app` names a `/dev` path that the session cannot see.
+
+### Security keys
+
+A FIDO security key works in a session as on the host desktop ([#1025](https://github.com/nm-z/kwin-mcp/issues/1025)): a browser lists it from sysfs, which the session sees as the host has it, and opens its `hidraw` node, which the session shows at its host path with the host's owner and ACL. Of the host's raw HID devices a session shows only those that udev marks as FIDO tokens (`ID_FIDO_TOKEN=1`) and that the user may open for reading and writing (the `uaccess` ACL of the seat's user); keyboards, mice, game controllers and every other `hidraw` device stay out. `session_start` takes `security_keys`, the USB `vendor:product` IDs of the keys to show (`["1050:0407"]`), or `[]` for none; without it every such key is shown. The result lists them as `security_keys`, each with its `path`, `id` and HID `name`.
+
+A key plugged in or switched on while the session runs works in it at once, also for a page that is already waiting at "Insert your security key", and one that re-enumerates (a USB gadget does whenever its function restarts) stays usable: a watcher process per session (log: `security-keys.log` in `host_shared_dir`) binds the key's node into the session and then sends the session's programs the udev event that tells them of it. A browser lists HID devices once and follows those events from then on. An unplugged key's node is removed at once, since a `hidraw` node opens whatever device has its number, and announced as removed. When the watcher cannot start, `security_key_warning` says so and only the keys present at `session_start` are shown.
 
 ### Host socket exposure
 
@@ -891,6 +959,13 @@ Agent input is appended immediately to JSONL under
 Logs remain after session cleanup and continue in the same file after a server reload.
 No export call is required.
 
+Viewer key transitions have `source: "viewer"` and a press or release flag.
+Only modifier keys include a keycode. Other key identities stay in memory
+until release so the viewer can clean up without recording typed secrets.
+Synthesized releases include their cause. `window_list` reports
+`held_modifiers` across viewer and agent input, including an empty list when
+none are held.
+
 Each raw input record includes monotonic and wall-clock nanoseconds, the MCP tool
 name and request ID, and the motion, button, key, or scroll event. Motion records
 include screen and window coordinates. Key records include characters when known,
@@ -952,13 +1027,28 @@ which source produced it.
 
 ## Sessions and reloads
 
+### Multiple downloads
+
+In its own copy of each Chromium profile's `Preferences`, a session allows a site to start several downloads (`profile.default_content_setting_values.automatic_downloads` = 1) ([#1007](https://github.com/nm-z/kwin-mcp/issues/1007)). Without that setting, every scripted download after a page's first waited behind Chrome's "Download multiple files" prompt, and no tool reported the prompt. The host profile is not changed. A per-site Block that the user chose on the host still applies.
+
 ### Browser cookie continuity
+
+**Chrome Sync can lag behind a session.** A copied profile can share the
+host's sync device identity. A save made in the session may reach the
+Google account immediately while Chrome on the host waits for its next
+poll. The delay in [#1023](https://github.com/nm-z/kwin-mcp/issues/1023)
+was about four hours. To refresh sooner, open `chrome://sync-internals`
+in the host browser and choose **Trigger GetUpdates**, or restart Chrome.
+Check the host before repeating a save. Session shutdown never copies
+password databases back into the host profile.
 
 When a session stops, kwin-mcp saves its Chromium profile cookie databases under
 `${XDG_STATE_HOME:-~/.local/state}/kwin-mcp/browser-cookies`, keyed by browser and
 profile. The directory is private (`0700`), and the databases are private (`0600`).
 The next session merges these cookies into its isolated copy of the host profile.
-For each cookie identity, the row with the newer `last_update_utc` wins; partitioned
+At startup an unexpired host row wins for its identity, even after a failed
+sign-in or logout in an isolated session. Deletions affect saved session rows
+only. Among saved sessions the newer `last_update_utc` wins. Partitioned
 cookies retain their partition identity. The host browser profile stays read-only.
 History, cached pages, saved tabs, and other profile changes remain disposable.
 
@@ -1221,11 +1311,15 @@ applications. Check the previous application state before repeating input.
 acknowledgement. Its `delivery` separates that acknowledgement from application
 text verification. When the focused editable field exposes accessible text,
 `verified` confirms the complete expected insertion; expected/observed character
-counts accompany the receipt. For `atspi_rich_text`, the expected value is
+counts accompany the receipt. A changed field matching after ASCII case
+folding or phone masking reports `atspi_reformatted_text`. The latter requires
+all digits in order, with no lost or added digit. For `atspi_rich_text`, the expected value is
 verified in accessible descendants while `observed_field_characters` continues
 to report the focused node's text length; an embedded-object placeholder can
 therefore report one observed character alongside a verified full value.
 Otherwise `unverified` warns that the application text has not been confirmed.
+An editor exposing only U+2000 padding after typing returns an unverified
+rich-text receipt. Inspect the visible expression before submitting it.
 When a timed-out check has seen U+FFFC in the focused text or a descendant, it
 reports `unverified` because embedded rich-text content may not be fully
 exposed through AT-SPI. When multiple accessibility windows have the same

@@ -249,6 +249,23 @@ fn viewer_close_after_the_owner_shut_down_reports_the_stopped_session() {
         &[("WAYLAND_DISPLAY", display)],
     );
     let (session, workdir) = owner.session(800, 600);
+    let launched = owner.tool(
+        "launch_app",
+        json!({"session_id":session,"command":"kdialog --inputbox Check"}),
+    );
+    assert!(launched["error"].is_null(), "{launched}");
+    // A click and handoff in the same stdio batch must not race.
+    owner.send(&json!({"jsonrpc":"2.0","id":1001,"method":"tools/call",
+        "params":{"name":"mouse_click","arguments":{"session_id":session,"x":100,"y":100}}}));
+    let denied = owner.tool("viewer_open", json!({"session_id":session}));
+    assert_eq!(
+        denied["result"]["structuredContent"]["status"], "not_opened",
+        "{denied}"
+    );
+    assert_eq!(denied["result"]["structuredContent"]["retry_safe"], true);
+    assert!(!workdir.join("viewer.log").exists());
+    let seen = owner.tool("screenshot", json!({"session_id":session}));
+    assert!(seen["error"].is_null(), "{seen}");
     let opened = owner.tool("viewer_open", json!({"session_id":session}));
     assert_eq!(
         opened["result"]["structuredContent"]["viewer"]["state"], "ready",
@@ -257,6 +274,12 @@ fn viewer_close_after_the_owner_shut_down_reports_the_stopped_session() {
     let viewer = opened["result"]["structuredContent"]["viewer"]["pid"]
         .as_u64()
         .expect("viewer pid");
+    owner.tool("keyboard_key", json!({"session_id":session,"key":"a"}));
+    let again = owner.tool("viewer_open", json!({"session_id":session}));
+    assert_eq!(
+        again["result"]["structuredContent"]["status"], "already_open",
+        "{again}"
+    );
     owner.shut_down();
     assert!(
         !Path::new(&format!("/proc/{viewer}")).exists(),
