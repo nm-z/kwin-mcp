@@ -17710,7 +17710,7 @@ fn print_session_start_stats(seconds: u64) -> std::io::Result<()> {
     }
     let mut reasons: Vec<_> = reasons.into_iter().collect();
     reasons.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    print!("session_start {successes}/{attempts} last {seconds}s");
+    let mut summary = format!("session_start {successes}/{attempts} last {seconds}s");
     if !reasons.is_empty() {
         let top = reasons
             .into_iter()
@@ -17718,10 +17718,10 @@ fn print_session_start_stats(seconds: u64) -> std::io::Result<()> {
             .map(|(reason, count)| format!("{count}x {reason}"))
             .collect::<Vec<_>>()
             .join("; ");
-        print!("; failures: {top}");
+        summary.push_str("; failures: ");
+        summary.push_str(&top);
     }
-    println!();
-    Ok(())
+    cli_line(format_args!("{summary}"))
 }
 
 impl rmcp::ServerHandler for KwinMcp {
@@ -24749,8 +24749,18 @@ impl KwinMcp {
 
 const CLI_USAGE: &str = "Usage: kwin-mcp [OPTIONS]\n       kwin-mcp --listen ADDRESS[:PORT] [OPTIONS]\n       kwin-mcp --describe [OPTIONS]\n       kwin-mcp --stats [SECONDS]";
 
-fn print_cli_help() {
-    println!(
+// A short reader such as head can finish before a CLI report does. Only
+// suppress that case on CLI stdout. MCP transport errors remain observable.
+fn cli_line(line: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+fn print_cli_help() -> std::io::Result<()> {
+    cli_line(format_args!(
         "kwin-mcp — isolated KDE desktop automation over MCP stdio\n\n\
 {CLI_USAGE}\n\n\
 Options:\n\
@@ -24787,7 +24797,7 @@ be {MIN_SCREEN_DIM}..={MAX_SCREEN_DIM}; --memory-high must not exceed --memory-m
         DEFAULT_MEMORY_HIGH / GIB_BYTES,
         DEFAULT_MEMORY_MAX / GIB_BYTES,
         DEFAULT_MEMORY_SWAP_MAX / GIB_BYTES,
-    );
+    ))
 }
 
 fn parse_cli_args() -> Result<DisplayConfig, String> {
@@ -25107,16 +25117,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     match argv.next().as_deref() {
         Some("-h" | "--help") => {
-            print_cli_help();
+            print_cli_help()?;
             return Ok(());
         }
         Some("-V" | "--version") => {
-            println!(
+            cli_line(format_args!(
                 "kwin-mcp v{}.{} ({})",
                 env!("CARGO_PKG_VERSION"),
                 env!("BUILD_NUMBER"),
                 env!("GIT_HASH")
-            );
+            ))?;
             return Ok(());
         }
         Some("--describe") => {
@@ -25126,8 +25136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "initialize": rmcp::ServerHandler::get_info(&server),
                 "tools": server.tools(),
             });
-            serde_json::to_writer(std::io::stdout().lock(), &description)?;
-            println!();
+            cli_line(format_args!("{description}"))?;
             return Ok(());
         }
         Some("--stats") => {
