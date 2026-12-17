@@ -304,6 +304,7 @@ mod host_environment;
 mod input_bridge;
 mod loopback_forward;
 mod netns_holder;
+mod portal_eis;
 mod secret_service;
 mod security_keys;
 mod serial_devices;
@@ -2441,6 +2442,8 @@ fn btn_code(btn: Option<&str>) -> Result<u32, McpError> {
 trait KWinEis {
     #[zbus(name = "connectToEIS")]
     fn connect_to_eis(&self, capabilities: i32) -> zbus::Result<(zbus::zvariant::OwnedFd, i32)>;
+    #[zbus(name = "disconnect")]
+    fn disconnect(&self, cookie: i32) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -15279,6 +15282,10 @@ async fn wait_for_export(
 #[derive(Deserialize, schemars::JsonSchema)]
 struct LaunchAppParams {
     command: String,
+    /// Use the virtual desktop's compositor bus and KDE portals for this launch.
+    /// Enables session-only ScreenCast and RemoteDesktop instead of the app bus
+    /// with the session KWallet. Defaults to false.
+    desktop_portals: Option<bool>,
     /// Seconds to wait for a new window. Defaults to 30; accepted range is 1–120.
     window_timeout_seconds: Option<u64>,
     /// Set false for a command that backgrounds itself or never maps a window.
@@ -19070,6 +19077,13 @@ impl KwinMcp {
             tokio::time::sleep(STARTUP_POLL).await;
         }
         eprintln!("session_start: KWin unique name = {kwin_unique_name}");
+
+        if let Err(error) = portal_eis::register(&proxy_conn, &kwin_unique_name).await {
+            return cleanup_err(
+                format!("register virtual desktop EIS: {error}"),
+                &mut startup,
+            );
+        }
 
         // Connect to KWin EIS using its unique name
         self.set_start_stage("connecting to KWin EIS input");
@@ -23743,7 +23757,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "launch_app",
-        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Sites rotating shared session tokens can sign the host browser out. For a separate login use a fresh --user-data-dir. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
+        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. desktop_portals=true uses the virtual compositor bus with KDE ScreenCast and RemoteDesktop for this launch. The default app bus provides the session KWallet. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Sites rotating shared session tokens can sign the host browser out. For a separate login use a fresh --user-data-dir. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
     )]
     async fn launch_app(
         &self,
@@ -23950,6 +23964,17 @@ impl KwinMcp {
         let command_paths = launch_path_words(&params.command);
         let pid_file = xdg.join(format!("launch-{launch_id}.pid"));
         let mut checked_command = String::new();
+        // A normal launch keeps the separate wallet bus. Portal clients and
+        // their D-Bus-activated backend must share the virtual compositor's bus.
+        let service_bus_address = if params.desktop_portals == Some(true) {
+            checked_command.push_str(
+                "export XDG_CURRENT_DESKTOP=KDE XDG_SESSION_TYPE=wayland\n\
+                 dbus-update-activation-environment XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR || exit 125\n",
+            );
+            format!("unix:path={}", xdg.join("bus").display())
+        } else {
+            service_bus_address
+        };
         let resolution_file = xdg.join(format!("launch-{launch_id}.resolution"));
         let resolution_guard = launch_program_name(&params.command).and_then(|program| {
             // Diagnostics must not prevent the requested command from running
@@ -29394,6 +29419,7 @@ impl SessionRouter {
             let kwin_conn = zbus::connection::Builder::address(address.as_str())?
                 .build()
                 .await?;
+            portal_eis::register(&proxy_conn, &saved.kwin_unique).await?;
             let eis_proxy = KWinEisProxy::builder(&kwin_conn)
                 .destination(saved.kwin_unique.as_str())?
                 .build()

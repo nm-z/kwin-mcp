@@ -673,11 +673,35 @@ overlays, host sockets and processes, or browser profiles.
 
 ### Two-phase D-Bus startup
 
-Launched applications share a private app bus with the session-local KWallet.
+By default, launched applications share a private app bus with the session-local KWallet.
 They can register service names and communicate with other session apps; this
 bus has no connection to host desktop services. The host system-bus proxy keeps
 its NetworkManager filter. Qt applications log to stderr so launch failures can
 report their diagnostics even without a journal socket in the sandbox.
+
+Set `desktop_portals` to `true` on a `launch_app` call for a Wayland client
+that needs ScreenCast or RemoteDesktop. That process and its children use the
+virtual compositor's private bus. KDE handles the permission dialog on the
+virtual display, and PipeWire and EIS serve that display. This launch has no
+access to the app bus's KWallet through its default bus connection. Other
+launches keep their original bus. No host portal or display socket is used.
+
+For example, with the KDE portal backend installed, use this launch to
+inspect the available interfaces in an existing session.
+
+```json
+{
+  "session_id": "replace-with-session-id",
+  "desktop_portals": true,
+  "expect_window": false,
+  "command": "busctl --user introspect org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop"
+}
+```
+
+The virtual input bridge owns `org.kde.KWin`. It accepts the KDE portal
+backend's EIS calls on this session's bus and routes them to the virtual
+KWin instance by its unique name. The server restores that route after
+an in-place reload. [Manual check](tests/desktop_portals.md).
 
 The private KWallet bus records `dbus-daemon` diagnostics in the session
 workdir's `kwallet-bus.stderr`. If the daemon exits before readiness or its
