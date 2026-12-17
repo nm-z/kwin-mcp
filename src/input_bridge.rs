@@ -1563,6 +1563,25 @@ impl std::fmt::Display for TextFocusError {
 impl std::error::Error for TextFocusError {}
 
 impl TextReceipt {
+    pub(crate) fn is_padded_editor(&self) -> bool {
+        math_padding(&self.before)
+    }
+
+    // Some equation widgets briefly blur while rebuilding their display.
+    // No key can be sent during the wait. Never follow focus to a different
+    // node, even one with the same role or label.
+    pub(crate) async fn wait_for_editor(&self) -> Result<(), TextFocusError> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+        loop {
+            match self.check_focus().await {
+                Err(TextFocusError::Changed) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub(crate) async fn check_focus(&self) -> Result<(), TextFocusError> {
         let query = async {
             let name = self
