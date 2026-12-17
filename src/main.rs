@@ -5758,15 +5758,15 @@ fn prepare_browser_cookies(
                     continue;
                 }
                 let upper = upper_file(plan, &database)?;
-                let mut merge_failed = false;
+                let mut host_snapshot = false;
                 let result = if database.is_file() {
                     service.profile_operation("snapshot host cookies", &database)?;
                     kwin_mcp::browser_cookies::snapshot_host(&database, &upper).and_then(|()| {
+                        host_snapshot = true;
                         service.profile_operation("merge saved cookies", &previous)?;
                         if let Err(error) =
                             kwin_mcp::browser_cookies::merge_scratch(&upper, &previous)
                         {
-                            merge_failed = true;
                             let message = format!("{}: {error:#}", database.display());
                             eprintln!(
                                 "session_start: preserving host cookie schema for {}: {error:#}",
@@ -5807,7 +5807,7 @@ fn prepare_browser_cookies(
                     );
                     continue;
                 }
-                if !merge_failed {
+                if !host_snapshot {
                     service.profile_operation("apply cookie deletions", &previous)?;
                     kwin_mcp::browser_cookies::apply_deletions_scratch(&upper, &previous)?;
                 }

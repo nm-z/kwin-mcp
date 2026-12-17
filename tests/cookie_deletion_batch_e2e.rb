@@ -94,7 +94,7 @@ Dir.mktmpdir('kmcb-',FixturePaths.root) do |root|
       exported = File.join(evidence,'started.sqlite')
       rpc.call('tools/call',name:'export_file',arguments:{session_id:session,session_path:host,host_path:exported})
       expected = [["key#{rows-1}",200],['keep',500]].sort
-      raise 'startup tombstones/newer update semantics differ' unless jar_rows(exported).sort == expected
+      raise 'saved deletions hid live host rows' unless jar_rows(exported).sort == jar_rows(host).sort
       # Reintroduce stale saved rows so stop also has to apply the deletion set.
       FileUtils.cp(host,saved)
       stopped = rpc.call('tools/call',name:'session_stop',arguments:{session_id:session}).fetch('structuredContent')

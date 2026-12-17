@@ -216,9 +216,8 @@ fn apply_deleted(connection: &mut Connection, deleted: &DeletedCookies) -> Resul
     Ok(())
 }
 
-/// Tombstones remove the baseline version that a session deleted, including
-/// old host rows and stale concurrent sessions. A newer last_update_utc wins
-/// independently of session stop order; absence cannot date an unseen update.
+/// Tombstones suppress deleted versions in saved sessions. They never apply
+/// to the active host snapshot, which is independent of session logouts.
 pub fn apply_deletions(database: &Path, saved: &Path) -> Result<()> {
     apply_deletions_with(database, saved, true)
 }
@@ -559,32 +558,47 @@ pub fn snapshot_host(source: &Path, destination: &Path) -> Result<()> {
 /// Keep complete rows, including encrypted values and partition metadata.
 /// A schema mismatch preserves the destination rather than guessing a migration.
 pub fn merge(destination: &Path, source: &Path) -> Result<()> {
-    merge_with(destination, source, true)
+    merge_with(destination, source, MergeTarget::SavedSessions)
 }
 
-/// [`merge`] into a session's private copy; see [`apply_deletions_scratch`].
+/// Fill gaps in the host snapshot with saved rows. A newer timestamp in the
+/// saved jar may be a failed sign-in, so never splice that value into a live
+/// host login. Filter tombstones on the saved side of the merge only.
 pub fn merge_scratch(destination: &Path, source: &Path) -> Result<()> {
-    merge_with(destination, source, false)
+    merge_with(destination, source, MergeTarget::HostSnapshot)
 }
 
-fn merge_with(destination: &Path, source: &Path, durable: bool) -> Result<()> {
+enum MergeTarget {
+    SavedSessions,
+    HostSnapshot,
+}
+
+fn merge_with(destination: &Path, source: &Path, target: MergeTarget) -> Result<()> {
+    let host = matches!(target, MergeTarget::HostSnapshot);
     if !source.is_file() {
         let connection = Connection::open(destination)?;
-        if !durable {
+        if host {
             connection.execute_batch("PRAGMA synchronous=OFF;")?;
         }
         return prune_expired(&connection);
     }
+    let saved_path = source;
     let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     source.busy_timeout(Duration::ZERO)?;
     let mut destination = Connection::open(destination)?;
-    if !durable {
+    if host {
         destination.execute_batch("PRAGMA synchronous=OFF;")?;
     }
     destination.busy_timeout(Duration::ZERO)?;
     let names = columns(&destination)?;
     anyhow::ensure!(names == columns(&source)?, "cookie schemas differ");
     let keys = identity_columns(&destination)?;
+    let mut removed = std::collections::HashMap::new();
+    if host {
+        for row in read_deletions(saved_path, keys.clone())?.rows {
+            removed.insert(serde_json::to_vec(&row.key)?, row.through);
+        }
+    }
     let indices = keys
         .iter()
         .map(|key| {
@@ -610,6 +624,15 @@ fn merge_with(destination: &Path, source: &Path, durable: bool) -> Result<()> {
         .join(" AND ");
     let placeholders = vec!["?"; names.len()].join(",");
     let transaction = destination.transaction()?;
+    if host {
+        prune_expired(&transaction)?;
+    }
+    let time_filter = if host {
+        ""
+    } else {
+        " AND last_update_utc >= ?"
+    };
+    let existing = format!("SELECT EXISTS(SELECT 1 FROM cookies WHERE {predicate}{time_filter})");
     let mut rows = source.prepare(&format!("SELECT {fields} FROM cookies"))?;
     let mut rows = rows.query([])?;
     while let Some(row) = rows.next()? {
@@ -620,14 +643,21 @@ fn merge_with(destination: &Path, source: &Path, durable: bool) -> Result<()> {
             .iter()
             .map(|index| values[*index].clone())
             .collect::<Vec<_>>();
-        identity.push(values[updated].clone());
-        let newer: bool = transaction.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM cookies WHERE {predicate} AND last_update_utc >= ?)"
-            ),
-            params_from_iter(&identity),
-            |row| row.get(0),
-        )?;
+        if !removed.is_empty() {
+            let key: Vec<_> = identity.iter().cloned().map(CookieKey::from).collect();
+            if let Some(through) = removed.get(&serde_json::to_vec(&key)?)
+                && row.get::<_, i64>(updated)? <= *through
+            {
+                continue;
+            }
+        }
+        // Any unexpired host row wins at start. At save time compare two
+        // sessions by timestamp as before, independent of their exit order.
+        if !host {
+            identity.push(values[updated].clone());
+        }
+        let newer: bool =
+            transaction.query_row(&existing, params_from_iter(&identity), |row| row.get(0))?;
         if !newer {
             transaction.execute(
                 &format!("DELETE FROM cookies WHERE {predicate}"),
