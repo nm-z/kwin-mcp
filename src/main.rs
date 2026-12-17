@@ -23039,7 +23039,11 @@ impl KwinMcp {
             &peer,
             format!(
                 "typing {} into {:?}: {}{}{}",
-                delivery.status,
+                if delivery.method == "atspi_reformatted_text" {
+                    "verified (field reformatted)"
+                } else {
+                    delivery.status
+                },
                 snapshot.title,
                 params.text,
                 delivery

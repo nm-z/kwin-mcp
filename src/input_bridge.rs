@@ -973,6 +973,29 @@ const TEXT_SNAPSHOT_MAX_CHARS_USIZE: usize = 262_144;
 const TEXT_WINDOW_BOUNDS_TOLERANCE: f64 = 2.0;
 const EMBEDDED_OBJECT_CHARACTER: char = '\u{fffc}';
 
+// A reformatted result still has to account for every submitted character.
+fn reformatted_text(expected: &str, observed: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    if expected.eq_ignore_ascii_case(observed) {
+        return true;
+    }
+    // Phone masks can add separators. Preserve all submitted digits in order
+    // and never discard meaningful punctuation from an email or a number.
+    expected.len() >= 7
+        && expected.bytes().all(|b| b.is_ascii_digit())
+        && !observed.trim_start().starts_with('-')
+        && observed.matches('.').count() != 1
+        && observed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b" ().-".contains(&b))
+        && observed
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .eq(expected.bytes())
+}
+
 // AT-SPI represents some inline rich-text objects with U+FFFC. Ignore that
 // placeholder in text comparisons; the object's text may be exposed by children.
 fn normalize_accessible_text(text: &str) -> String {
@@ -1974,6 +1997,12 @@ impl TextReceipt {
                 if normalized_observed == self.expected {
                     return Ok::<&'static str, anyhow::Error>("atspi_focused_text");
                 }
+                if normalized_observed != self.before
+                    && !self.ambiguous_frame
+                    && reformatted_text(&self.expected, &normalized_observed)
+                {
+                    return Ok("atspi_reformatted_text");
+                }
                 // Chrome can leave a number input's text as it was while its
                 // value is current. The value then says what the field holds.
                 if poll_count % 5 == 4
@@ -2136,8 +2165,17 @@ impl TextReceipt {
 mod text_receipt_tests {
     use super::{
         FocusNotEditable, TerminalFocus, TextDelivery, TextFocusError, caption_starts_with,
-        is_insertion, keep_checking,
+        is_insertion, keep_checking, reformatted_text,
     };
+
+    #[test]
+    fn reformatted_receipts_require_all_the_original_text() {
+        assert!(reformatted_text("San Diego", "SAN DIEGO"));
+        assert!(reformatted_text("6199854021", "(619) 985-4021"));
+        assert!(!reformatted_text("6199854021", "(619) 985-402"));
+        assert!(!reformatted_text("a.b@example.org", "ab@example.org"));
+        assert!(!reformatted_text("123", "-123"));
+    }
 
     #[test]
     fn frame_names_match_captions_regardless_of_whitespace_runs() {
