@@ -15687,12 +15687,24 @@ async fn poll_launch_exit_status(path: &Path, timeout: Duration) -> Option<i32> 
     }
 }
 
-/// Warning for a Chromium-family launch without the session wallet, which
-/// cannot decrypt the copied profile's cookies and saved logins.
-fn launch_wallet_warning(wallet_note: Option<String>, command: &str) -> Option<String> {
-    wallet_note.filter(|_| launches_chromium(command)).map(|reason| {
-        format!("warning: the session has no wallet ({reason}); this browser cannot decrypt the copied profile, so sites may show signed out. To use the saved logins, start and unlock the host's KWallet before session_start (kwin-mcp never starts or unlocks it); otherwise sign in inside the session")
-    })
+/// An isolated profile can still share a server-side session with the host.
+fn browser_launch_warning(wallet_note: Option<String>, command: &str) -> Option<String> {
+    if !launches_chromium(command) {
+        return None;
+    }
+    let mut warning = wallet_note.map(|reason| {
+        format!("The session has no wallet ({reason}). To use saved logins, start and unlock the host's KWallet before session_start or sign in inside the session.")
+    }).unwrap_or_default();
+    if !command
+        .split_whitespace()
+        .any(|arg| arg == "--user-data-dir" || arg.starts_with("--user-data-dir="))
+    {
+        if !warning.is_empty() {
+            warning.push(' ');
+        }
+        warning.push_str("Sites that rotate session tokens may sign the host browser out when the session uses a shared login. Use a fresh --user-data-dir to avoid sharing the profile.");
+    }
+    (!warning.is_empty()).then_some(warning)
 }
 
 /// The error for a command whose host-side path the session cannot see. The
@@ -23715,7 +23727,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "launch_app",
-        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
+        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Sites rotating shared session tokens can sign the host browser out. For a separate login use a fresh --user-data-dir. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
     )]
     async fn launch_app(
         &self,
@@ -24064,7 +24076,7 @@ impl KwinMcp {
                     .ok()
                     .and_then(|text| text.trim().parse::<i32>().ok())
             };
-            let warning = launch_wallet_warning(wallet_note, &params.command);
+            let warning = browser_launch_warning(wallet_note, &params.command);
             let substitute = BrowserSubstitute::take(&browser_marker);
             let suffix: String = substitute
                 .iter()
@@ -24329,7 +24341,7 @@ impl KwinMcp {
 
         // A Chromium-family browser without the wallet cannot decrypt the copied
         // profile's cookies and saved logins, so its sites show signed out.
-        let warning = launch_wallet_warning(wallet_note, &params.command);
+        let warning = browser_launch_warning(wallet_note, &params.command);
         // The browser that ran decides, which is another one when the wrapper
         // ran it in place of a browser the machine lacks (#986).
         let ran_command = substitute.as_ref().map_or_else(
@@ -31474,14 +31486,14 @@ mod user_namespace_guidance_tests {
 #[cfg(test)]
 mod launch_warning_tests {
     use super::{
-        launch_wallet_warning, launches_chromium, requests_blocked_google_chrome_extension_load,
+        browser_launch_warning, launches_chromium, requests_blocked_google_chrome_extension_load,
     };
 
     #[test]
     fn a_walletless_chromium_launch_says_how_to_get_the_saved_logins() -> Result<(), String> {
         let reason = "org.kde.ksecretd is not running on the host; kwin-mcp does not start it";
         let warning =
-            launch_wallet_warning(Some(reason.to_owned()), "google-chrome-stable about:blank")
+            browser_launch_warning(Some(reason.to_owned()), "google-chrome-stable about:blank")
                 .ok_or("a Chromium launch without a wallet warns")?;
         assert!(warning.contains(reason), "{warning}");
         assert!(
@@ -31490,10 +31502,17 @@ mod launch_warning_tests {
         );
         assert!(warning.contains("sign in inside the session"), "{warning}");
         assert_eq!(
-            launch_wallet_warning(Some(reason.to_owned()), "kate notes.txt"),
+            browser_launch_warning(Some(reason.to_owned()), "kate notes.txt"),
             None
         );
-        assert_eq!(launch_wallet_warning(None, "google-chrome-stable"), None);
+        assert!(
+            browser_launch_warning(None, "google-chrome-stable")
+                .is_some_and(|warning| warning.contains("rotate session tokens"))
+        );
+        assert_eq!(
+            browser_launch_warning(None, "google-chrome-stable --user-data-dir=/tmp/profile"),
+            None
+        );
         Ok(())
     }
 
