@@ -33469,9 +33469,14 @@ mod overlay_floor_tests {
 
 #[cfg(test)]
 fn spawn_retry(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    // A concurrent fork can inherit the writer until exec. A permanent
+    // writer must still report its original error rather than hang the suite.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
         match cmd.output() {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY)
+                && std::time::Instant::now() < deadline =>
+            {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             result => break result,
