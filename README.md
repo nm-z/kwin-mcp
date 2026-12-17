@@ -971,6 +971,15 @@ In its own copy of each Chromium profile's `Preferences`, a session allows a sit
 
 ### Browser cookie continuity
 
+**Chrome Sync can lag behind a session.** A copied profile can share the
+host's sync device identity. A save made in the session may reach the
+Google account immediately while Chrome on the host waits for its next
+poll. The delay in [#1023](https://github.com/nm-z/kwin-mcp/issues/1023)
+was about four hours. To refresh sooner, open `chrome://sync-internals`
+in the host browser and choose **Trigger GetUpdates**, or restart Chrome.
+Check the host before repeating a save. Session shutdown never copies
+password databases back into the host profile.
+
 When a session stops, kwin-mcp saves its Chromium profile cookie databases under
 `${XDG_STATE_HOME:-~/.local/state}/kwin-mcp/browser-cookies`, keyed by browser and
 profile. The directory is private (`0700`), and the databases are private (`0600`).
