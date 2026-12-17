@@ -47,6 +47,9 @@ rusty-leveldb = "4.0.2"
 crc32c = "0.6.8"
 libc = "0.2"
 
+[dev-dependencies]
+tempfile = "3"
+
 [[bin]]
 name = "kwin-mcp"
 path = "src/main.rs"

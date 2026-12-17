@@ -15,18 +15,23 @@ struct Server {
     stdin: Option<ChildStdin>,
     stdout: BufReader<std::process::ChildStdout>,
     stderr: std::process::ChildStderr,
+    _home: tempfile::TempDir,
 }
 
 fn start_server() -> Server {
-    let home = std::env::temp_dir().join(format!("kwin-mcp-shutdown-cause-{}", std::process::id()));
-    std::fs::create_dir_all(home.join(".cache")).expect("create private HOME");
+    // Concurrent servers share a test process, but must never share a HOME.
+    let home = tempfile::Builder::new()
+        .prefix("kwin-mcp-shutdown-cause-")
+        .tempdir()
+        .expect("create private HOME");
+    std::fs::create_dir(home.path().join(".cache")).expect("create cache");
     // `KWIN_MCP_E2E_SERVER` names another server binary.
     let server = std::env::var_os("KWIN_MCP_E2E_SERVER")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_kwin-mcp").into());
     let mut child = Command::new(server)
         .args(["--no-viewer"])
-        .env("HOME", &home)
-        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", home.path().join(".cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -63,6 +68,7 @@ fn start_server() -> Server {
         stdin: Some(stdin),
         stdout,
         stderr,
+        _home: home,
     }
 }
 
