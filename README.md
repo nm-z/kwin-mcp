@@ -1227,7 +1227,9 @@ applications. Check the previous application state before repeating input.
 acknowledgement. Its `delivery` separates that acknowledgement from application
 text verification. When the focused editable field exposes accessible text,
 `verified` confirms the complete expected insertion; expected/observed character
-counts accompany the receipt. For `atspi_rich_text`, the expected value is
+counts accompany the receipt. A changed field matching after ASCII case
+folding or phone masking reports `atspi_reformatted_text`. The latter requires
+all digits in order, with no lost or added digit. For `atspi_rich_text`, the expected value is
 verified in accessible descendants while `observed_field_characters` continues
 to report the focused node's text length; an embedded-object placeholder can
 therefore report one observed character alongside a verified full value.
