@@ -897,6 +897,13 @@ Agent input is appended immediately to JSONL under
 Logs remain after session cleanup and continue in the same file after a server reload.
 No export call is required.
 
+Viewer key transitions have `source: "viewer"` and a press or release flag.
+Only modifier keys include a keycode. Other key identities stay in memory
+until release so the viewer can clean up without recording typed secrets.
+Synthesized releases include their cause. `window_list` reports
+`held_modifiers` across viewer and agent input, including an empty list when
+none are held.
+
 Each raw input record includes monotonic and wall-clock nanoseconds, the MCP tool
 name and request ID, and the motion, button, key, or scroll event. Motion records
 include screen and window coordinates. Key records include characters when known,
