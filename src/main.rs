@@ -21517,15 +21517,17 @@ impl KwinMcp {
         self.settle_input().await?;
         let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
         let mut interval = slot.timings.lock().await;
-        if interval.is_some() {
+        let page = self
+            .active_browser_page("Cannot start network timing")
+            .await?;
+        if let Some(current) = interval.as_ref()
+            && !current.tab_closed(&slot).await
+        {
             return Err(McpError::invalid_params(
                 "network timing already active",
                 None,
             ));
         }
-        let page = self
-            .active_browser_page("Cannot start network timing")
-            .await?;
         *interval = Some(network::start(&page, params.reload).await?);
         drop(interval);
         let data = serde_json::json!({"recording": true, "reload": params.reload, "scope": network::SCOPE});

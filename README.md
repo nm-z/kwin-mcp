@@ -682,6 +682,9 @@ The two new files, `capture.har` and `events.ndjson`, have mode 0600.
 The first contains HAR 1.2 timing entries. The second has one Resource
 Timing summary per entry. If either name already exists, choose another
 directory and retry the stop call. The browser's timeline stays intact.
+The server writes one batch at a time. Closing the recorded tab lets
+you start another interval. Switching tabs alone keeps the interval
+associated with the original tab.
 
 This reports completed HTTP(S) loads in the current document's timing
 buffer. Navigation replaces that buffer. Other tabs, previous documents,

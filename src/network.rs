@@ -6,7 +6,7 @@ use chromiumoxide::Page;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tempfile::NamedTempFile;
 
 pub const SCOPE: &str = "Active document only, completed entries still in Chrome's timing buffer. Origins and timing metadata only. Other tabs, previous documents, pending requests, headers and payloads are unavailable.";
@@ -29,6 +29,17 @@ pub struct Interval {
     start: f64,
     document: f64,
     reload: bool,
+}
+
+impl Interval {
+    pub async fn tab_closed(&self, slot: &crate::CdpSlot) -> bool {
+        let Some(link) = slot.current() else {
+            return false;
+        };
+        crate::cdp_targets(&link.browser)
+            .await
+            .is_some_and(|tabs| !tabs.iter().any(|t| t.target_id.inner() == &self.target))
+    }
 }
 
 fn error(message: impl Into<String>) -> McpError {
@@ -87,15 +98,39 @@ pub async fn finish(page: &Page, timing: &Interval, dir: PathBuf) -> Result<Valu
     if page.target_id().inner() != &timing.target {
         return Err(error("switch back to the tab where timing started"));
     }
-    let args = json!({"document":timing.document,"start":timing.start});
-    let script = format!("{}({args})", include_str!("resource_timing.js").trim_end());
-    let data = read(page, script).await?;
-    if timing.reload && data["sameDocument"] == true {
-        return Err(error(
-            "reload has not committed yet, retry network_stop after the page loads",
-        ));
+    // The RPC packet size is independent of the total number of entries.
+    const BATCH: usize = 128;
+    let mut output = disk(move || Export::open(dir)).await?;
+    let mut cursor = 0;
+    loop {
+        let args = json!({"document": timing.document, "start": timing.start,
+            "cursor": cursor, "batch": BATCH});
+        let script = format!("{}({args})", include_str!("resource_timing.js").trim_end());
+        let mut data = read(page, script).await?;
+        if timing.reload && data["sameDocument"] == true {
+            return Err(error(
+                "reload has not committed yet, retry network_stop after the page loads",
+            ));
+        }
+        let end = data["end"]
+            .as_u64()
+            .ok_or_else(|| error("the document changed during export, no capture published"))?;
+        let rows = data["entries"].take();
+        output = disk(move || output.append(rows)).await?;
+        if data["done"] == true {
+            return disk(move || output.finish()).await;
+        }
+        if end <= cursor {
+            return Err(error("timing export stopped advancing"));
+        }
+        cursor = end;
     }
-    tokio::task::spawn_blocking(move || export(&dir, &data))
+}
+
+async fn disk<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, McpError> {
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| error(e.to_string()))?
         .map_err(|e| error(format!("could not write network timing: {e}")))
@@ -119,33 +154,58 @@ fn har_entry(row: &Value) -> Value {
     })
 }
 
-fn export(dir: &Path, data: &Value) -> anyhow::Result<Value> {
-    let rows = data["entries"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing timeline"))?;
-    std::fs::create_dir_all(dir)?;
-    let hp = dir.join("capture.har");
-    let ep = dir.join("events.ndjson");
-    if hp.try_exists()? || ep.try_exists()? {
-        anyhow::bail!("destination already contains a capture");
-    }
-    let mut har = NamedTempFile::new_in(dir)?;
-    let mut events = NamedTempFile::new_in(dir)?;
-    har.write_all(br#"{"log":{"version":"1.2","creator":{"name":"kwin-mcp resource timing","version":"1"},"entries":["#)?;
-    for (index, row) in rows.iter().enumerate() {
-        if index != 0 {
-            har.write_all(b",")?;
+struct Export {
+    har: NamedTempFile,
+    events: NamedTempFile,
+    har_path: PathBuf,
+    events_path: PathBuf,
+    count: usize,
+}
+
+impl Export {
+    fn open(dir: PathBuf) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let har_path = dir.join("capture.har");
+        let events_path = dir.join("events.ndjson");
+        if har_path.try_exists()? || events_path.try_exists()? {
+            anyhow::bail!("destination already contains a capture");
         }
-        serde_json::to_writer(&mut har, &har_entry(row))?;
-        serde_json::to_writer(&mut events, row)?;
-        events.write_all(b"\n")?;
+        let mut har = NamedTempFile::new_in(&dir)?;
+        let events = NamedTempFile::new_in(&dir)?;
+        har.write_all(br#"{"log":{"version":"1.2","creator":{"name":"kwin-mcp resource timing","version":"1"},"entries":["#)?;
+        Ok(Self {
+            har,
+            events,
+            har_path,
+            events_path,
+            count: 0,
+        })
     }
-    har.write_all(b"]}}\n")?;
-    let hf = har.persist_noclobber(&hp)?;
-    let ef = events.persist_noclobber(&ep)?;
-    Ok(
-        json!({"har_path":hp,"events_path":ep,"entry_count":rows.len(),
-        "har_bytes":hf.metadata()?.len(),"events_bytes":ef.metadata()?.len(),
-        "response_bodies_saved":0,"pending_requests":null,"scope":SCOPE}),
-    )
+
+    fn append(mut self, batch: Value) -> anyhow::Result<Self> {
+        let rows = batch
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing timeline"))?;
+        for row in rows {
+            if self.count > 0 {
+                self.har.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut self.har, &har_entry(row))?;
+            serde_json::to_writer(&mut self.events, row)?;
+            self.events.write_all(b"\n")?;
+            self.count += 1;
+        }
+        Ok(self)
+    }
+
+    fn finish(mut self) -> anyhow::Result<Value> {
+        self.har.write_all(b"]}}\n")?;
+        let hf = self.har.persist_noclobber(&self.har_path)?;
+        let ef = self.events.persist_noclobber(&self.events_path)?;
+        Ok(json!({
+            "har_path":self.har_path,"events_path":self.events_path,"entry_count":self.count,
+            "har_bytes":hf.metadata()?.len(),"events_bytes":ef.metadata()?.len(),
+            "response_bodies_saved":0,"pending_requests":null,"scope":SCOPE
+        }))
+    }
 }
