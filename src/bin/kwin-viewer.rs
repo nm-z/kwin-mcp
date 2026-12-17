@@ -1170,9 +1170,17 @@ fn session_title(path: &std::path::Path) -> String {
         .unwrap_or_else(|_| session_title_fallback(path))
 }
 
-fn run(session_dir: String, mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
-    let virt = parse_size(&mut argv)?;
-    let frameless = argv.next().as_deref() == Some("--frameless");
+fn viewer_options(argv: impl Iterator<Item = String>) -> anyhow::Result<((u32, u32), bool)> {
+    let mut args = argv.peekable();
+    let before = args.next_if(|v| v == "--frameless").is_some();
+    let size = parse_size(&mut args)?;
+    let after = args.next_if(|v| v == "--frameless").is_some();
+    anyhow::ensure!(args.next().is_none(), "{USAGE}");
+    Ok((size, before || after))
+}
+
+fn run(session_dir: String, argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let (virt, frameless) = viewer_options(argv)?;
     let session_path = std::path::PathBuf::from(&session_dir);
     anyhow::ensure!(
         session_path.join("wayland-0").exists(),
@@ -1939,8 +1947,7 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     ensure_host_display()?;
     let host = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
     let session_dir = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
-    let virt = parse_size(&mut argv)?;
-    let frameless = argv.next().as_deref() == Some("--frameless");
+    let (virt, frameless) = viewer_options(argv)?;
     let plain = |text: &str| {
         !text.is_empty()
             && text
@@ -3919,7 +3926,11 @@ enum Wrote {
     Replaced((FrameSink, Option<u64>)),
 }
 
-fn stream_viewer(authority: &str, status_dir: &std::path::Path, frameless: bool) -> anyhow::Result<()> {
+fn stream_viewer(
+    authority: &str,
+    status_dir: &std::path::Path,
+    frameless: bool,
+) -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
     ensure_host_display()?;
     let ticket = std::env::var(remote::TICKET_ENV).map_err(|_| {

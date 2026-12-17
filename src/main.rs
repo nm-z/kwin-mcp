@@ -19351,13 +19351,15 @@ impl KwinMcp {
                 }
                 Err(reason) => Err(reason),
             },
-            (None, None) => spawn_viewer(
-                &host_xdg_dir,
-                width,
-                height,
-                params.frameless.unwrap_or(self.display.viewer_frameless),
-            )
-            .await,
+            (None, None) => {
+                spawn_viewer(
+                    &host_xdg_dir,
+                    width,
+                    height,
+                    params.frameless.unwrap_or(self.display.viewer_frameless),
+                )
+                .await
+            }
         };
         let mut guard = self.session.write().await;
         let Some(sess) = guard
@@ -30662,6 +30664,7 @@ mod instructions_tests {
                 memory_high: None,
                 memory_max: 0,
                 memory_swap_max: 0,
+                viewer_frameless: false,
             });
             let text = server.get_info().instructions.unwrap_or_default();
             assert!(!text.is_empty());
@@ -31327,6 +31330,7 @@ mod startup_report_tests {
             memory_high: None,
             memory_max: 0,
             memory_swap_max: 0,
+            viewer_frameless: false,
         })
     }
 
