@@ -1183,8 +1183,17 @@ fn session_title(path: &std::path::Path) -> String {
         .unwrap_or_else(|_| session_title_fallback(path))
 }
 
-fn run(session_dir: String, mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
-    let virt = parse_size(&mut argv)?;
+fn viewer_options(argv: impl Iterator<Item = String>) -> anyhow::Result<((u32, u32), bool)> {
+    let mut args = argv.peekable();
+    let before = args.next_if(|v| v == "--frameless").is_some();
+    let size = parse_size(&mut args)?;
+    let after = args.next_if(|v| v == "--frameless").is_some();
+    anyhow::ensure!(args.next().is_none(), "{USAGE}");
+    Ok((size, before || after))
+}
+
+fn run(session_dir: String, argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let (virt, frameless) = viewer_options(argv)?;
     let session_path = std::path::PathBuf::from(&session_dir);
     anyhow::ensure!(
         session_path.join("wayland-0").exists(),
@@ -1258,6 +1267,7 @@ fn run(session_dir: String, mut argv: impl Iterator<Item = String>) -> anyhow::R
         &mut input_state,
         Some((&numlock, &link.fake_input, &link.conn)),
         None,
+        frameless,
     );
 
     // Ordered teardown, reached on every exit including a window error, which
@@ -1345,6 +1355,7 @@ fn window_loop(
     input_state: &mut InputState,
     numlock: Option<(&NumLockSync, &OrgKdeKwinFakeInput, &Connection)>,
     stream: Option<&StreamStats>,
+    frameless: bool,
 ) -> anyhow::Result<()> {
     let initial_title = title.text();
     let initial_scale = (INITIAL_VIEWER_WIDTH / f64::from(virt.0))
@@ -1356,7 +1367,11 @@ fn window_loop(
     );
     let surface = Arc::new(Mutex::new(None::<vk::SurfaceFormatKHR>));
     let window = WindowBuilder::default()
-        .window(|wa| wa.with_title(&initial_title).with_inner_size(initial_size))
+        .window(|wa| {
+            wa.with_title(&initial_title)
+                .with_inner_size(initial_size)
+                .with_decorations(!frameless)
+        })
         // Mailbox presentation: a present never waits for the compositor to
         // show the previous one, which it does not do while the window is
         // not shown. Redraws of a shown window still follow the compositor's
@@ -1945,7 +1960,7 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     ensure_host_display()?;
     let host = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
     let session_dir = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
-    let virt = parse_size(&mut argv)?;
+    let (virt, frameless) = viewer_options(argv)?;
     let plain = |text: &str| {
         !text.is_empty()
             && text
@@ -2045,6 +2060,7 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         &mut input_state,
         None,
         None,
+        frameless,
     );
     shutdown.request();
     // Closing the pipe ends `--serve` on the far side; ssh then exits.
@@ -3523,8 +3539,9 @@ fn receive_picture(
 fn run_stream(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let authority = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
     let status_dir = PathBuf::from(argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?);
+    let frameless = argv.next().as_deref() == Some("--frameless");
     write_status(&status_dir, "starting", "connecting to the session's host");
-    let result = stream_viewer(&authority, &status_dir);
+    let result = stream_viewer(&authority, &status_dir, frameless);
     match &result {
         Ok(()) => write_status(
             &status_dir,
@@ -3922,7 +3939,11 @@ enum Wrote {
     Replaced((FrameSink, Option<u64>)),
 }
 
-fn stream_viewer(authority: &str, status_dir: &std::path::Path) -> anyhow::Result<()> {
+fn stream_viewer(
+    authority: &str,
+    status_dir: &std::path::Path,
+    frameless: bool,
+) -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
     ensure_host_display()?;
     let ticket = std::env::var(remote::TICKET_ENV).map_err(|_| {
@@ -4284,6 +4305,7 @@ fn stream_viewer(authority: &str, status_dir: &std::path::Path) -> anyhow::Resul
         &mut input_state,
         None,
         Some(&stats),
+        frameless,
     );
     shutdown.request();
     // Dropping the queue closes the socket, which ends the capture on the
