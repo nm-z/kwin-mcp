@@ -671,6 +671,26 @@ namespace; they do not restore the hidden host runtime bus, keyring, or p11-kit.
 Startup timeout errors name the active preparation stage: host mounts, HOME
 overlays, host sockets and processes, or browser profiles.
 
+### Web resource timing
+
+`network_start` begins an interval in the focused web tab. Pass `reload=true`
+to include the next document load. Chrome keeps its normal cache settings.
+Finish in the same tab with `network_stop` and an absolute host directory in
+`destination`. The session ID selects the isolated desktop as usual.
+
+The two new files, `capture.har` and `events.ndjson`, have mode 0600.
+The first contains HAR 1.2 timing entries. The second has one Resource
+Timing summary per entry. If either name already exists, choose another
+directory and retry the stop call. The browser's timeline stays intact.
+
+This reports completed HTTP(S) loads in the current document's timing
+buffer. Navigation replaces that buffer. Other tabs, previous documents,
+pending loads, headers, cookies, message contents, URL paths and query
+strings are outside this view. Chrome can withhold cross-origin details,
+including status and sizes. The HAR method is `UNKNOWN` because the
+Resource Timing API does not provide it. A null pending count means
+the number is unknown.
+
 ### Two-phase D-Bus startup
 
 By default, launched applications share a private app bus with the session-local KWallet.

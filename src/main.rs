@@ -304,6 +304,7 @@ mod host_environment;
 mod input_bridge;
 mod loopback_forward;
 mod netns_holder;
+mod network;
 mod portal_eis;
 mod secret_service;
 mod security_keys;
@@ -14577,6 +14578,7 @@ fn session_cdp_ports() -> std::sync::MutexGuard<'static, std::collections::BTree
 /// connection, or when the kept one stops answering (#957). The slot holds
 /// the session's port in [`SESSION_CDP_PORTS`] for as long as it lives.
 struct CdpSlot {
+    timings: tokio::sync::Mutex<Option<network::Interval>>,
     link: std::sync::Mutex<Option<CdpLink>>,
     /// Held while a new connection is dialed, so concurrent calls make one.
     dialing: tokio::sync::Mutex<()>,
@@ -14593,6 +14595,7 @@ impl CdpSlot {
     fn new(port: u16) -> Self {
         session_cdp_ports().insert(port);
         Self {
+            timings: tokio::sync::Mutex::new(None),
             link: std::sync::Mutex::default(),
             dialing: tokio::sync::Mutex::default(),
             port,
@@ -21498,6 +21501,65 @@ impl KwinMcp {
             data["window_origin"] = serde_json::json!([wx, wy]);
             data["screen_point"] = serde_json::json!([ax, ay]);
         }
+        Ok(structured_result(&peer, message, data).await)
+    }
+
+    #[rmcp::tool(
+        name = "network_start",
+        description = "Start a Resource Timing interval in the active web tab. Optional reload keeps the browser cache enabled. This is a timing summary of the current document, without URL paths, query strings, cookies, headers or payloads. Use network_stop on the same tab."
+    )]
+    async fn network_start(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        Parameters(params): Parameters<network::NetworkStartParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.touch_activity().await;
+        self.settle_input().await?;
+        let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
+        let mut interval = slot.timings.lock().await;
+        if interval.is_some() {
+            return Err(McpError::invalid_params(
+                "network timing already active",
+                None,
+            ));
+        }
+        let page = self
+            .active_browser_page("Cannot start network timing")
+            .await?;
+        *interval = Some(network::start(&page, params.reload).await?);
+        drop(interval);
+        let data = serde_json::json!({"recording": true, "reload": params.reload, "scope": network::SCOPE});
+        Ok(structured_result(&peer, network::SCOPE.to_owned(), data).await)
+    }
+
+    #[rmcp::tool(
+        name = "network_stop",
+        description = "Save this tab's completed navigation and resource timing summaries to new capture.har and events.ndjson files in an absolute host directory. Both files are private. Returns coverage limits, counts and byte sizes. No headers, credentials, URL paths or message contents."
+    )]
+    async fn network_stop(
+        &self,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        Parameters(params): Parameters<network::NetworkStopParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.touch_activity().await;
+        let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
+        let mut interval = slot.timings.lock().await;
+        let current = interval
+            .as_ref()
+            .ok_or_else(|| McpError::invalid_params("no network timing active", None))?;
+        let page = self
+            .active_browser_page("Cannot finish network timing")
+            .await?;
+        let data = network::finish(&page, current, params.destination).await?;
+        *interval = None;
+        drop(interval);
+        let message = format!(
+            "Saved {} timing entries to {} and {}. {}",
+            data["entry_count"],
+            data["har_path"],
+            data["events_path"],
+            network::SCOPE
+        );
         Ok(structured_result(&peer, message, data).await)
     }
 
