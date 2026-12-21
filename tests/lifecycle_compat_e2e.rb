@@ -102,14 +102,14 @@ Dir.mktmpdir('kmlc-',FixturePaths.root) do |root|
     raise 'future terminal kind misclassified' unless unknown['session_status']=='unknown' && !unknown.key?('session_stopped_at_unix_seconds')
     sessions={}
     %w[A B].each do |letter|
-      info=modern.data(modern.call('session_start',width:800,height:600))
+      info=modern.data(modern.call('session_start',width:800,height:600,host_browser_profile:true))
       sessions[letter]=info.fetch('session_id')
       modern.data(modern.call('launch_app',session_id:info.fetch('session_id'),command:"printf '#{letter}' > \"$HOME/proof-#{letter}\"; kdialog --title lifecycle-#{letter} --msgbox '#{letter}'"))
     end
     preferences=File.join(home,'.config/google-chrome/Default/Preferences')
     FileUtils.mkdir_p(File.dirname(preferences))
     raise 'FIFO fixture failed' unless system('mkfifo',preferences)
-    failed=modern.call('session_start',width:800,height:600,startup_timeout_seconds:3)
+    failed=modern.call('session_start',width:800,height:600,startup_timeout_seconds:3,host_browser_profile:true)
     error=failed.fetch('error').fetch('data')
     raise "did not block the real Preferences read: #{failed}" unless error['host_call_blocked']==true && error.fetch('stage').include?('read Preferences')
     failed_id=error.fetch('session_id')

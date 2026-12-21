@@ -86,7 +86,7 @@ begin
   input.puts(JSON.generate(jsonrpc: '2.0', method: 'notifications/initialized'))
   input.flush
   3.times do |cycle|
-    started = tool.call('session_start', { width: 1000, height: 700 })
+    started = tool.call('session_start', { width: 1000, height: 700, host_browser_profile: true })
     live = started.fetch('structuredContent').fetch('session_id')
     expected = cycle.zero? ? '-' : (cycle - 1).to_s
     tool.call('launch_app', { command: "ruby \"$HOME/cookie_http_server.rb\" 18765 \"$HOME/cookie-requests.jsonl\" #{expected}" })

@@ -4539,6 +4539,7 @@ fn compact_session_result(payload: &mut serde_json::Value) {
             "cookie_errors",
             "host_write_paths",
             "host_loopback_warning",
+            "browser_profiles",
             "host_access",
             "serial_devices",
             "serial_warning",
@@ -5519,9 +5520,9 @@ fn bind_live_sqlite(
     target: &Path,
     databases: &[PathBuf],
     writable_paths: &[PathBuf],
+    discarded: &[PathBuf],
     service: &KwinMcp,
 ) -> anyhow::Result<()> {
-    let discarded = discarded_session_databases(target, service)?;
     for database in databases.iter().filter(|database| {
         !discarded.contains(database) && !browser_cookie_database(target, database)
     }) {
@@ -6131,12 +6132,151 @@ fn prepare_service_worker_stores(
     Ok(stores)
 }
 
+/// Gives the session copies of the host's browser profiles: signed in, with
+/// what earlier such sessions saved, and nothing written back to the host.
+/// Returns the cookie jars to save from at teardown and what kept no
+/// continuity.
+fn share_host_browser_profile(
+    plan: &mut OverlayPlan,
+    target: &Path,
+    disk: &Path,
+    discarded: &[PathBuf],
+    service: &KwinMcp,
+) -> anyhow::Result<(Vec<kwin_mcp::browser_cookies::CookieRoot>, Vec<String>)> {
+    empty_session_databases(plan, discarded, service)?;
+    let (cookie_roots, mut cookie_errors) =
+        prepare_browser_cookies(plan, target, &disk.join("cookie-baselines"), service)?;
+    service.host_step("copying browser page storage")?;
+    prepare_page_storage(plan, target, disk, &mut cookie_errors)?;
+    service.host_step("giving browser profiles their own service worker stores")?;
+    let stores = prepare_service_worker_stores(plan, target, disk)?;
+    eprintln!("session_start: {stores} browser profile(s) get a service worker store of their own");
+    let marked = mark_browser_exits_clean(plan, target, service)?;
+    hide_browser_sessions(plan, target, service)?;
+    eprintln!("session_start: marked {marked} browser profile(s) clean");
+    let browser_cache = target.join(BROWSER_CACHE_DIR);
+    if browser_cache.is_dir() {
+        plan.empty_dirs.push(browser_cache);
+    }
+    Ok((cookie_roots, cookie_errors))
+}
+
+/// Browser data outside the Chromium config directories that a session without
+/// the host's profile does not see: other browsers, sandboxed packages and the
+/// browsers' caches.
+const OTHER_BROWSER_DIRS: &[&str] = &[
+    ".mozilla",
+    ".config/mozilla",
+    ".config/opera",
+    ".var/app/com.google.Chrome",
+    ".var/app/org.chromium.Chromium",
+    ".var/app/org.mozilla.firefox",
+    ".var/app/com.brave.Browser",
+    ".var/app/com.microsoft.Edge",
+    "snap/chromium",
+    "snap/firefox",
+    BROWSER_CACHE_DIR,
+    ".cache/chromium",
+    ".cache/mozilla",
+    ".cache/BraveSoftware",
+    ".cache/microsoft-edge",
+    ".cache/vivaldi",
+];
+
+/// What a session without the host's profile sees as empty: every browser's
+/// data directory, and the cookies and site storage saved from sessions that
+/// had the profile.
+fn host_browser_dirs(target: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let mut named: Vec<PathBuf> = BROWSER_CONFIG_DIRS
+        .iter()
+        .chain(OTHER_BROWSER_DIRS)
+        .map(|dir| target.join(dir))
+        .collect();
+    // A browser given another config home keeps the same directories there.
+    for home in ["CHROME_CONFIG_HOME", "XDG_CONFIG_HOME"]
+        .into_iter()
+        .filter_map(set)
+    {
+        named.extend(
+            BROWSER_CONFIG_DIRS
+                .iter()
+                .filter_map(|dir| dir.strip_prefix(".config/"))
+                .map(|dir| Path::new(&home).join(dir)),
+        );
+    }
+    named.extend(set("CHROME_USER_DATA_DIR").map(PathBuf::from));
+    let config_home = set("XDG_CONFIG_HOME").map_or_else(|| target.join(".config"), PathBuf::from);
+    named.extend(flags_file_data_dirs(&config_home));
+    let mut hidden = Vec::new();
+    for dir in named {
+        // The directory a symlink names is the one that holds the data.
+        let Ok(real) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !real.is_dir() {
+            continue;
+        }
+        anyhow::ensure!(
+            !target.starts_with(&real),
+            "{} is or contains HOME, so it cannot be hidden from a session without the host's browser profile",
+            dir.display()
+        );
+        hidden.push(real);
+    }
+    for state in [
+        kwin_mcp::browser_cookies::state_root()?,
+        kwin_mcp::page_storage::state_root()?,
+    ] {
+        // Under HOME it is hidden before it exists too: another server may
+        // write it while this session runs.
+        if state.starts_with(target) || state.is_dir() {
+            hidden.push(std::fs::canonicalize(&state).unwrap_or(state));
+        }
+    }
+    hidden.sort();
+    hidden.dedup();
+    Ok(hidden)
+}
+
+/// The data directories the browser launchers' flags files name (Arch:
+/// `chrome-flags.conf`), which a browser started in a session would open.
+fn flags_file_data_dirs(config_home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(config_home) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with("flags.conf")
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        dirs.extend(
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .flat_map(str::split_whitespace)
+                .filter_map(|word| word.strip_prefix("--user-data-dir="))
+                .map(|path| PathBuf::from(path.trim_matches(['"', '\''])))
+                .filter(|path| path.is_absolute()),
+        );
+    }
+    dirs
+}
+
 /// Host state session_start reads before it spawns the sandbox.
 struct HostView {
     overlay_plan: OverlayPlan,
     kdeglobals: String,
     cookie_roots: Vec<kwin_mcp::browser_cookies::CookieRoot>,
     cookie_errors: Vec<String>,
+    /// The host's Chrome profiles, when the session has a copy of them.
+    browser_profiles: Vec<String>,
 }
 
 /// Validate explicit host writes on the bounded blocking preparation thread.
@@ -6217,6 +6357,8 @@ fn validate_host_write_paths(
 struct HostViewOptions {
     /// Bytes the disk-backed HOME overlay needs free before startup.
     disk_min_free: u64,
+    /// The session's browsers run on a copy of the host's profiles.
+    host_browser_profile: bool,
 }
 
 fn prepare_host_view(
@@ -6228,7 +6370,10 @@ fn prepare_host_view(
     service: &KwinMcp,
     options: HostViewOptions,
 ) -> anyhow::Result<HostView> {
-    let HostViewOptions { disk_min_free } = options;
+    let HostViewOptions {
+        disk_min_free,
+        host_browser_profile,
+    } = options;
     service.host_step("validating host_write_paths")?;
     let host_write_paths =
         validate_host_write_paths(target, host_runtime, writable_paths, host_write_paths)?;
@@ -6272,6 +6417,24 @@ fn prepare_host_view(
         .map_err(|e| anyhow::anyhow!("create KWin script storage {}: {e}", scripts.display()))?;
     service.host_step("reading host processes (/proc/<pid>)")?;
     let inventory = host_process_inventory(target, service)?;
+    // Found before the overlay plan, which copies the files beside a live
+    // database: the session without the host's profile reads none of a
+    // browser's.
+    let hidden_browser_dirs = if host_browser_profile {
+        Vec::new()
+    } else {
+        host_browser_dirs(target)?
+    };
+    let live_databases: Vec<PathBuf> = inventory
+        .live_databases
+        .iter()
+        .filter(|database| {
+            !hidden_browser_dirs
+                .iter()
+                .any(|hidden| database.starts_with(hidden))
+        })
+        .cloned()
+        .collect();
     service.host_step(format!(
         "preparing HOME overlays under {}",
         target.display()
@@ -6282,25 +6445,35 @@ fn prepare_host_view(
         &mount_inventory,
         writable_paths,
         &host_write_paths,
-        &inventory.live_databases,
+        &live_databases,
     )
     .map_err(|e| anyhow::anyhow!("prepare overlays: {e:#}"))?;
     // Inside the overlay the layers' own path would loop (ELOOP); the session
     // sees an empty directory there instead.
     let disk_root = session_disk_root();
-    if disk_root.starts_with(target) {
+    // Without the host's profile it is hidden outside HOME too: other sessions'
+    // directories there hold their copies of it.
+    if disk_root.starts_with(target) || (!host_browser_profile && disk_root.is_dir()) {
         overlay_plan.empty_dirs.push(disk_root);
     }
+    // Before the socket and SQLite mounts, which both leave hidden directories out.
+    overlay_plan.empty_dirs.extend(hidden_browser_dirs);
     service.host_step("reading host unix sockets (/proc/net/unix)")?;
     overlay_plan
         .expose_sockets(target, host_runtime, host_xdg_dir, &inventory, service)
         .map_err(|e| anyhow::anyhow!("expose host sockets: {e:#}"))?;
     service.host_step("preparing live SQLite access modes")?;
+    let discarded = if host_browser_profile {
+        discarded_session_databases(target, service)?
+    } else {
+        Vec::new()
+    };
     bind_live_sqlite(
         &mut overlay_plan,
         target,
-        &inventory.live_databases,
+        &live_databases,
         writable_paths,
+        &discarded,
         service,
     )?;
 
@@ -6314,27 +6487,14 @@ fn prepare_host_view(
         overlay_plan.overlays.len(),
         overlay_plan.read_only_binds.len()
     );
-    service.set_start_stage("preparing browser profiles");
-    let discarded = discarded_session_databases(target, service)?;
-    empty_session_databases(&overlay_plan, &discarded, service)?;
-    let (cookie_roots, mut cookie_errors) = prepare_browser_cookies(
-        &mut overlay_plan,
-        target,
-        &disk.join("cookie-baselines"),
-        service,
-    )?;
-    service.host_step("copying browser page storage")?;
-    prepare_page_storage(&mut overlay_plan, target, &disk, &mut cookie_errors)?;
-    service.host_step("giving browser profiles their own service worker stores")?;
-    let stores = prepare_service_worker_stores(&mut overlay_plan, target, &disk)?;
-    eprintln!("session_start: {stores} browser profile(s) get a service worker store of their own");
-    let marked = mark_browser_exits_clean(&overlay_plan, target, service)?;
-    hide_browser_sessions(&mut overlay_plan, target, service)?;
-    eprintln!("session_start: marked {marked} browser profile(s) clean");
-    let browser_cache = target.join(BROWSER_CACHE_DIR);
-    if browser_cache.is_dir() {
-        overlay_plan.empty_dirs.push(browser_cache);
-    }
+    let (cookie_roots, cookie_errors, browser_profiles) = if host_browser_profile {
+        service.set_start_stage("preparing browser profiles");
+        let (roots, errors) =
+            share_host_browser_profile(&mut overlay_plan, target, &disk, &discarded, service)?;
+        (roots, errors, host_chrome_profiles())
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
     service.host_step("reading desktop settings")?;
     let kdeglobals = std::fs::read_to_string(target.join(".config/kdeglobals")).unwrap_or_default();
     Ok(HostView {
@@ -6342,6 +6502,7 @@ fn prepare_host_view(
         kdeglobals,
         cookie_roots,
         cookie_errors,
+        browser_profiles,
     })
 }
 
@@ -7122,6 +7283,8 @@ struct Session {
     /// None when the session-local wallet holds the host copy. launch_app tells
     /// the agent when a browser starts without it.
     wallet_note: Option<String>,
+    /// Whether this session's browsers run on a copy of the host's profiles.
+    host_browser_profile: bool,
     /// Whether the sandbox has the FUSE bridge; without it launch_app runs
     /// AppImages in extract-and-run mode.
     fuse_enabled: bool,
@@ -11586,6 +11749,14 @@ esac
 if [[ -n $last_profile ]] && (( ! custom_profile && ! profile_named )); then
   flags+=("--profile-directory=$last_profile")
 fi
+# A session without the host's profile starts its browsers on empty ones, where
+# a page's second download would wait on a prompt no tool reports (#1007).
+own_preferences='@OWN_PREFERENCES@'
+if [[ -n $own_preferences && -n $config_dir ]] && (( ! custom_profile )); then
+  preferences=${CHROME_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}}/$config_dir/Default/Preferences
+  [[ -e $preferences ]] ||
+    { mkdir -p -- "${preferences%/*}" && printf '%s' "$own_preferences" >"$preferences"; } 2>/dev/null || true
+fi
 # Google Chrome and Microsoft Edge open no debugging port on their default data
 # directory (Chromium, Brave and Vivaldi do). They call a directory the default
 # when the directory they run on, resolved, equals as text the unresolved path
@@ -11766,7 +11937,12 @@ fn last_profile_arms(home: &Path) -> String {
         .collect()
 }
 
-fn create_browser_wrappers(workdir: &Path) -> std::io::Result<PathBuf> {
+/// The preferences a browser's empty profile starts with: a page may start
+/// several downloads (#1007).
+const OWN_PROFILE_PREFERENCES: &str =
+    r#"{"profile":{"default_content_setting_values":{"automatic_downloads":1}}}"#;
+
+fn create_browser_wrappers(workdir: &Path, host_profile: bool) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let bin = workdir.join("browser-bin");
     std::fs::create_dir_all(&bin)?;
@@ -11776,8 +11952,14 @@ fn create_browser_wrappers(workdir: &Path) -> std::io::Result<PathBuf> {
         .filter_map(|directory| directory.strip_prefix(".config/"))
         .collect();
     let last_profiles = std::env::var_os("HOME")
+        .filter(|_| host_profile)
         .map(|home| last_profile_arms(Path::new(&home)))
         .unwrap_or_default();
+    let own_preferences = if host_profile {
+        ""
+    } else {
+        OWN_PROFILE_PREFERENCES
+    };
     // What runs in place of a browser the machine lacks (#986): the wrapped
     // browsers among KNOWN_BROWSERS, in its order.
     let fallback: Vec<&str> = KNOWN_BROWSERS
@@ -11793,6 +11975,7 @@ fn create_browser_wrappers(workdir: &Path) -> std::io::Result<PathBuf> {
             .replace("@CONFIG_DIRS@", &config_dirs.join(" "))
             .replace("@CONFIG_STORE@", BROWSER_CONFIG_STORE)
             .replace("@UNLINKED@", BROWSER_CONFIG_UNLINKED)
+            .replace("@OWN_PREFERENCES@", own_preferences)
             .replace("@LAST_PROFILES@\n", &last_profiles),
     )?;
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
@@ -15298,7 +15481,7 @@ struct LaunchAppParams {
     expect_window: Option<bool>,
     /// Set false to start a browser without a debugging port: the port is
     /// forwarded to the host's loopback, where any program of this user can
-    /// drive a browser that holds a signed-in profile. Defaults to true.
+    /// drive that browser, a signed-in one included. Defaults to true.
     cdp: Option<bool>,
 }
 
@@ -15699,9 +15882,15 @@ async fn poll_launch_exit_status(path: &Path, timeout: Duration) -> Option<i32> 
     }
 }
 
-/// An isolated profile can still share a server-side session with the host.
-fn browser_launch_warning(wallet_note: Option<String>, command: &str) -> Option<String> {
-    if !launches_chromium(command) {
+/// What a browser on a copy of the host's profile can lose or cost the host:
+/// its saved logins without a wallet, the host's own sign-in where a site
+/// rotates the token both hold (#1032). An empty profile does neither.
+fn browser_launch_warning(
+    host_browser_profile: bool,
+    wallet_note: Option<String>,
+    command: &str,
+) -> Option<String> {
+    if !host_browser_profile || !launches_chromium(command) {
         return None;
     }
     let mut warning = wallet_note.map(|reason| {
@@ -16775,6 +16964,13 @@ struct SessionStartParams {
     /// that this user may open; [] for none. Other raw HID devices never reach
     /// a session. A key plugged in or switched on later works as well.
     security_keys: Option<Vec<String>>,
+    /// true runs this session's browsers on a copy of the host's browser
+    /// profiles, signed in. Default false: no host browser profile is visible
+    /// in the session and its browsers start on empty profiles. A site that
+    /// rotates session tokens may sign the host browser out of a shared login,
+    /// so ask for the copy only when the task needs the user's own sign-ins.
+    #[serde(default)]
+    host_browser_profile: bool,
 }
 
 impl SessionStartParams {
@@ -17732,9 +17928,8 @@ impl rmcp::ServerHandler for KwinMcp {
                 "KDE Wayland automation in an isolated desktop. Flow: session_start → launch_app → screenshot → input → screenshot to verify. \
                 Prefer find_ui_elements for named controls, accessibility_tree for structure, browser_read and browser_eval for a browser page with cdp_port, screenshots otherwise. Use window_list and window_activate for hidden windows. \
                 Work without a viewer until the user must see or act (password, OTP, Duo, CAPTCHA, choice, result). Show the relevant entry, then call viewer_open; never assume it is open or stop the session for a handoff. Poll screenshots and continue when the page advances. \
-                Sessions are independent and can run side by side. Each session_start creates a fresh desktop with a new copy of the host profile. If the user signs in to a site on the host after a session started, start another session to get a profile copy with that login; do not stop the old session for this. \
-                launch_app's Chrome runs on a session copy of the account holder's signed-in profile: sites open signed in, and using those sign-ins is intended. \
-                At browser logins, select saved-credential autofill without reading or typing its value; otherwise show the entry and open the viewer. \
+                Sessions are independent and can run side by side. A session's browsers start on empty profiles: nothing signed in on the host is there. Only when the task needs the user's own sign-ins, call session_start with host_browser_profile=true, before launching a browser: it then runs on a session copy of the signed-in profile, and a site that rotates session tokens may sign the host browser out. If the user signs in on the host after such a session started, start another one to get that login; do not stop the old session for this. \
+                At browser logins in a session with the profile copy, select saved-credential autofill without reading or typing its value; otherwise show the entry and open the viewer. \
                 Clipboards are separate: the viewer copies and pastes with this server's desktop clipboard, which clipboard_write target=host fills; target=session is the agent's. \
                 Chrome file chooser: click the file input, ctrl+l, type the absolute session path, alt+o; for folders click its top-right button, not alt+o. Enter in the location bar cancels. \
                 Mouse/screenshot coordinates are 1:1 pixels from the active window's top-left. For crop region=[x1,y1,x2,y2], image (px,py) maps to mouse (px+x1,py+y1). \
@@ -17752,7 +17947,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session to get a profile copy with that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Its browsers start on empty profiles; host_browser_profile=true, only for a task that needs the user's sign-ins, gives them a copy of the host's signed-in profile. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session with host_browser_profile=true to get that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except the profile copy's cookies and site storage, which the next such session gets (the host profile is never written); export_file copies files out. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
     )]
     async fn session_start(
         &self,
@@ -18001,7 +18196,8 @@ impl KwinMcp {
         }
         cleanup_stale_session_files(&host_xdg_dir);
         std::fs::create_dir_all(host_xdg_dir.join("tmp")).map_err(|e| ver_err(e.to_string()))?;
-        create_browser_wrappers(&host_xdg_dir)
+        let host_browser_profile = params.host_browser_profile;
+        create_browser_wrappers(&host_xdg_dir, host_browser_profile)
             .map_err(|e| ver_err(format!("browser wrappers: {e}")))?;
         eprintln!(
             "session_start: host_xdg_dir ready path={}",
@@ -18112,7 +18308,10 @@ impl KwinMcp {
                         &writable_paths,
                         &host_write_paths,
                         &view_service,
-                        HostViewOptions { disk_min_free },
+                        HostViewOptions {
+                            disk_min_free,
+                            host_browser_profile,
+                        },
                     )
                 },
             )
@@ -18125,6 +18324,7 @@ impl KwinMcp {
             kdeglobals: mut kdeglobals_content,
             cookie_roots,
             cookie_errors,
+            browser_profiles,
         } = host_view;
         let ui_regular = qt_font_spec(UI_FONT_FAMILY, UI_FONT_SIZE, FONT_WEIGHT_REGULAR, false);
         let ui_small = qt_font_spec(
@@ -19259,6 +19459,7 @@ impl KwinMcp {
                 .wallet
                 .is_none()
                 .then(|| wallet_snapshot.reason.clone()),
+            host_browser_profile,
         });
         let mut started = serde_json::json!({
             "status": "started",
@@ -19286,6 +19487,8 @@ impl KwinMcp {
             "security_keys": security_keys::report(&keys),
             "security_key_warning": security_key_warning,
             "browsers": browsers,
+            "host_browser_profile": host_browser_profile,
+            "browser_profiles": browser_profiles,
             "wallet": {
                 "mode": if wallet_snapshot.wallet.is_some() { "session-local copy" } else { "disabled" },
                 "entries": wallet_snapshot.wallet.as_ref().map_or(0, wallet_mediator::Wallet::entry_count),
@@ -23821,7 +24024,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "launch_app",
-        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. desktop_portals=true uses the virtual compositor bus with KDE ScreenCast and RemoteDesktop for this launch. The default app bus provides the session KWallet. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Sites rotating shared session tokens can sign the host browser out. For a separate login use a fresh --user-data-dir. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
+        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. desktop_portals=true uses the virtual compositor bus with KDE ScreenCast and RemoteDesktop for this launch. The default app bus provides the session KWallet. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Browsers start on empty profiles; a session started with host_browser_profile=true runs them on a copy of the host's signed-in one. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
     )]
     async fn launch_app(
         &self,
@@ -23968,6 +24171,7 @@ impl KwinMcp {
             cdp_port,
             fuse_enabled,
             wallet_note,
+            host_browser_profile,
             sandbox_pid,
         ) = {
             let guard = self.session.read().await;
@@ -23983,6 +24187,7 @@ impl KwinMcp {
                 sess.cdp_forward_port,
                 sess.fuse_enabled,
                 sess.wallet_note.clone(),
+                sess.host_browser_profile,
                 sess.sandbox_child.id(),
             )
         };
@@ -24181,7 +24386,8 @@ impl KwinMcp {
                     .ok()
                     .and_then(|text| text.trim().parse::<i32>().ok())
             };
-            let warning = browser_launch_warning(wallet_note, &params.command);
+            let warning =
+                browser_launch_warning(host_browser_profile, wallet_note, &params.command);
             let substitute = BrowserSubstitute::take(&browser_marker);
             let suffix: String = substitute
                 .iter()
@@ -24446,7 +24652,8 @@ impl KwinMcp {
 
         // A Chromium-family browser without the wallet cannot decrypt the copied
         // profile's cookies and saved logins, so its sites show signed out.
-        let warning = browser_launch_warning(wallet_note, &params.command);
+        let warning =
+            browser_launch_warning(host_browser_profile, wallet_note, &params.command);
         // The browser that ran decides, which is another one when the wrapper
         // ran it in place of a browser the machine lacks (#986).
         let ran_command = substitute.as_ref().map_or_else(
@@ -26470,8 +26677,6 @@ struct SessionRouter {
     display: DisplayConfig,
     routes: Arc<ToolRoutes>,
     limit: tower::limit::GlobalConcurrencyLimitLayer,
-    /// The host's Chrome profiles, read once when the server starts.
-    chrome_profiles: Arc<Vec<String>>,
     /// Sessions this server started on other machines' listeners.
     remote: Arc<RemoteSessions>,
     /// This router serves one peer of a `--listen` server. Such a peer reaches
@@ -27304,37 +27509,9 @@ fn host_chrome_profiles() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What a session's Chrome runs on when this machine has Chrome profiles. A
-/// model that read only launch_app took the signed-in profile for off limits
-/// (#962), so the description says what it is for.
-const SIGNED_IN_PROFILE: &str = " Without --user-data-dir, Chrome runs on a session copy of the account holder's signed-in profile (the last used by default): sites open signed in, and using those sign-ins is intended.";
-
-/// `description` with [`SIGNED_IN_PROFILE`] and as many Chrome profiles as fit
-/// the client's 2048-character description limit.
-fn with_chrome_profiles(description: String, profiles: &[String]) -> String {
-    const LIST: &str =
-        " Profiles, most recently used first; pick one with --profile-directory=\"DIR\": ";
-    if profiles.is_empty() {
-        return description;
-    }
-    let signed_in = format!("{description}{SIGNED_IN_PROFILE}");
-    for count in (1..=profiles.len()).rev() {
-        let candidate = format!("{signed_in}{LIST}{}.", profiles[..count].join("; "));
-        if candidate.chars().count() <= 2048 {
-            return candidate;
-        }
-    }
-    if signed_in.chars().count() <= 2048 {
-        signed_in
-    } else {
-        description
-    }
-}
-
 impl SessionRouter {
     fn new(display: DisplayConfig) -> Self {
         Self {
-            chrome_profiles: Arc::new(host_chrome_profiles()),
             remote: Arc::default(),
             listener_peer: false,
             frame_sockets: Arc::default(),
@@ -28246,11 +28423,7 @@ impl SessionRouter {
             let description = format!(
                 "{description} Pass a session_id from your own session_start or an explicitly authorized session_attach; a live session you created through another local same-user process is forwarded to its owner."
             );
-            tool.description = Some(if tool.name == "launch_app" {
-                with_chrome_profiles(description, &self.chrome_profiles).into()
-            } else {
-                description.into()
-            });
+            tool.description = Some(description.into());
         }
         tools.push(rmcp::model::Tool::new(
             "session_list",
@@ -29361,8 +29534,16 @@ struct SessionRestore {
     #[serde(default)]
     secrets: Option<secret_service::Store>,
     wallet_note: Option<String>,
+    /// Absent in a state saved by a server that gave every session the
+    /// host's profile.
+    #[serde(default = "shared_by_older_servers")]
+    host_browser_profile: bool,
     fuse_enabled: bool,
     lease_fd: Option<i32>,
+}
+
+fn shared_by_older_servers() -> bool {
+    true
 }
 #[derive(Serialize, Deserialize)]
 struct ServerRestore {
@@ -29569,6 +29750,7 @@ impl SessionRouter {
                 wallet,
                 secrets,
                 wallet_note: saved.wallet_note,
+                host_browser_profile: saved.host_browser_profile,
                 fuse_enabled: saved.fuse_enabled,
             });
             self.sessions
@@ -29714,6 +29896,7 @@ impl SessionRouter {
                     .map(secret_service::SecretService::saved_state)
                     .transpose()?,
                 wallet_note: session.wallet_note.clone(),
+                host_browser_profile: session.host_browser_profile,
                 fuse_enabled: session.fuse_enabled,
                 lease_fd: service.workdir.saved_lease(&mut retained)?,
             });
@@ -31645,7 +31828,7 @@ mod launch_warning_tests {
     fn a_walletless_chromium_launch_says_how_to_get_the_saved_logins() -> Result<(), String> {
         let reason = "org.kde.ksecretd is not running on the host; kwin-mcp does not start it";
         let warning =
-            browser_launch_warning(Some(reason.to_owned()), "google-chrome-stable about:blank")
+            browser_launch_warning(true, Some(reason.to_owned()), "google-chrome-stable about:blank")
                 .ok_or("a Chromium launch without a wallet warns")?;
         assert!(warning.contains(reason), "{warning}");
         assert!(
@@ -31654,15 +31837,15 @@ mod launch_warning_tests {
         );
         assert!(warning.contains("sign in inside the session"), "{warning}");
         assert_eq!(
-            browser_launch_warning(Some(reason.to_owned()), "kate notes.txt"),
+            browser_launch_warning(true, Some(reason.to_owned()), "kate notes.txt"),
             None
         );
         assert!(
-            browser_launch_warning(None, "google-chrome-stable")
+            browser_launch_warning(true, None, "google-chrome-stable")
                 .is_some_and(|warning| warning.contains("rotate session tokens"))
         );
         assert_eq!(
-            browser_launch_warning(None, "google-chrome-stable --user-data-dir=/tmp/profile"),
+            browser_launch_warning(true, None, "google-chrome-stable --user-data-dir=/tmp/profile"),
             None
         );
         Ok(())
@@ -33931,7 +34114,7 @@ mod browser_alias_tests {
         let stub = stubs.join("google-chrome-stable");
         std::fs::write(&stub, "#!/bin/sh\necho stub-ran\n")?;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
-        let bin = create_browser_wrappers(&root)?;
+        let bin = create_browser_wrappers(&root, true)?;
         // Only google-chrome-stable exists; the caller typed google-chrome.
         let run = |name: &str| -> std::io::Result<std::process::Output> {
             let mut cmd = std::process::Command::new(bin.join(name));
@@ -34020,7 +34203,7 @@ mod browser_substitute_tests {
                     }
                 }
             }
-            let bin = create_browser_wrappers(&root)?;
+            let bin = create_browser_wrappers(&root, true)?;
             Ok(Self { root, bin, stubs })
         }
 
@@ -34192,7 +34375,7 @@ mod default_profile_port_tests {
                 std::fs::write(&stub, LAUNCHER)?;
                 std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
             }
-            let bin = create_browser_wrappers(&root)?;
+            let bin = create_browser_wrappers(&root, true)?;
             Ok(Self { root, bin })
         }
 
@@ -34737,10 +34920,68 @@ mod transient_capture_tests {
 }
 
 #[cfg(test)]
+mod host_profile_default_tests {
+    use super::{OWN_PROFILE_PREFERENCES, create_browser_wrappers, flags_file_data_dirs};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn an_empty_profile_allows_downloads_and_is_never_overwritten() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("kwin-mcp-1070-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("stubs"))?;
+        let stub = root.join("stubs/google-chrome-stable");
+        std::fs::write(&stub, "#!/bin/sh\n")?;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
+        let preferences = root.join("home/.config/google-chrome/Default/Preferences");
+        let launch = |host_profile: bool, argument: &str| -> std::io::Result<()> {
+            let bin = create_browser_wrappers(&root, host_profile)?;
+            let mut command = std::process::Command::new(bin.join("google-chrome-stable"));
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut search = vec![bin.clone(), root.join("stubs")];
+            search.extend(std::env::split_paths(&path));
+            command
+                .arg(argument)
+                .env("PATH", std::env::join_paths(search).map_err(std::io::Error::other)?)
+                .env("HOME", root.join("home"))
+                .env_remove("CHROME_CONFIG_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("KWIN_MCP_CDP_PORT")
+                .env_remove("KWIN_MCP_BROWSER_MARKER");
+            assert!(super::spawn_retry(&mut command)?.status.success());
+            Ok(())
+        };
+        // The host's profile copy is left as it is, and a caller's own directory too.
+        launch(true, "about:blank")?;
+        launch(false, "--user-data-dir=/tmp/own")?;
+        assert!(!preferences.exists());
+        launch(false, "about:blank")?;
+        assert_eq!(std::fs::read_to_string(&preferences)?, OWN_PROFILE_PREFERENCES);
+        std::fs::write(&preferences, "{}")?;
+        launch(false, "about:blank")?;
+        assert_eq!(std::fs::read_to_string(&preferences)?, "{}");
+        std::fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn data_directories_named_by_flags_files_are_found() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("kwin-mcp-1070-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(
+            root.join("chrome-flags.conf"),
+            "# --user-data-dir=/commented\n--a --user-data-dir=\"/srv/quoted\"\n--user-data-dir=relative\n",
+        )?;
+        std::fs::write(root.join("other.conf"), "--user-data-dir=/other\n")?;
+        assert_eq!(flags_file_data_dirs(&root), [PathBuf::from("/srv/quoted")]);
+        std::fs::remove_dir_all(&root)
+    }
+}
+
+#[cfg(test)]
 mod chrome_profile_tests {
     use super::{
         chrome_profile_entries, last_profile_arms, profile_picker_hint, profile_to_open,
-        with_chrome_profiles,
     };
 
     #[test]
@@ -34795,28 +35036,6 @@ mod chrome_profile_tests {
         );
         assert_eq!(entries[2], "\"Profile 3\" (\"Never\")");
         assert!(chrome_profile_entries(&serde_json::json!({})).is_empty());
-    }
-
-    #[test]
-    fn the_profile_list_never_pushes_a_description_past_2048_characters() {
-        let profiles = (0..200)
-            .map(|index| format!("\"Profile {index}\" (\"Person {index}\")"))
-            .collect::<Vec<_>>();
-        let described = with_chrome_profiles("x".repeat(1700), &profiles);
-        assert!(described.chars().count() <= 2048);
-        assert!(described.contains(super::SIGNED_IN_PROFILE), "{described}");
-        assert!(described.contains("\"Profile 0\""));
-        // Room for what the profile is for but for no profile: that sentence (#962).
-        let short = "x".repeat(2048 - super::SIGNED_IN_PROFILE.chars().count() - 10);
-        assert_eq!(
-            with_chrome_profiles(short.clone(), &profiles),
-            format!("{short}{}", super::SIGNED_IN_PROFILE)
-        );
-        assert_eq!(
-            with_chrome_profiles("x".repeat(2040), &profiles),
-            "x".repeat(2040)
-        );
-        assert_eq!(with_chrome_profiles("d".to_owned(), &[]), "d");
     }
 
     #[test]

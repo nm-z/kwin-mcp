@@ -81,7 +81,7 @@ begin
   FileUtils.mkdir_p(profile)
   fifo = File.join(profile, 'Preferences')
   File.mkfifo(fifo)
-  response = probe.start(startup_timeout_seconds:3)
+  response = probe.start(startup_timeout_seconds:3, host_browser_profile:true)
   error = response.fetch('error')
   raise error.inspect unless error.dig('data','reason')=='hard_timeout' && error.dig('data','host_call_blocked')==true && error.dig('data','stage').include?("read Preferences #{fifo}")
   # Release only this fixture's blocked read, then verify deferred cleanup.

@@ -93,7 +93,7 @@ impl Desk {
         desk.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
         let started = desk.request(
             "tools/call",
-            json!({"name":"session_start", "arguments":{"width":1280, "height":720}}),
+            json!({"name":"session_start", "arguments":{"width":1280, "height":720, "host_browser_profile":true}}),
         );
         let field = |key: &str| {
             started["result"]["structuredContent"][key]

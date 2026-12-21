@@ -287,7 +287,7 @@ impl Wire {
             json!({"jsonrpc":"2.0", "method":"notifications/initialized"})
         )
         .expect("initialized");
-        let started = wire.tool("session_start", json!({"width":1280, "height":720}));
+        let started = wire.tool("session_start", json!({"width":1280, "height":720, "host_browser_profile":true}));
         let content = &started["result"]["structuredContent"];
         wire.session = content["session_id"]
             .as_str()
