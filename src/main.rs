@@ -16508,14 +16508,25 @@ fn navigation_result(
     loading: bool,
     window_active: bool,
 ) -> (String, serde_json::Value) {
+    // Without an address nothing is known of a redirect.
+    let known = !landed.is_empty();
     let mut data = serde_json::json!({
-        "title": title, "url": browser_address::shown_url(landed), "method": method,
+        "title": title, "method": method,
+        "url": known.then(|| browser_address::shown_url(landed)),
     });
-    let mut text = format!(
-        "navigated: {title} at {}",
-        browser_address::shown_url(landed)
-    );
-    if !browser_address::same_destination(requested, landed) {
+    let mut text = if known {
+        format!(
+            "navigated: {title} at {}",
+            browser_address::shown_url(landed)
+        )
+    } else {
+        data["requested_url"] = serde_json::json!(browser_address::shown_url(requested));
+        format!(
+            "navigated: {title}. The tab opened {}, and Chrome did not report the address it shows",
+            browser_address::shown_url(requested)
+        )
+    };
+    if known && !browser_address::same_destination(requested, landed) {
         data["redirected"] = serde_json::json!(true);
         data["requested_url"] = serde_json::json!(browser_address::shown_url(requested));
         text.push_str(&format!(
@@ -22714,6 +22725,26 @@ impl KwinMcp {
         })
     }
 
+    /// The entry of a tab whose navigation Chrome has committed: as `cdp_entry` has
+    /// it, or, when the tab's session does not answer, as the browser's own list of
+    /// tabs shows it. On a slow machine that happens while the page keeps its script
+    /// busy. Before the commit the list can name an address that the tab only waits
+    /// for, so it is no source then.
+    async fn committed_entry(&self, page: &chromiumoxide::Page) -> Option<(String, String)> {
+        if let Some(entry) = cdp_entry(page).await {
+            return Some(entry);
+        }
+        let (cdp, port) = self
+            .with_session(|s| Ok((s.cdp.clone(), s.cdp_forward_port)))
+            .await
+            .ok()?;
+        let (_, targets) = cdp.answering(port).await.ok()?;
+        targets
+            .into_iter()
+            .find(|target| target.target_id == *page.target_id())
+            .map(|target| (target.url, target.title))
+    }
+
     /// The tab the active window shows, when that window's process is the
     /// browser the session's CDP connection reaches. A refusal starts with
     /// `prefix` and carries its reason.
@@ -24129,7 +24160,10 @@ impl KwinMcp {
                     let _ = tokio::time::timeout(CDP_STEP_TIMEOUT, page.bring_to_front()).await;
                 }
                 let loaded = cdp_loaded(&page).await;
-                let (landed, entry_title) = cdp_entry(&page).await.unwrap_or((tab_url, tab_title));
+                let (landed, entry_title) = self
+                    .committed_entry(&page)
+                    .await
+                    .unwrap_or((tab_url, tab_title));
                 // A landed web page has to run script the way browser_eval runs
                 // it; a kept connection that no longer reaches the tab is
                 // replaced here, before the next call needs it (#1015). The
@@ -41267,5 +41301,36 @@ mod lifecycle_log_tests {
             lookup.unreadable[0].error
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod navigation_result_tests {
+    use super::navigation_result;
+
+    const ASKED: &str = "http://127.0.0.1:44373/busy";
+
+    #[test]
+    fn an_address_that_chrome_did_not_report_is_no_redirect() {
+        let (text, data) = navigation_result("cdp", "busy", ASKED, "", true, true);
+        assert!(data["redirected"].is_null(), "{data}");
+        assert!(data["url"].is_null(), "{data}");
+        assert_eq!(data["requested_url"], ASKED);
+        assert!(
+            text.contains("did not report the address") && !text.contains("sent it on"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn another_address_is_a_redirect_and_the_same_one_is_none() {
+        let elsewhere = "http://127.0.0.1:44373/login";
+        let (text, data) = navigation_result("cdp", "login", ASKED, elsewhere, false, true);
+        assert_eq!(data["redirected"], true, "{data}");
+        assert_eq!(data["url"], elsewhere);
+        assert!(text.contains("the site sent it on"), "{text}");
+        let (_, data) = navigation_result("cdp", "busy", ASKED, ASKED, false, true);
+        assert!(data["redirected"].is_null(), "{data}");
+        assert_eq!(data["url"], ASKED);
     }
 }
