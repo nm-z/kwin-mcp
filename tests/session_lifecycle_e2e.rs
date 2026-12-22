@@ -5832,7 +5832,8 @@ fn session_can_explicitly_share_live_codex_state() {
                 );
             }
         }
-        let expected_paths = if shared { json!([codex]) } else { json!([]) };
+        // An empty list is left out, here and in session_list.
+        let expected_paths = if shared { json!([codex]) } else { Value::Null };
         assert_eq!(
             started["result"]["structuredContent"]["host_write_paths"], expected_paths,
             "{started}"
@@ -5991,11 +5992,6 @@ fn application_binary_stderr_keeps_screenshots_and_shutdown_working() {
         "{started}"
     );
     let directory = workdir(&started);
-    let log = client
-        .home
-        .join(".cache/kwin-mcp")
-        .join(directory.file_name().expect("workdir name"))
-        .join("sandbox.log");
     let launched = call_tool(
         &mut client,
         3,
@@ -6011,7 +6007,12 @@ fn application_binary_stderr_keeps_screenshots_and_shutdown_working() {
         .as_str()
         .expect("screenshot path");
     assert!(std::fs::metadata(capture).expect("captured PNG").len() > 0);
-    let diagnostics = std::fs::read(&log).expect("raw sandbox diagnostics");
+    let log = PathBuf::from(
+        launched["result"]["structuredContent"]["stderr_path"]
+            .as_str()
+            .expect("the command's stderr file"),
+    );
+    let diagnostics = std::fs::read(&log).expect("the command's raw stderr");
     assert!(diagnostics.windows(3).any(|bytes| bytes == [255, 254, 10]));
     let stopped = call_tool(&mut client, 5, "session_stop", json!({}));
     assert_eq!(
@@ -6019,7 +6020,7 @@ fn application_binary_stderr_keeps_screenshots_and_shutdown_working() {
         "{stopped}"
     );
     assert!(!directory.exists(), "session workdir remains");
-    assert!(!log.exists(), "sandbox log remains after stop");
+    assert!(!log.exists(), "the command's stderr remains after stop");
     client.stop_process();
 }
 
@@ -6696,28 +6697,40 @@ fn keyboard_key_warns_when_the_browser_page_lacks_focus() {
         assert!(Instant::now() < deadline, "focus page did not load");
         thread::sleep(Duration::from_millis(300));
     }
-    let key = |client: &mut RpcClient, id: &mut u64, combo: &str| -> Value {
+    let press = |client: &mut RpcClient, id: &mut u64, combo: &str| -> Value {
         *id += 1;
         let pressed = call_tool(client, *id, "keyboard_key", json!({"key":combo}));
         assert!(pressed["error"].is_null(), "{combo} failed: {pressed}");
-        pressed["result"]["structuredContent"]["warning"].clone()
+        pressed["result"]["structuredContent"].clone()
+    };
+    let in_page = |pressed: &Value| {
+        assert!(pressed["warning"].is_null(), "{pressed}");
+        assert!(pressed["keyboard_focus"].is_null(), "{pressed}");
     };
     // The page has focus: no warning, and the page sees the key.
-    assert!(key(&mut client, &mut id, "a").is_null());
+    in_page(&press(&mut client, &mut id, "a"));
     // ctrl+L is sent while the page has focus and moves it to the address bar.
-    assert!(key(&mut client, &mut id, "ctrl+L").is_null());
-    let warned = key(&mut client, &mut id, "b");
+    in_page(&press(&mut client, &mut id, "ctrl+L"));
+    // Typing there is what an agent wants, so the result names the place and does
+    // not warn (#958).
+    let typed = press(&mut client, &mut id, "b");
+    assert_eq!(typed["keyboard_focus"], "address_bar", "{typed}");
+    assert!(typed["warning"].is_null(), "{typed}");
+    // The toolbar is neither: the key reaches no text at all.
+    press(&mut client, &mut id, "Escape");
+    press(&mut client, &mut id, "shift+alt+t");
+    let lost = press(&mut client, &mut id, "b");
     assert!(
-        warned
+        lost["warning"]
             .as_str()
-            .is_some_and(|text| text.contains("did not have keyboard focus")),
-        "no warning with focus in the address bar: {warned}"
+            .is_some_and(|text| text.contains("did not find page keyboard focus")),
+        "no warning with focus in the toolbar: {lost}"
     );
     // A click inside the page gives it focus back.
     id += 1;
     let clicked = call_tool(&mut client, id, "mouse_click", json!({"x":500,"y":400}));
     assert!(clicked["error"].is_null(), "click failed: {clicked}");
-    assert!(key(&mut client, &mut id, "c").is_null());
+    in_page(&press(&mut client, &mut id, "c"));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         id += 1;
@@ -7884,9 +7897,11 @@ fn screenshot_timeout_is_retryable_and_preserves_the_desktop() {
     assert_eq!(data["reason"], "frame_unavailable", "{fault}");
     assert_eq!(data["retry_safe"], true, "{fault}");
     assert_eq!(data["retry_after_ms"], 1000, "{fault}");
-    assert_eq!(data["stage"], "screenshot", "{fault}");
+    // The query for the active window ends first, after its own 10 seconds; the
+    // look at the sandbox that the answer carries takes a few more.
+    assert_eq!(data["stage"], "window_query", "{fault}");
     assert!(
-        (19_000..25_000).contains(&elapsed_ms),
+        (9_500..20_000).contains(&elapsed_ms),
         "{elapsed_ms}: {fault}"
     );
     drop(resumed);
@@ -7960,7 +7975,7 @@ fn launch_app_submits_despite_its_own_frozen_compositor_and_recovers() {
     nix::sys::signal::kill(resumed.0, nix::sys::signal::Signal::SIGSTOP)
         .expect("stop owned compositor");
     let begun = Instant::now();
-    client.send(3, "tools/call", json!({"name":"launch_app","arguments":{"command":"konsole --separate --hold -e bash -c 'printf launch-deadline-proof'"}}));
+    client.send(3, "tools/call", json!({"name":"launch_app","arguments":{"command":"konsole --separate --hold -e bash -c 'printf launch-deadline-proof'","window_timeout_seconds":15}}));
     thread::sleep(Duration::from_millis(300));
     let ping_started = Instant::now();
     client.send(4, "ping", json!({}));
@@ -7970,7 +7985,8 @@ fn launch_app_submits_despite_its_own_frozen_compositor_and_recovers() {
     );
     let ping_ms = ping_started.elapsed().as_millis();
     // The window baselines are bounded at 5 seconds each and never hold the
-    // command back, so it is submitted; the window wait then ends at its own 15.
+    // command back, so it is submitted. The window wait ends at its own 15, and
+    // the last look for a late window at 2 and 5 more.
     let fault_response = client.response(3, Duration::from_secs(45));
     let elapsed_ms = begun.elapsed().as_millis();
     let payload = &fault_response["result"]["structuredContent"];
@@ -7997,7 +8013,7 @@ fn launch_app_submits_despite_its_own_frozen_compositor_and_recovers() {
         );
     }
     assert!(
-        (24_000..29_000).contains(&elapsed_ms),
+        (31_000..38_000).contains(&elapsed_ms),
         "launch duration {elapsed_ms}ms"
     );
     eprintln!(
@@ -8523,6 +8539,14 @@ fn one_process_routes_parallel_sessions_and_orders_input_on_stdio() {
             .iter()
             .all(|session| session["pid"] == client.child.id())
     );
+    // A helper of a session runs the same program and says so in its first argument.
+    const HELPERS: [&str; 5] = [
+        "--loopback-forwarder",
+        "--netns-holder",
+        "--security-keys",
+        "--serial-devices",
+        "--session-udev-events",
+    ];
     let server_children: Vec<_> = direct_children(client.child.id())
         .into_iter()
         .filter(|pid| {
@@ -8532,6 +8556,13 @@ fn one_process_routes_parallel_sessions_and_orders_input_on_stdio() {
                     path.file_name()
                         .is_some_and(|name| name == "kwin-mcp" || name == "kwin-mcp-shim")
                 })
+        })
+        .filter(|pid| {
+            let words = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            !words
+                .split('\0')
+                .nth(1)
+                .is_some_and(|word| HELPERS.contains(&word))
         })
         .collect();
     assert!(
@@ -9670,9 +9701,7 @@ fn human_input_matches_published_timing_profile_on_stdio() {
         assert_eq!(summary["typing"]["characters"], text);
         let keys = summary["typing"]["keys"].as_array().expect("key timings");
         assert_eq!(keys.len(), text.len());
-        let mut hold_z = Vec::new();
         let mut iki_z = Vec::new();
-        let mut overlap = 0_u32;
         for pair in keys.windows(2) {
             let bigram = format!(
                 "{}{}",
@@ -9682,38 +9711,34 @@ fn human_input_matches_published_timing_profile_on_stdio() {
             let stats = profile["bigrams"]
                 .get(&bigram)
                 .unwrap_or(&profile["bigrams"]["*"]);
-            let hold = pair[0]["hold_ns"].as_f64().expect("hold") / 1e6 * speed;
+            // The release is queued with the press, so that a delay between the
+            // two cannot make the application repeat the key: no key waits for
+            // the next one, and none is down as long as KWin's repeat delay.
+            let hold = pair[0]["hold_ns"].as_u64().expect("hold");
+            assert!(hold < 600_000_000, "{bigram:?} held for {hold} ns");
+            assert!(
+                pair[0]["up_ns"].as_u64() <= pair[1]["down_ns"].as_u64(),
+                "{bigram:?} overlaps: {pair:?}"
+            );
             let iki = (pair[1]["down_ns"].as_f64().expect("down")
                 - pair[0]["down_ns"].as_f64().expect("down"))
                 / 1e6
                 * speed;
-            hold_z.push(
-                (hold.ln() - stats[1].as_f64().expect("mean")) / stats[2].as_f64().expect("sd"),
-            );
             iki_z.push(
                 (iki.ln() - stats[3].as_f64().expect("mean")) / stats[4].as_f64().expect("sd"),
             );
-            if pair[1]["down_ns"].as_u64() < pair[0]["up_ns"].as_u64() {
-                overlap += 1;
-                assert!(pair[1]["gap_before_ns"].as_i64().expect("signed gap") < 0);
-            }
         }
-        for (name, z) in [("hold", hold_z), ("interval", iki_z)] {
-            let n = f64::from(u32::try_from(z.len()).expect("sample count"));
-            let mean = z.iter().sum::<f64>() / n;
-            let second = z.iter().map(|v| v * v).sum::<f64>() / n;
-            assert!(
-                mean.abs() < 0.35 && (0.5..1.8).contains(&second),
-                "{name} fitted log-z mean={mean} second moment={second}"
-            );
-            println!(
-                "typing speed={speed} {name}: log-z mean={mean:.3}, second moment={second:.3}"
-            );
-        }
-        assert!(overlap > 20, "rollover missing");
+        let n = f64::from(u32::try_from(iki_z.len()).expect("sample count"));
+        let mean = iki_z.iter().sum::<f64>() / n;
+        let second = iki_z.iter().map(|v| v * v).sum::<f64>() / n;
+        assert!(
+            mean.abs() < 0.35 && (0.5..1.8).contains(&second),
+            "interval fitted log-z mean={mean} second moment={second}"
+        );
+        println!("typing speed={speed} interval: log-z mean={mean:.3}, second moment={second:.3}");
         let duration = summary["typing"]["duration_ns"].as_f64().expect("duration") / 1e9;
         let wpm = f64::from(u32::try_from(text.len()).expect("characters")) / 5.0 / duration * 60.0;
-        println!("typing speed={speed}: {wpm:.1} WPM, {overlap} overlapping pairs");
+        println!("typing speed={speed}: {wpm:.1} WPM");
         assert!((70.0 * speed..140.0 * speed).contains(&wpm));
         typing_durations.push(duration);
     }
@@ -11492,15 +11517,22 @@ fn session_shares_only_host_shared_dir_with_the_host() {
         !std::path::Path::new(&private).exists(),
         "a file in the session's private /tmp reached the host"
     );
-    // Session stderr is kept on the host in the disk-backed sandbox log; stdout is discarded.
-    let sandbox_log = client
+    // A command's stderr is kept on the host's disk, in a file of its own; its stdout
+    // is discarded.
+    let disk = client
         .home
         .join(".cache/kwin-mcp")
-        .join(shared.file_name().expect("workdir name"))
-        .join("sandbox.log");
-    let sandbox_log = std::fs::read_to_string(&sandbox_log).expect("sandbox.log");
-    assert!(sandbox_log.contains("stderr-marker"), "{sandbox_log}");
-    assert!(!sandbox_log.contains("stdout-marker"), "{sandbox_log}");
+        .join(shared.file_name().expect("workdir name"));
+    let stderr_path = std::path::Path::new(
+        launched["result"]["structuredContent"]["stderr_path"]
+            .as_str()
+            .expect("the command's stderr file"),
+    );
+    assert!(stderr_path.starts_with(&disk), "{launched}");
+    let stderr = std::fs::read_to_string(stderr_path).expect("the command's stderr");
+    assert_eq!(stderr, "stderr-marker\n");
+    let shared_log = std::fs::read_to_string(disk.join("sandbox.log")).expect("sandbox.log");
+    assert!(!shared_log.contains("-marker"), "{shared_log}");
 
     use std::io::Read;
     use std::os::unix::net::UnixStream;

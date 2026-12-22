@@ -2257,10 +2257,14 @@ const PENDING_LAUNCH_LIFETIME: Duration = Duration::from_secs(600);
 const LAUNCH_HANDOFF_SETTLE: Duration = Duration::from_secs(3);
 // How far up a process's ancestry its launch is searched.
 const LAUNCH_ANCESTRY_LIMIT: usize = 32;
-// A launch that exits without a window reports this many stderr lines, read
-// from the bytes sandbox.log gained since the command was submitted.
+// A launch that exits without a window reports this many lines of its stderr.
 const LAUNCH_STDERR_TAIL_LINES: usize = 20;
 const LAUNCH_STDERR_READ_BYTES: u64 = 64 * 1024;
+/// Folder of the session's disk twin, at the same name in its workdir, with one
+/// file for each launched command's stderr. sandbox.log has what KWin, the sound
+/// servers and the session's shells write, which is without end on some machines
+/// and pushed a command's own lines out of every excerpt.
+const PROGRAM_LOGS: &str = "program-logs";
 
 // KWin 6.7.4 and older buffer a frame's last partial page in a QFile and drop
 // it when a non-blocking pipe is full at close. Frames are captured into a
@@ -4019,13 +4023,12 @@ fn user_namespace_guidance(stderr: &str, facts: &UserNamespaceFacts) -> Option<S
         })
 }
 
-/// The last `limit` bytes of the session's stderr, and whether the log is
-/// longer. It lives in the workdir's disk twin, which every teardown removes,
-/// so whoever reports a failure reads it before cleaning up.
-fn sandbox_log_tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> {
-    use std::io::{Read, Seek, SeekFrom};
+/// Opens a log that a session writes, with its length. A program of the session can
+/// put a link or a pipe in its place, and neither is read: a link could lead to any
+/// file of the host.
+fn open_session_log(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)?;
@@ -4036,11 +4039,53 @@ fn sandbox_log_tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> 
             "sandbox stderr is not a regular file",
         ));
     }
-    let length = metadata.len();
+    Ok((file, metadata.len()))
+}
+
+/// The last `limit` bytes of the session's stderr, and whether the log is
+/// longer. It lives in the workdir's disk twin, which every teardown removes,
+/// so whoever reports a failure reads it before cleaning up.
+fn sandbox_log_tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut file, length) = open_session_log(path)?;
     file.seek(SeekFrom::Start(length.saturating_sub(limit)))?;
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes)?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), length > limit))
+}
+
+/// The last lines of each of a session's logs, at most `limit` bytes together:
+/// what is in `log`, sandbox.log, and then what the programs wrote that wrote last.
+/// One cut through all of them would show the lines of whoever writes most.
+fn session_log_tail(log: &Path, limit: u64) -> std::io::Result<(String, bool)> {
+    const PROGRAMS: usize = 3;
+    let mut programs: Vec<(std::time::SystemTime, PathBuf)> =
+        std::fs::read_dir(log.with_file_name(PROGRAM_LOGS))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let metadata = entry
+                    .metadata()
+                    .ok()
+                    .filter(|metadata| metadata.is_file() && metadata.len() > 0)?;
+                Some((metadata.modified().ok()?, entry.path()))
+            })
+            .collect();
+    programs.sort();
+    let mut said = String::new();
+    let mut truncated = programs.len() > PROGRAMS;
+    for (_, path) in programs.iter().rev().take(PROGRAMS).rev() {
+        let Ok((tail, cut)) = sandbox_log_tail(path, limit / 5) else {
+            continue;
+        };
+        truncated |= cut;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        said.push_str(&format!("\n{name}:\n{}", tail.trim()));
+    }
+    let rest = limit.saturating_sub(u64::try_from(said.len()).unwrap_or(limit));
+    let (own, cut) = sandbox_log_tail(log, rest)?;
+    Ok((format!("{}{said}", own.trim_end()), truncated || cut))
 }
 
 /// How much of a failed start's sandbox.log is read and kept: its end.
@@ -7044,6 +7089,9 @@ fn prepare_host_view(
     let scripts = disk.join(kwin_script::SCRIPT_DIRECTORY);
     std::fs::create_dir(&scripts)
         .map_err(|e| anyhow::anyhow!("create KWin script storage {}: {e}", scripts.display()))?;
+    let program_logs = disk.join(PROGRAM_LOGS);
+    std::fs::create_dir(&program_logs)
+        .map_err(|e| anyhow::anyhow!("create {}: {e}", program_logs.display()))?;
     let page_storage = host_browser_profile.then(|| PageStorageCopy::start(target, &disk));
     service.host_step("reading host processes (/proc/<pid>)")?;
     let inventory = host_process_inventory(target, service)?;
@@ -7567,7 +7615,7 @@ fn sandbox_exit_evidence(
                 .as_secs()
         ),
     );
-    match sandbox_log_tail(log, DEATH_LOG_TAIL_BYTES) {
+    match session_log_tail(log, DEATH_LOG_TAIL_BYTES) {
         Ok((tail, truncated)) => {
             put("sandbox_log_tail", serde_json::json!(tail.trim()));
             put("sandbox_log_truncated", serde_json::json!(truncated));
@@ -11566,21 +11614,38 @@ type Frame = (u32, u32, u32, Vec<u8>);
 
 const SCREENSHOT_RETRY_AFTER_MS: u64 = 1_000;
 
+/// What a caller reads in the data of a screenshot that ended for a frame or a
+/// window query that did not come in time.
+fn screenshot_retry(stage: &'static str) -> serde_json::Value {
+    serde_json::json!({
+        "reason": "frame_unavailable",
+        "stage": stage,
+        "retry_safe": true,
+        "retry_after_ms": SCREENSHOT_RETRY_AFTER_MS,
+        "possible_causes": ["compositor_busy", "capture_or_window_query_stalled"],
+        "guidance": "Wait at least one second, then retry screenshot. If the problem persists, inspect window_list and session_list to distinguish a capture failure from a wider session problem. The timeout does not identify the underlying cause.",
+    })
+}
+
+/// A window query has a limit of its own, which ends before the screenshot's.
+/// Its message stays, and the caller may repeat the screenshot as after a frame
+/// that did not come.
+fn retry_after_silence(mut error: McpError) -> McpError {
+    if error.data.is_none() && error.message.contains("KWin did not answer") {
+        error.data = Some(screenshot_retry("window_query"));
+    }
+    error
+}
+
 fn screenshot_timeout(stage: &'static str, timeout: Duration) -> McpError {
+    let mut data = screenshot_retry(stage);
+    data["timeout_ms"] = serde_json::json!(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
     McpError::internal_error(
         format!(
             "screenshot: frame unavailable after {} seconds during {stage}. The compositor may be busy or a window query may be stalled. Wait at least one second, then retry screenshot. This timeout does not stop the session.",
             timeout.as_secs(),
         ),
-        Some(serde_json::json!({
-            "reason": "frame_unavailable",
-            "stage": stage,
-            "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-            "retry_safe": true,
-            "retry_after_ms": SCREENSHOT_RETRY_AFTER_MS,
-            "possible_causes": ["compositor_busy", "capture_or_window_query_stalled"],
-            "guidance": "Wait at least one second, then retry screenshot. If the problem persists, inspect window_list and session_list to distinguish a capture failure from a wider session problem. The timeout does not identify the underlying cause.",
-        })),
+        Some(data),
     )
 }
 
@@ -12450,8 +12515,8 @@ fn launch_path_probes(command: &str, host_has: impl Fn(&Path) -> bool) -> Vec<(P
     probes
 }
 
-/// What a launch that exits without a window left in the session's stderr: the
-/// last lines it wrote and the sandbox.log line that names one of its paths.
+/// What a launch that exits without a window left in its stderr: the last lines
+/// and an earlier one that names one of its paths.
 #[derive(Debug, PartialEq, Eq)]
 struct ExitDiagnostics {
     stderr: Vec<String>,
@@ -12459,12 +12524,25 @@ struct ExitDiagnostics {
     unavailable: Option<String>,
 }
 
-/// The session's stderr from `offset` on: the bytes sandbox.log gained since the
-/// command was submitted, at most the last LAUNCH_STDERR_READ_BYTES of them.
-fn sandbox_log_since(path: &Path, offset: u64) -> std::io::Result<String> {
+/// The file that takes the stderr of the launch `launch_id`, and how much is in
+/// it before the launch. A session that an older server started has no folder for
+/// such files; there the command writes to sandbox.log like everything else.
+fn launch_stderr(workdir: &Path, launch_id: u64) -> (PathBuf, std::io::Result<u64>) {
+    let disk = session_disk_path(workdir);
+    let folder = disk.join(PROGRAM_LOGS);
+    if !folder.is_dir() {
+        let shared = disk.join("sandbox.log");
+        let length = std::fs::metadata(&shared).map(|meta| meta.len());
+        return (shared, length);
+    }
+    (folder.join(format!("launch-{launch_id}.stderr")), Ok(0))
+}
+
+/// A launch's stderr in `path` from `offset` on, at most the last
+/// LAUNCH_STDERR_READ_BYTES of it.
+fn launch_stderr_since(path: &Path, offset: u64) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let length = file.metadata()?.len();
+    let (mut file, length) = open_session_log(path)?;
     let start = offset.max(length.saturating_sub(LAUNCH_STDERR_READ_BYTES));
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
@@ -12545,7 +12623,7 @@ fn exit_diagnostics_text(diagnostics: &ExitDiagnostics) -> String {
         .as_ref()
         .filter(|line| !diagnostics.stderr.contains(*line))
     {
-        text.push_str(&format!("\nsandbox.log: {line}"));
+        text.push_str(&format!("\nearlier in stderr: {line}"));
     }
     text
 }
@@ -19420,7 +19498,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The user's keyring and keys stay out: host_secrets=true copies the keyring, host_keys_for=[\"ssh\"] gives keys (git push). Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: host-facing sockets and output go there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The user's keyring and keys stay out: host_secrets=true copies the keyring, host_keys_for=[\"ssh\"] gives keys (git push). Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: host-facing sockets and output go there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to stderr_path."
     )]
     async fn session_start(
         &self,
@@ -20360,6 +20438,8 @@ impl KwinMcp {
         let home_fonts_conf = format!("{home}/.config/fontconfig/fonts.conf");
         let script_directory = session_disk_path(&host_xdg_dir).join(kwin_script::SCRIPT_DIRECTORY);
         let container_script_directory = host_xdg_dir.join(kwin_script::SCRIPT_DIRECTORY);
+        let program_logs = session_disk_path(&host_xdg_dir).join(PROGRAM_LOGS);
+        let container_program_logs = host_xdg_dir.join(PROGRAM_LOGS);
         cmd.args(["--dev", "/dev"]);
         let cards = self.unusable_cards.clone();
         let hidden_cards = self
@@ -20423,6 +20503,9 @@ impl KwinMcp {
             "--ro-bind",
             &script_directory.display().to_string(),
             &container_script_directory.display().to_string(),
+            "--bind",
+            &program_logs.display().to_string(),
+            &container_program_logs.display().to_string(),
             // System config overrides (read-only)
             "--ro-bind",
             &atspi_conf_path.display().to_string(),
@@ -21989,6 +22072,7 @@ impl KwinMcp {
         tokio::time::timeout(timeout, self.screenshot_result(peer, params))
             .await
             .map_err(|_| screenshot_timeout("screenshot", timeout))?
+            .map_err(retry_after_silence)
     }
 
     async fn screenshot_result(
@@ -26167,10 +26251,7 @@ impl KwinMcp {
             shell_quote(&checked_command),
             shell_quote(&exit_file.display().to_string()),
         );
-        // sandbox.log holds the session's stderr. This launch's output starts at
-        // the log's current end, so an exit can report what the command wrote.
-        let sandbox_log = session_disk_path(&xdg).join("sandbox.log");
-        let sandbox_log_offset = std::fs::metadata(&sandbox_log).map(|meta| meta.len());
+        let (stderr_path, stderr_offset) = launch_stderr(&xdg, launch_id);
         if let Ok(mut progress) = progress.lock() {
             progress.stage = "writing the launch script";
         }
@@ -26185,7 +26266,16 @@ impl KwinMcp {
             submitted: false,
         };
         let quoted_path = shell_quote(&command_file.path.display().to_string());
-        let script_body = format!("unlink -- {quoted_path}\n{launch_cmd}");
+        // From here on the script and the command write to a file of their own.
+        let stderr_redirect = if stderr_path.ends_with("sandbox.log") {
+            String::new()
+        } else {
+            let own = xdg
+                .join(PROGRAM_LOGS)
+                .join(stderr_path.file_name().unwrap_or_default());
+            format!("exec 2>>{}\n", shell_quote(&own.display().to_string()))
+        };
+        let script_body = format!("{stderr_redirect}unlink -- {quoted_path}\n{launch_cmd}");
         script
             .write_all(script_body.as_bytes())
             .map_err(|error| launch_script_write_error(&command_file.path, &error))?;
@@ -26280,6 +26370,7 @@ impl KwinMcp {
                     "command_submitted": true, "retry_safe": false,
                     "pid": pid, "exit_status": exit_status,
                     "stdout_path": stdout_file, "stdout_tail": stdout_tail,
+                    "stderr_path": stderr_path,
                     "cdp": false, "warning": warning, "browser_substitute": substitute,
                 }),
             )
@@ -26494,8 +26585,8 @@ impl KwinMcp {
             // refuses the port and says so; the wrapper then stops linking.
             if !cdp_connected
                 && let Some(port) = default_profile_port
-                && let Ok(offset) = &sandbox_log_offset
-                && let Ok(output) = sandbox_log_since(&sandbox_log, *offset)
+                && let Ok(offset) = &stderr_offset
+                && let Ok(output) = launch_stderr_since(&stderr_path, *offset)
                 && let Some((unlink, note)) = port.refusal(&output)
             {
                 if unlink {
@@ -26624,6 +26715,7 @@ impl KwinMcp {
                     "extension_warning": extension_warning, "browser_substitute": substitute,
                     "window_timeout_seconds": window_timeout.as_secs(),
                     "window_baseline": baseline.as_str(), "window_baseline_errors": baseline_errors,
+                    "stderr_path": stderr_path,
                 });
                 compact_launch_result(&mut launched);
                 Ok(structured_result(
@@ -26635,11 +26727,11 @@ impl KwinMcp {
             }
             (None, Some(status)) => {
                 let browser_unattributed = status == 0 && chromium_launch;
-                let sandbox_output = match &sandbox_log_offset {
-                    Ok(offset) => sandbox_log_since(&sandbox_log, *offset),
+                let stderr = match &stderr_offset {
+                    Ok(offset) => launch_stderr_since(&stderr_path, *offset),
                     Err(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
                 };
-                let diagnostics = exit_diagnostics(sandbox_output, &command_paths);
+                let diagnostics = exit_diagnostics(stderr, &command_paths);
                 // A browser this machine has under none of its names, with no
                 // member of the family to run in its place: the browsers it has,
                 // which launch_app's description may list for another machine (#986).
@@ -26720,7 +26812,7 @@ impl KwinMcp {
                     "window_snapshot_error": timeout_window_snapshot_error,
                     "launch_processes": launch_cpu_use.map(|cpu| cpu.report()),
                     "late_window_tracked": keeps_waiting,
-                    "stderr_tail": diagnostics.stderr,
+                    "stderr_path": stderr_path, "stderr_tail": diagnostics.stderr,
                     "sandbox_log_line": diagnostics.sandbox_line,
                     "stderr_error": diagnostics.unavailable,
                     "command_resolution": command_resolution,
@@ -26801,7 +26893,7 @@ impl KwinMcp {
                     "window_snapshot": timeout_window_snapshot,
                     "window_snapshot_error": timeout_window_snapshot_error,
                     "launch_processes": launch_cpu_use.map(|cpu| cpu.report()),
-                    "late_window_tracked": keeps_waiting,
+                    "late_window_tracked": keeps_waiting, "stderr_path": stderr_path,
                 })).await;
                 result.is_error = Some(true);
                 Ok(result)
@@ -37577,7 +37669,7 @@ mod launch_diagnostics_tests {
     use super::{
         ExitDiagnostics, IfDqblk, LAUNCH_STDERR_READ_BYTES, exit_diagnostics,
         exit_diagnostics_text, filesystem_name, launch_path_probes, launch_path_words,
-        launch_script_write_error, quota_summary, relevant_sandbox_line, sandbox_log_since,
+        launch_script_write_error, launch_stderr_since, quota_summary, relevant_sandbox_line,
     };
     use std::path::{Path, PathBuf};
 
@@ -37630,7 +37722,7 @@ mod launch_diagnostics_tests {
                 unavailable: None,
             }
         );
-        // Already in the tail, so it is not repeated as a separate sandbox.log line.
+        // Already in the tail, so it is not repeated as a separate line.
         assert_eq!(
             exit_text(output, &[]),
             format!("\nstderr (last 1 line):\n{}", output.trim_end())
@@ -37652,7 +37744,7 @@ mod launch_diagnostics_tests {
         );
         assert!(
             text.ends_with(
-                "\nsandbox.log: sh: line 1: /tmp/claude-1000/obs57/probe.txt: No such file or directory"
+                "\nearlier in stderr: sh: line 1: /tmp/claude-1000/obs57/probe.txt: No such file or directory"
             ),
             "{text}"
         );
@@ -37784,14 +37876,18 @@ mod launch_diagnostics_tests {
         std::fs::create_dir_all(&dir)?;
         let log = dir.join("sandbox.log");
         std::fs::write(&log, "earlier output\nboom\n")?;
-        assert_eq!(sandbox_log_since(&log, 15)?, "boom\n");
+        assert_eq!(launch_stderr_since(&log, 15)?, "boom\n");
 
         // A read that starts inside a long output begins at the next whole line.
         let mut long = String::from("old\n");
         long.push_str(&"x".repeat(usize::try_from(LAUNCH_STDERR_READ_BYTES).unwrap_or(0) + 10));
         long.push_str("\nlast\n");
         std::fs::write(&log, &long)?;
-        assert_eq!(sandbox_log_since(&log, 4)?, "last\n");
+        assert_eq!(launch_stderr_since(&log, 4)?, "last\n");
+        // A program of the session cannot have a file of the host read for it.
+        let link = dir.join("launch-0.stderr");
+        std::os::unix::fs::symlink(&log, &link)?;
+        assert!(launch_stderr_since(&link, 0).is_err());
         std::fs::remove_dir_all(&dir)
     }
 }
@@ -37842,8 +37938,21 @@ mod session_memory_warning_tests {
     use super::{
         BYTES_PER_GIB, CallToolResult, Content, McpError, SessionMemorySnapshot,
         SessionMemoryWarning, attach_memory_snapshot_to_failure, attach_memory_warning_to_result,
-        parse_keyed_value, parse_pressure_avg10,
+        parse_keyed_value, parse_pressure_avg10, retry_after_silence,
     };
+
+    #[test]
+    fn a_screenshot_that_kwin_kept_waiting_can_be_repeated() {
+        let silence = "KWin did not answer loadScript within 10s";
+        let stalled = retry_after_silence(McpError::internal_error(silence, None));
+        assert_eq!(stalled.message, silence);
+        let data = stalled.data.unwrap_or_default();
+        assert_eq!(data["reason"], "frame_unavailable");
+        assert_eq!(data["stage"], "window_query");
+        assert_eq!(data["retry_safe"], true);
+        let other = retry_after_silence(McpError::internal_error("no active window", None));
+        assert!(other.data.is_none());
+    }
 
     #[test]
     fn failures_carry_the_memory_snapshot_unless_a_warning_already_does() -> Result<(), String> {
@@ -40798,6 +40907,33 @@ mod session_end_report_tests {
         assert!(
             death_summary_note(&serde_json::Value::Object(crashed))
                 .starts_with(": kwin_wayland exited first")
+        );
+
+        // KWin writes without end on some machines. What each program said last
+        // is there all the same, the newest at the end.
+        let programs = root.join(super::PROGRAM_LOGS);
+        std::fs::create_dir_all(&programs).map_err(|error| error.to_string())?;
+        for (name, words) in [
+            ("launch-0.stderr", "first words\n"),
+            ("launch-1.stderr", ""),
+        ] {
+            std::fs::write(programs.join(name), words).map_err(|error| error.to_string())?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(programs.join("launch-2.stderr"), "last words\n")
+            .map_err(|error| error.to_string())?;
+        let each = sandbox_exit_evidence(exited(0), &root, &log, SANDBOX_TOP_PASTA, now);
+        let tail = each["sandbox_log_tail"].as_str().unwrap_or_default();
+        assert!(
+            tail.ends_with(
+                "last line\nlaunch-0.stderr:\nfirst words\nlaunch-2.stderr:\nlast words"
+            ),
+            "{tail}"
+        );
+        assert!(
+            u64::try_from(tail.len()).unwrap_or(u64::MAX) <= DEATH_LOG_TAIL_BYTES,
+            "{}",
+            tail.len()
         );
 
         // A log that is already gone is said to be, and nothing else is lost.
