@@ -118,14 +118,9 @@ impl Desk {
     }
 
     fn launch(&mut self, command: &str) {
-        self.launch_with(command, true);
-    }
-
-    /// A launch that offers the browser the session's debugging port, or not.
-    fn launch_with(&mut self, command: &str, cdp: bool) {
         let launched = self.tool(
             "launch_app",
-            json!({"command":command, "cdp":cdp, "window_timeout_seconds":40}),
+            json!({"command":command, "window_timeout_seconds":40}),
         );
         assert!(launched["error"].is_null(), "{launched}");
     }
@@ -402,7 +397,7 @@ fn a_named_control_is_clicked_or_the_refusal_says_why() {
 /// Two browser windows on one page have one caption, and Chrome does not mark the
 /// active frame, so nothing tells which frame is the active window. The click is
 /// refused with that reason instead of landing on whichever frame was listed first.
-/// Without CDP, as here, accessibility is the only source for the button.
+/// With CDP the page DOM names the button too, which does not change the reason.
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
 fn two_windows_with_one_caption_are_refused_with_the_reason() {
@@ -412,9 +407,9 @@ fn two_windows_with_one_caption_are_refused_with_the_reason() {
         "<html><head><title>twin</title></head><body style=\"font-size:22px\">\
          <button onclick=\"document.title='marked'\">Mark this window</button></body></html>",
     );
-    desk.launch_with(&format!("google-chrome-stable {url}"), false);
+    desk.launch(&format!("google-chrome-stable {url}"));
     desk.shown("Mark this window", 30);
-    desk.launch_with(&format!("google-chrome-stable --new-window {url}"), false);
+    desk.launch(&format!("google-chrome-stable --new-window {url}"));
     let deadline = Instant::now() + Duration::from_secs(30);
     while desk.windows().len() < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(300));
