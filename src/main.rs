@@ -302,9 +302,11 @@ mod fuse_bridge {
 }
 mod graphics_cards;
 mod host_environment;
+mod host_folders;
 mod input_bridge;
 mod kwin_discovery;
 mod loopback_forward;
+mod mount_calls;
 mod netns_holder;
 mod network;
 mod placement;
@@ -4588,10 +4590,11 @@ impl OverlayMount {
         Ok(mount)
     }
 
-    fn add_bwrap_args(&self, command: &mut std::process::Command) {
+    /// `lower` is the path at which bwrap finds the lower layer.
+    fn add_bwrap_args(&self, lower: &Path, command: &mut std::process::Command) {
         command
             .arg("--overlay-src")
-            .arg(&self.lower)
+            .arg(lower)
             .arg("--overlay")
             .arg(&self.upper)
             .arg(&self.work)
@@ -4877,6 +4880,19 @@ struct OverlayPlan {
     oversized_read_only_files: Vec<PathBuf>,
 }
 
+/// The paths of `hidden` that lie in `folder`, relative to it.
+fn entries_in(folder: &Path, hidden: &[&[PathBuf]]) -> Vec<PathBuf> {
+    hidden
+        .iter()
+        .copied()
+        .flatten()
+        .filter_map(|path| path.strip_prefix(folder).ok())
+        .map(Path::to_path_buf)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 impl OverlayPlan {
     /// Overlay upper-layer path that shadows `path` (under `target`), or None
     /// when the path is not under a writable overlay (read-only bind or a
@@ -4918,24 +4934,105 @@ impl OverlayPlan {
         }
     }
 
-    /// The view of HOME the plan was made with, once it no longer shows HOME.
-    fn lost_home_view(&self) -> Option<&Path> {
-        let view = home_view_path();
-        self.overlays
+    /// Whether the session sees `folder`, or a folder above it, empty. An alias
+    /// of it must not show what that hides.
+    fn hidden(&self, folder: &Path) -> bool {
+        self.empty_dirs
             .iter()
-            .find(|overlay| {
-                overlay.lower == view && !same_directory(&overlay.lower, &overlay.destination)
-            })
-            .map(|overlay| overlay.lower.as_path())
+            .any(|hidden| folder.starts_with(hidden))
     }
 
+    /// The host folders this plan shows, for the process that takes hold of them
+    /// just before bwrap runs (see `host_folders`). The host can remove a folder
+    /// or a masked entry until then, so nothing here asks whether it exists.
+    /// `target` is HOME.
+    fn host_folders(&self, target: &Path) -> Vec<host_folders::Folder> {
+        use host_folders::{Folder, Kind, place};
+        let mut folders = Vec::new();
+        for (index, overlay) in self.overlays.iter().enumerate() {
+            folders.push(Folder {
+                kind: Kind::Layer,
+                source: overlay.lower.clone(),
+                place: place(host_folders::LAYERS, index),
+                same_as: (overlay.destination == target).then(|| target.to_path_buf()),
+                masks: Vec::new(),
+            });
+        }
+        for (index, folder) in self.read_only_binds.iter().enumerate() {
+            let masks = entries_in(folder, &[&self.graphical_socket_paths]);
+            if !masks.is_empty() {
+                folders.push(Folder {
+                    kind: Kind::Shown,
+                    source: folder.clone(),
+                    place: place(host_folders::MOUNTS, index),
+                    same_as: None,
+                    masks,
+                });
+            }
+        }
+        for (index, folder) in self.host_write_paths.iter().enumerate() {
+            folders.push(Folder {
+                kind: Kind::Shared,
+                source: folder.clone(),
+                place: place(host_folders::SHARED, index),
+                same_as: None,
+                // Sharing state must not also reconnect host application sockets.
+                masks: entries_in(
+                    folder,
+                    &[&self.sqlite_blocked_sockets, &self.graphical_socket_paths],
+                ),
+            });
+        }
+        for (index, folder) in self.sqlite_binds.iter().enumerate() {
+            // A hidden ancestor may have been added after alias discovery.
+            // Do not recover its descendants through a separate mount.
+            if !self.hidden(folder) {
+                folders.push(Folder {
+                    kind: Kind::Shown,
+                    source: folder.clone(),
+                    place: place(host_folders::DATABASES, index),
+                    same_as: None,
+                    masks: entries_in(folder, &[&self.sqlite_blocked_sockets, &self.empty_dirs]),
+                });
+            }
+        }
+        for (index, folder) in self.socket_binds.iter().enumerate() {
+            if self.hidden(folder) {
+                continue;
+            }
+            let mut masks = entries_in(folder, &[&self.graphical_socket_paths, &self.empty_dirs]);
+            if self.host_runtime.as_ref() == Some(folder) {
+                masks.extend(
+                    HOST_SECRET_ENTRIES
+                        .iter()
+                        .chain(HOST_MEDIA_ENTRIES)
+                        .map(PathBuf::from),
+                );
+            }
+            folders.push(Folder {
+                kind: Kind::Shown,
+                source: folder.clone(),
+                place: place(host_folders::SOCKETS, index),
+                same_as: None,
+                masks,
+            });
+        }
+        folders
+    }
+
+    /// `stage` is where [`Self::host_folders`] are held when bwrap runs.
     fn add_bwrap_args(
         &self,
         command: &mut std::process::Command,
         target: &Path,
         pre_overlay_binds: &[(PathBuf, PathBuf)],
+        stage: &Path,
     ) {
+        let held = |root: &str, index: usize| stage.join(host_folders::place(root, index));
         command.args(["--ro-bind", "/", "/", "--tmpfs", "/run"]);
+        // The stage holds the host's folders with nothing before them. The
+        // session gets only what is bound from it below.
+        command.arg("--tmpfs").arg(stage);
         // Some bridge sources live beneath HOME, whose overlays below hide the
         // host cache tree. Bind them while the original host paths are visible.
         for (source, destination) in pre_overlay_binds {
@@ -4944,27 +5041,22 @@ impl OverlayPlan {
         if let Some(staging_root) = &self.staging_root {
             command.arg("--bind").arg(staging_root).arg(target);
         }
-        // The plan is made seconds before bwrap runs. HOME entries that vanished
-        // since (lock directories such as ~/.claude.json.lock) would make bwrap
-        // fail, so skip them; their staging stub stays an empty directory. The
-        // overlay over HOME itself is never skipped: without it the session
-        // would get the host's own files.
-        for overlay in self.overlays.iter().filter(|overlay| {
-            overlay.destination == target || std::fs::symlink_metadata(&overlay.lower).is_ok()
-        }) {
-            overlay.add_bwrap_args(command);
+        for (index, overlay) in self.overlays.iter().enumerate() {
+            overlay.add_bwrap_args(&held(host_folders::LAYERS, index), command);
         }
-        for path in &self.read_only_binds {
-            command.arg("--ro-bind-try").arg(path).arg(path);
+        for (index, path) in self.read_only_binds.iter().enumerate() {
+            let source = if entries_in(path, &[&self.graphical_socket_paths]).is_empty() {
+                path.clone()
+            } else {
+                held(host_folders::MOUNTS, index)
+            };
+            command.arg("--ro-bind-try").arg(source).arg(path);
         }
-        for path in &self.host_write_paths {
-            command.arg("--bind").arg(path).arg(path);
-            // Sharing state must not also reconnect host application sockets.
-            for socket in &self.sqlite_blocked_sockets {
-                if socket.starts_with(path) && std::fs::symlink_metadata(socket).is_ok() {
-                    command.arg("--ro-bind").arg("/dev/null").arg(socket);
-                }
-            }
+        for (index, path) in self.host_write_paths.iter().enumerate() {
+            command
+                .arg("--bind")
+                .arg(held(host_folders::SHARED, index))
+                .arg(path);
         }
         for path in &self.empty_dirs {
             match self
@@ -4972,108 +5064,34 @@ impl OverlayPlan {
                 .iter()
                 .find(|mount| &mount.destination == path)
             {
-                Some(mount) => mount.add_bwrap_args(command),
+                Some(mount) => mount.add_bwrap_args(&mount.lower, command),
                 None => {
                     command.arg("--tmpfs").arg(path);
                 }
             }
         }
-        // The folders below belong to other programs, and one can vanish until
-        // bwrap runs. So bwrap decides: it leaves out a source that is gone then,
-        // and the masks for its entries land in an empty directory.
-        for (index, source) in self.sqlite_binds.iter().enumerate() {
-            // A hidden ancestor may have been added after alias discovery.
-            // Do not recover its descendants through a separate mount.
-            if self
-                .empty_dirs
-                .iter()
-                .any(|hidden| source.starts_with(hidden))
-            {
-                continue;
-            }
-            let destination = PathBuf::from(format!("{HOST_SQLITE_ROOT}/{index}"));
-            command.arg("--ro-bind-try").arg(source).arg(&destination);
-            for socket in &self.sqlite_blocked_sockets {
-                if let Ok(relative) = socket.strip_prefix(source)
-                    && std::fs::symlink_metadata(socket).is_ok()
-                {
-                    command
-                        .arg("--ro-bind")
-                        .arg("/dev/null")
-                        .arg(destination.join(relative));
-                }
-            }
-            // Apply directory masks last: individual socket placeholders must
-            // not recreate entries inside an intentionally empty directory.
-            for hidden in &self.empty_dirs {
-                // Upper-layer directories can be absent from this read-only
-                // alias; bwrap cannot mount a tmpfs at a missing destination.
-                if let Ok(relative) = hidden.strip_prefix(source)
-                    && std::fs::symlink_metadata(hidden).is_ok_and(|metadata| metadata.is_dir())
-                {
-                    command.arg("--tmpfs").arg(destination.join(relative));
-                }
-            }
-        }
-        for (index, source) in self.socket_binds.iter().enumerate() {
-            if self
-                .empty_dirs
-                .iter()
-                .any(|hidden| source.starts_with(hidden))
-            {
-                continue;
-            }
-            let destination = PathBuf::from(format!("{HOST_SOCKET_ROOT}/{index}"));
-            command
-                .arg("--dir")
-                .arg(&destination)
-                .arg("--ro-bind-try")
-                .arg(source)
-                .arg(&destination);
-            for path in self.graphical_socket_paths.iter().chain(&self.empty_dirs) {
-                let Ok(relative) = path.strip_prefix(source) else {
-                    continue;
-                };
-                let Ok(metadata) = std::fs::symlink_metadata(path) else {
-                    continue;
-                };
-                if metadata.is_dir() {
-                    command.arg("--tmpfs").arg(destination.join(relative));
-                } else {
-                    command
-                        .arg("--ro-bind")
-                        .arg("/dev/null")
-                        .arg(destination.join(relative));
-                }
-            }
-            if self
-                .host_runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime == source)
-            {
-                for name in HOST_SECRET_ENTRIES.iter().chain(HOST_MEDIA_ENTRIES) {
-                    let Ok(metadata) = std::fs::symlink_metadata(source.join(name)) else {
-                        continue;
-                    };
-                    if metadata.is_dir() {
-                        command.arg("--tmpfs").arg(destination.join(name));
-                    } else {
-                        command
-                            .arg("--ro-bind")
-                            .arg("/dev/null")
-                            .arg(destination.join(name));
-                    }
-                }
-            }
+        // Each of the two in one piece: a folder in it that the host removes
+        // before this bind stays an empty directory, where a bind of that folder
+        // alone would end bwrap.
+        for (folders, alias) in [
+            (host_folders::DATABASES, HOST_SQLITE_ROOT),
+            (host_folders::SOCKETS, HOST_SOCKET_ROOT),
+        ] {
+            command.arg("--ro-bind").arg(stage.join(folders)).arg(alias);
         }
         // A read-only bind still permits Unix socket IPC. Hide graphical
         // sockets at their ordinary HOME paths as well as in the aliases
         // above; in split overlays those paths may come from the lower layer.
-        for path in self
-            .graphical_socket_paths
-            .iter()
-            .filter(|path| path.starts_with(target) && !self.absent_socket_paths.contains(path))
-        {
+        // The masks in a host folder that no overlay covers come with it.
+        for path in self.graphical_socket_paths.iter().filter(|path| {
+            path.starts_with(target)
+                && !self.absent_socket_paths.contains(path)
+                && !self
+                    .read_only_binds
+                    .iter()
+                    .chain(&self.host_write_paths)
+                    .any(|folder| path.starts_with(folder))
+        }) {
             command.arg("--ro-bind-try").arg("/dev/null").arg(path);
         }
     }
@@ -5180,9 +5198,8 @@ impl OverlayPlan {
             .iter()
             .filter(|entry| inventory.graphical(entry.inode))
             .filter_map(|entry| entry.path.as_ref())
-            // Other servers' control sockets come and go while this session
-            // starts, and a mask over one that disappears fails startup. They
-            // reject peers from another PID namespace, so they need no mask.
+            // Other servers' control sockets reject peers from another PID
+            // namespace, so they need no mask.
             .filter(|path| !is_session_control_socket(path))
             .flat_map(|path| {
                 let mut names = vec![path.clone()];
@@ -5590,7 +5607,12 @@ fn prepare_split_overlay_directory(
 
         if file_type.is_symlink() {
             if context.initialize && !staged_exists {
-                std::os::unix::fs::symlink(std::fs::read_link(&source)?, &staged)?;
+                match std::fs::read_link(&source) {
+                    Ok(link) => std::os::unix::fs::symlink(link, &staged)?,
+                    // Removed since the directory was listed (#1102).
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         } else if file_type.is_file() {
             if context.live_databases.iter().any(|database| {
@@ -7731,7 +7753,7 @@ struct StartupResources {
     sandbox_child: Option<std::process::Child>,
     sandbox_stdin: Option<std::process::ChildStdin>,
     service_proxy_children: Vec<std::process::Child>,
-    /// Disk-backed image staged for the FUSE helper and the namespace holder,
+    /// Disk-backed image staged for the processes of the sandbox that run it,
     /// until Session owns the whole disk twin or failed startup cleanup
     /// removes the image.
     staged_image: Option<PathBuf>,
@@ -19217,41 +19239,35 @@ impl KwinMcp {
         // excluded so the session's browser can bind it.
         let fuse = fuse_support();
         let hold_netns = no_new_privs();
-        // The FUSE helper inside the sandbox and the namespace holder outside
-        // it both run this server's image, from a file in the disk twin (the
-        // FUSE bind below says why), which stage_server_image links if it can.
-        let staged_image = if fuse.is_some() || hold_netns {
-            // Keep this file on the disk-backed session twin. A copy in
-            // host_xdg_dir is charged to /tmp's per-user tmpfs quota and can
-            // leave later session operations unable to write there.
-            let exe = session_disk_path(&host_xdg_dir).join("kwin-mcp-exe");
-            let target = exe.clone();
-            let image = self
-                .host_blocking(
-                    &host_work,
-                    format!(
-                        "linking or copying this server's image to {}",
-                        exe.display()
-                    ),
-                    move || stage_server_image(&target),
-                )
-                .await
-                .map_err(|error| ver_err(format!("server image thread: {error}")))?
-                .map_err(|error| {
-                    ver_err(format!("copy running binary for the session: {error}"))
-                })?;
-            eprintln!(
-                "session_start: server image {} {}",
-                exe.display(),
-                image.how
-            );
-            startup.staged_image = image.keep();
-            startup.staged_image.clone()
-        } else {
-            None
-        };
+        // This server's image, from a file in the disk twin (the FUSE bind below
+        // says why), which stage_server_image links if it can. It holds the
+        // host's folders between pasta and bwrap, and it is the FUSE helper
+        // inside the sandbox and the namespace holder outside it.
+        // Keep this file on the disk-backed session twin. A copy in
+        // host_xdg_dir is charged to /tmp's per-user tmpfs quota and can
+        // leave later session operations unable to write there.
+        let server_image = session_disk_path(&host_xdg_dir).join("kwin-mcp-exe");
+        let target = server_image.clone();
+        let image = self
+            .host_blocking(
+                &host_work,
+                format!(
+                    "linking or copying this server's image to {}",
+                    server_image.display()
+                ),
+                move || stage_server_image(&target),
+            )
+            .await
+            .map_err(|error| ver_err(format!("server image thread: {error}")))?
+            .map_err(|error| ver_err(format!("copy running binary for the session: {error}")))?;
+        eprintln!(
+            "session_start: server image {} {}",
+            server_image.display(),
+            image.how
+        );
+        startup.staged_image = image.keep();
         let pasta_ready_file = session_disk_path(&host_xdg_dir).join("pasta.pid");
-        let holder_image = staged_image.clone().filter(|_| hold_netns);
+        let holder_image = hold_netns.then(|| server_image.clone());
         if holder_image.is_some() {
             eprintln!(
                 "session_start: NoNewPrivs is set; pasta attaches to namespaces the session creates"
@@ -19328,8 +19344,19 @@ impl KwinMcp {
             "--udp-ns",
             &host_ports_spec,
             "--",
-            "bwrap",
         ]);
+        // bwrap ends when a host folder or a masked entry it is told of is gone,
+        // so this binary takes the folders first and tells bwrap where they are.
+        let stage = session_disk_path(&host_xdg_dir).join(host_folders::STAGE);
+        if let Err(error) = std::fs::create_dir_all(&stage) {
+            return cleanup_err(format!("create {}: {error}", stage.display()), &mut startup);
+        }
+        cmd.arg(&server_image)
+            .args(host_folders::arguments(
+                &stage,
+                &overlay_plan.host_folders(&overlay_target),
+            ))
+            .arg("bwrap");
         // FUSE needs a process holding CAP_SYS_ADMIN in the user namespace that
         // owns the sandbox's mount namespace. With --uid other than 0, bwrap
         // (needing root for devpts) nests a second user namespace, where the
@@ -19378,7 +19405,8 @@ impl KwinMcp {
             ));
             pre_overlay_binds.push((shim, agent));
         }
-        if let (Some(binaries), Some(exe)) = (&fuse, &staged_image) {
+        if let Some(binaries) = &fuse {
+            let exe = &server_image;
             pre_overlay_binds.push((exe.clone(), PathBuf::from(fuse_bridge::BRIDGE_EXECUTABLE)));
             for (real, program) in binaries {
                 let hidden = PathBuf::from(format!("{}/{program}", fuse_bridge::REAL_BINARY_DIR));
@@ -19390,14 +19418,7 @@ impl KwinMcp {
                 pre_overlay_binds.push((exe.clone(), real.clone()));
             }
         }
-        if let Some(view) = overlay_plan.lost_home_view() {
-            let message = format!(
-                "the view of HOME at {} was unmounted while the session was starting; start the session again",
-                view.display()
-            );
-            return cleanup_err(message, &mut startup);
-        }
-        overlay_plan.add_bwrap_args(&mut cmd, &overlay_target, &pre_overlay_binds);
+        overlay_plan.add_bwrap_args(&mut cmd, &overlay_target, &pre_overlay_binds, &stage);
         let kwinrc_str = kwinrc_path.display().to_string();
         let kdeglobals_str = kdeglobals_path.display().to_string();
         let kwinrulesrc_str = kwinrulesrc_path.display().to_string();
@@ -26075,15 +26096,25 @@ fn parse_dim_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Under no_new_privs this binary also holds a session's network namespace
-    // (see netns_holder). Its arguments are bwrap's, which need not be UTF-8.
-    let mut holder_arguments = std::env::args_os().skip(1);
-    if holder_arguments
-        .next()
+    // This binary also starts a session's sandbox: it holds the host's folders
+    // for bwrap (see host_folders) and, under no_new_privs, the network
+    // namespace (see netns_holder). The arguments of both contain bwrap's and the
+    // host's paths, which need not be UTF-8.
+    let mut arguments = std::env::args_os().skip(1);
+    let flag = arguments.next();
+    if flag
+        .as_deref()
         .is_some_and(|flag| flag == netns_holder::FLAG)
     {
-        let invocation = netns_holder::Invocation::parse(holder_arguments)?;
+        let invocation = netns_holder::Invocation::parse(arguments)?;
         std::process::exit(netns_holder::run(&invocation));
+    }
+    if flag
+        .as_deref()
+        .is_some_and(|flag| flag == host_folders::FLAG)
+    {
+        let invocation = host_folders::Invocation::parse(arguments)?;
+        std::process::exit(host_folders::run(&invocation));
     }
     // Inside the sandbox this binary also serves FUSE (see fuse_bridge).
     let mut argv = std::env::args();
@@ -36857,6 +36888,7 @@ mod chrome_profile_tests {
 
 #[cfg(test)]
 mod session_reach_tests {
+    use super::host_folders::Kind;
     use super::{is_home_view, mdns_socket_bind, prepare_overlay_plan};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
@@ -36914,7 +36946,16 @@ mod session_reach_tests {
         let split = prepare_overlay_plan(&home, &twin, &[mount], &[], &[], &[])?;
         assert_eq!(split.overlays.len(), 19, "one for each other entry");
         assert!(split.home_layout(&home).starts_with("19 overlays"));
-        assert!(split.lost_home_view().is_none());
+        // Only the overlay over HOME has to be over HOME itself: the others may
+        // lose their folder, and this one would show an empty HOME.
+        let checked = |plan: &super::OverlayPlan| {
+            plan.host_folders(&home)
+                .into_iter()
+                .filter_map(|folder| folder.same_as)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(checked(&whole), std::slice::from_ref(&home));
+        assert!(checked(&split).is_empty());
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -36961,7 +37002,7 @@ mod session_reach_tests {
         plan.graphical_socket_paths = vec![socket.clone()];
         let mask = |plan: &super::OverlayPlan| {
             let mut command = std::process::Command::new("bwrap");
-            plan.add_bwrap_args(&mut command, &home, &[]);
+            plan.add_bwrap_args(&mut command, &home, &[], &root.join("stage"));
             let arguments: Vec<_> = command.get_args().map(std::ffi::OsStr::to_owned).collect();
             arguments
                 .windows(2)
@@ -37007,6 +37048,83 @@ mod session_reach_tests {
         // In a directory shared with the host there is no upper layer to hide it in.
         plan.host_write_paths = vec![directory.clone()];
         assert!(!plan.hide_host_socket(&home, &socket));
+        // Its folder brings the mask along.
+        plan.absent_socket_paths.clear();
+        assert!(!mask(&plan));
+        assert!(plan.host_folders(&home).iter().any(|folder| {
+            folder.source == directory && folder.masks == [PathBuf::from("zed-stable.sock")]
+        }));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    // #1102, #1108: bwrap ends when a folder or a masked entry that it is told
+    // of is gone. The host may remove any of these before it runs.
+    #[test]
+    fn bwrap_is_told_of_no_folder_that_the_host_can_remove() -> anyhow::Result<()> {
+        let root = scratch("held-folders")?;
+        let (home, stage) = (root.join("home"), root.join("twin/stage"));
+        let (runtime, databases) = (root.join("runtime"), home.join("program"));
+        let shared = home.join("shared");
+        std::fs::create_dir_all(&home)?;
+        let mut plan = prepare_overlay_plan(
+            &home,
+            &root.join("twin"),
+            &[],
+            &[],
+            std::slice::from_ref(&shared),
+            &[],
+        )?;
+        let desktop = runtime.join("desktop.sock");
+        plan.graphical_socket_paths = vec![desktop.clone(), shared.join("app.sock")];
+        plan.sqlite_blocked_sockets = vec![databases.join("a.sock"), desktop];
+        plan.empty_dirs = vec![databases.join("private"), home.join("hidden")];
+        plan.sqlite_binds = vec![databases.clone(), home.join("hidden/program")];
+        plan.socket_binds = vec![runtime.clone()];
+        plan.host_runtime = Some(runtime.clone());
+
+        let mut command = std::process::Command::new("bwrap");
+        plan.add_bwrap_args(&mut command, &home, &[], &stage);
+        for argument in command.get_args().map(PathBuf::from) {
+            // The session's own places for what it hides or shares.
+            let destination = argument == databases.join("private") || argument == shared;
+            assert!(
+                destination
+                    || ![&runtime, &databases, &shared]
+                        .iter()
+                        .any(|folder| argument.starts_with(folder)),
+                "{}",
+                argument.display()
+            );
+        }
+
+        let held: Vec<_> = plan
+            .host_folders(&home)
+            .into_iter()
+            .map(|folder| (folder.kind, folder.source, folder.same_as, folder.masks))
+            .collect();
+        let mut hidden_names = vec![PathBuf::from("desktop.sock")];
+        hidden_names.extend(
+            ["bus", "keyring", "p11-kit"]
+                .into_iter()
+                .chain(["pipewire-0", "pipewire-0-manager", "pulse"])
+                .map(PathBuf::from),
+        );
+        assert_eq!(
+            held,
+            [
+                // An empty HOME would go unnoticed, so this one is checked.
+                (Kind::Layer, home.clone(), Some(home), vec![]),
+                (Kind::Shared, shared, None, vec![PathBuf::from("app.sock")]),
+                (
+                    Kind::Shown,
+                    databases,
+                    None,
+                    vec![PathBuf::from("a.sock"), PathBuf::from("private")]
+                ),
+                (Kind::Shown, runtime, None, hidden_names),
+            ]
+        );
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
