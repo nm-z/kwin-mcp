@@ -10,6 +10,8 @@
 //!       flags file names the data directory
 //!   cdp_false_starts_chrome_without_a_port
 //!   a_browser_that_resolves_the_linked_default_gets_an_unlinked_one
+//!   an_app_window_is_read_and_navigated_through_the_port   #1069
+//!   an_app_window_of_a_browser_without_the_port_is_refused   #1069
 //!   edge_on_its_default_profile_gets_the_port   needs `microsoft-edge-stable` on PATH,
 //!       or KWIN_MCP_E2E_EDGE=<its launcher, e.g. an unpacked .deb's
 //!       opt/microsoft/msedge/microsoft-edge, on a path a session sees>
@@ -613,6 +615,116 @@ fn cdp_false_starts_chrome_without_a_port() {
     assert!(!desk.workdir.join("browser-config").exists());
     let method = navigated["result"]["structuredContent"]["method"].as_str();
     assert!(method.is_some_and(|method| method != "cdp"), "{navigated}");
+}
+
+/// Opens `page` as an `--app` window on the data directory `profile`, and
+/// returns the launch result with the window, once it is the active one.
+fn open_app_window(desk: &mut Desk, profile: &str, page: &str, cdp: bool) -> (Value, Value) {
+    let before: Vec<Value> = desk
+        .windows()
+        .iter()
+        .map(|window| window["id"].clone())
+        .collect();
+    let launched = desk.launch(
+        &format!("google-chrome-stable --user-data-dir=/tmp/{profile} --no-first-run --no-default-browser-check --app={page}"),
+        json!({"cdp":cdp}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let windows = desk.windows();
+        let opened = windows
+            .iter()
+            .find(|window| window["active"] == json!(true) && !before.contains(&window["id"]));
+        if let Some(window) = opened {
+            eprintln!("--app window of {profile}: {window}");
+            // The class the refusal of #1069 came from; a window that has the
+            // browser's own class does not exercise it.
+            assert!(
+                window["resourceClass"]
+                    .as_str()
+                    .is_some_and(|class| class.starts_with("chrome-")),
+                "{window}"
+            );
+            return (launched, window.clone());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no --app window became active: {windows:?}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn an_app_window_is_read_and_navigated_through_the_port() {
+    let mut desk = Desk::start("app", None, |_| {});
+    let (one, two) = (desk.page("app-one"), desk.page("app-two"));
+    let (launched, _) = open_app_window(&mut desk, "app-profile", &one, true);
+    let port = cdp_port(&launched);
+    let size = desk.tool(
+        "browser_eval",
+        json!({"expression":"[document.title, innerWidth > 0, innerHeight > 0]"}),
+    );
+    let read = desk.tool("browser_read", json!({}));
+    desk.evidence("app-window");
+    let navigated = desk.tool("browser_navigate", json!({"url":two}));
+    let landed = desk.tool("browser_eval", json!({"expression":"document.title"}));
+    let open = tabs(port);
+
+    let content = |reply: &Value| {
+        reply["result"]["structuredContent"]["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no content: {reply}"))
+            .to_owned()
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&content(&size)).ok(),
+        Some(json!(["app-one", true, true])),
+        "{size}"
+    );
+    assert!(content(&read).contains("app-one"), "{read}");
+    assert_eq!(
+        navigated["result"]["structuredContent"]["method"], "cdp",
+        "{navigated}"
+    );
+    assert_eq!(content(&landed), "app-two", "{landed}");
+    assert_eq!(open, [two]);
+}
+
+/// Two `--app` windows with one caption, of two browser processes: only the
+/// process tells the window the port reaches from the one it does not.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn an_app_window_of_a_browser_without_the_port_is_refused() {
+    let mut desk = Desk::start("app-other", None, |_| {});
+    let (one, two) = (desk.page("app-one"), desk.page("app-two"));
+    let (launched, own) = open_app_window(&mut desk, "app-profile", &one, true);
+    let port = cdp_port(&launched);
+    let (_, other) = open_app_window(&mut desk, "other-profile", &one, false);
+    assert_eq!(own["title"], other["title"]);
+    assert_ne!(own["pid"], other["pid"]);
+
+    for (tool, arguments) in [
+        ("browser_eval", json!({"expression":"document.title"})),
+        ("browser_read", json!({})),
+        ("browser_navigate", json!({"url":two})),
+    ] {
+        let refused = desk.tool(tool, arguments);
+        assert_eq!(
+            refused["error"]["data"]["reason"], "not_a_browser",
+            "{tool}: {refused}"
+        );
+    }
+    assert_eq!(tabs(port), [one]);
+
+    let activated = desk.tool("window_activate", json!({"window_id":own["id"]}));
+    assert!(activated["error"].is_null(), "{activated}");
+    let read = desk.tool("browser_eval", json!({"expression":"document.title"}));
+    assert_eq!(
+        read["result"]["structuredContent"]["content"], "app-one",
+        "{read}"
+    );
 }
 
 /// A later Chrome may resolve the default it derives. This stand-in does: it

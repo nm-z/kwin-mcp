@@ -2775,6 +2775,16 @@ fn chromium_resource_class(resource_class: &str) -> bool {
     })
 }
 
+/// Why a window is refused that neither its class nor its process ties to a
+/// browser. An `--app` window's class is made from the page's address
+/// (`chrome-…-Default`), so only its process says whose window it is (#1069).
+fn not_a_browser(window: &WindowSnapshot) -> String {
+    format!(
+        "the active window is {:?} ({}), not a Chromium-family browser, and the session's CDP connection does not reach its process {}",
+        window.title, window.resource_class, window.pid
+    )
+}
+
 async fn check_typing_window(
     window: &TypingWindow<'_>,
 ) -> Result<(), input_bridge::TextFocusError> {
@@ -20741,9 +20751,6 @@ impl KwinMcp {
         ))
     }
 
-    /// The tab the active window shows, when that window is a Chromium-family
-    /// browser the session's CDP connection reaches. A refusal starts with
-    /// `prefix` and carries its reason.
     /// `CdpSlot::replace_stalled` for the session's browser, after `page`
     /// gave no answer in time.
     async fn page_stall(&self, page: &chromiumoxide::Page) -> PageStall {
@@ -20756,6 +20763,9 @@ impl KwinMcp {
         cdp.replace_stalled(port, page.target_id().clone()).await
     }
 
+    /// The tab the active window shows, when that window's process is the
+    /// browser the session's CDP connection reaches. A refusal starts with
+    /// `prefix` and carries its reason.
     async fn active_browser_page(&self, prefix: &str) -> Result<chromiumoxide::Page, McpError> {
         let refuse = |reason: &str, detail: String| {
             McpError::invalid_params(
@@ -20790,16 +20800,15 @@ impl KwinMcp {
                 .position(|window| window.id == active.id && window.active && !window.minimized)
                 .ok_or_else(|| refuse("target_changed", "the active window changed".to_owned()))?;
             let window = windows.swap_remove(index);
-            if !chromium_resource_class(&window.resource_class) {
-                return Err(refuse(
-                    "not_a_browser",
-                    format!(
-                        "the active window is {:?} ({}), not a Chromium-family browser",
-                        window.title, window.resource_class
-                    ),
-                ));
+            let reached = cdp.answering(port).await;
+            let owned = match &reached {
+                Ok((link, _)) => link.reaches(window.pid).await,
+                Err(_) => false,
+            };
+            if !owned && !chromium_resource_class(&window.resource_class) {
+                return Err(refuse("not_a_browser", not_a_browser(&window)));
             }
-            let (link, targets) = cdp.answering(port).await.map_err(|trouble| match trouble {
+            let (link, targets) = reached.map_err(|trouble| match trouble {
                 CdpTrouble::NoBrowser => refuse("cdp_unavailable", PAGE_READ_NEEDS_CDP.to_owned()),
                 CdpTrouble::Unresponsive(detail) => refuse(
                     "cdp_unresponsive",
@@ -20808,7 +20817,7 @@ impl KwinMcp {
                     ),
                 ),
             })?;
-            if !link.reaches(window.pid).await {
+            if !owned {
                 return Err(refuse(
                     "cdp_unavailable",
                     format!(
@@ -21937,32 +21946,30 @@ impl KwinMcp {
                 .position(|window| window.id == active.id && window.active && !window.minimized)
                 .ok_or_else(|| refuse("target_changed", "the active window changed".to_owned()))?;
             let window = windows.swap_remove(index);
-            if !chromium_resource_class(&window.resource_class) {
-                return Err(refuse(
-                    "not_a_browser",
-                    format!(
-                        "the active window is {:?} ({}), not a Chromium-family browser",
-                        window.title, window.resource_class
-                    ),
-                ));
-            }
-            let settling = looks < NAVIGATION_CAPTION_LOOKS;
-            looks += 1;
-            if cdp_trouble.is_none() && params.method == NavigationMethod::Auto {
+            let known_class = chromium_resource_class(&window.resource_class);
+            let through_cdp = params.method == NavigationMethod::Auto;
+            let mut owner = None;
+            if cdp_trouble.is_none() && (through_cdp || !known_class) {
                 match sess.cdp.answering(sess.cdp_forward_port).await {
                     Ok((link, targets)) if link.reaches(window.pid).await => {
-                        if let Some(page) =
-                            cdp_active_tab(&link.browser, &targets, &window.title).await
-                        {
-                            break (active, window, NavigationRoute::Cdp(page));
-                        }
-                        if settling {
-                            tokio::time::sleep(NAVIGATION_POLL).await;
-                            continue;
-                        }
+                        owner = Some((link, targets));
                     }
                     Ok(_) => {}
                     Err(trouble) => cdp_trouble = Some(trouble),
+                }
+            }
+            if !known_class && owner.is_none() {
+                return Err(refuse("not_a_browser", not_a_browser(&window)));
+            }
+            let settling = looks < NAVIGATION_CAPTION_LOOKS;
+            looks += 1;
+            if through_cdp && let Some((link, targets)) = &owner {
+                if let Some(page) = cdp_active_tab(&link.browser, targets, &window.title).await {
+                    break (active, window, NavigationRoute::Cdp(page));
+                }
+                if settling {
+                    tokio::time::sleep(NAVIGATION_POLL).await;
+                    continue;
                 }
             }
             match browser_address::BrowserUi::locate(
