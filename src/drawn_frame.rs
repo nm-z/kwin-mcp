@@ -230,7 +230,7 @@ async fn picture_of(
     };
     let size = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
     let whole = (0, 0, size(picture.0), size(picture.1));
-    if crate::find_ui_frame_aligned(window, whole) {
+    if crate::window_in_frame(window, whole) == Some(whole) {
         Ok(picture)
     } else {
         Err(missing(false, "it has another size than the window"))
@@ -238,8 +238,8 @@ async fn picture_of(
 }
 
 /// The shown windows of application `app` that a frame of it can be drawn into, the
-/// active one first, each with the bounds of its own frame. Which of two frames with
-/// one caption belongs to which window does not matter while both have the same bounds.
+/// active one first, each with the bounds it has in its own frame. Which of two frames
+/// with one caption belongs to which window does not matter while both have the same.
 pub(crate) fn hosts<'a>(
     windows: &'a [WindowSnapshot],
     frames: &[FrameFacts],
@@ -255,7 +255,6 @@ pub(crate) fn hosts<'a>(
                 .zip(paired)
                 .filter(|(frame, pair)| {
                     frame.app == app
-                        && crate::find_ui_frame_aligned(window, frame.bounds)
                         && match pair {
                             Some((other, _)) => other.id == window.id,
                             None => {
@@ -268,7 +267,7 @@ pub(crate) fn hosts<'a>(
                             }
                         }
                 })
-                .map(|(frame, _)| frame.bounds);
+                .filter_map(|(frame, _)| crate::window_in_frame(window, frame.bounds));
             let first = own.next()?;
             own.all(|other| other == first).then_some((window, first))
         })
