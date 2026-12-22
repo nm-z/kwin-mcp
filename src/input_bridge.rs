@@ -1232,18 +1232,53 @@ pub struct TextDelivery {
     pub observed_text: Option<String>,
 }
 
+/// A window title as its reports compare: without the characters KWin leaves
+/// out of a caption, and with each run of whitespace as one space. The caption
+/// of a Wayland window lacks a U+FEFF its title starts with, and that of an X11
+/// window lacks every character of Unicode's category Other (control, format,
+/// private use, unassigned), while the page and accessibility report them
+/// (#1068). A title of nothing else stays as it is: it is not an empty one.
+pub fn caption_text(text: &str) -> String {
+    use icu_properties::{
+        CodePointMapData,
+        props::{GeneralCategory, GeneralCategoryGroup},
+    };
+    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let printed: String = text
+        .chars()
+        .filter(|character| {
+            character.is_whitespace()
+                || !GeneralCategoryGroup::Other.contains(categories.get(*character))
+        })
+        .collect();
+    let printed = collapse(&printed);
+    if printed.is_empty() {
+        collapse(text)
+    } else {
+        printed
+    }
+}
+
+/// `caption` without the U+FFFD that KWin shows at its end when Chrome cut a long
+/// title inside a character (#1072). A caption of nothing else stays as it is.
+pub fn uncut_caption(caption: &str) -> &str {
+    let whole = caption.trim_end_matches([char::REPLACEMENT_CHARACTER, ' ']);
+    if whole.is_empty() { caption } else { whole }
+}
+
 /// Whether an accessibility frame name starts with a KWin window caption.
 /// The two can space the same caption differently (Okular's frame is named
-/// "doc.pdf  — Okular" with two spaces), so runs of whitespace compare equal.
+/// "doc.pdf  — Okular" with two spaces), and KWin leaves characters out, so
+/// they compare as `caption_text`.
 /// Chromium also inserts tab status segments between the page title and the
 /// application name ("page - Network error - Google Chrome", "page - Audio
 /// playing - Google Chrome") that KWin's caption lacks, so a frame name that
 /// keeps the caption's page title and ends its application segment matches too.
 pub fn caption_starts_with(name: &str, caption: &str) -> bool {
     const SEGMENT_SEPARATOR: &str = " - ";
-    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (name, caption) = (collapse(name), collapse(caption));
-    if name.starts_with(&caption) {
+    let (name, caption) = (caption_text(name), caption_text(caption));
+    if name.starts_with(uncut_caption(&caption)) {
         return true;
     }
     let Some((page, application)) = caption.rsplit_once(SEGMENT_SEPARATOR) else {
@@ -2196,7 +2231,7 @@ impl TextReceipt {
 mod text_receipt_tests {
     use super::{
         FocusNotEditable, TerminalFocus, TextDelivery, TextFocusError, caption_starts_with,
-        is_insertion, keep_checking, reformatted_text,
+        caption_text, is_insertion, keep_checking, reformatted_text,
     };
 
     #[test]
@@ -2220,6 +2255,72 @@ mod text_receipt_tests {
             "other.pdf — Okular"
         ));
         assert!(!caption_starts_with("doc", "doc.pdf — Okular"));
+    }
+
+    #[test]
+    fn frame_names_match_captions_that_lack_their_invisible_characters() {
+        // #1068: accessibility keeps the U+FEFF that KWin's caption lacks.
+        assert!(caption_starts_with(
+            "\u{feff}Alpha report - Google Chrome - Profile",
+            "Alpha report - Google Chrome"
+        ));
+        assert!(caption_starts_with(
+            "\u{feff}Alpha report - Network error - Google Chrome",
+            "Alpha report - Google Chrome"
+        ));
+        assert!(!caption_starts_with(
+            "Alpha report - Google Chrome",
+            "\u{feff}"
+        ));
+        // #1072: the caption of a long title ends inside a character.
+        assert!(caption_starts_with(
+            &format!("{} - Google Chrome", "\u{6f22}".repeat(1500)),
+            &format!("{}\u{fffd}", "\u{6f22}".repeat(1333))
+        ));
+        assert!(!caption_starts_with(
+            "Alpha report - Google Chrome",
+            "\u{fffd}"
+        ));
+    }
+
+    #[test]
+    fn caption_text_drops_what_kwin_leaves_out_and_nothing_else() {
+        for dropped in [
+            '\u{1}',
+            '\u{ad}',
+            '\u{378}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{2060}',
+            '\u{e000}',
+            '\u{f8ff}',
+            '\u{feff}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{e0001}',
+        ] {
+            assert_eq!(
+                caption_text(&format!("{dropped}Al{dropped}pha report{dropped}")),
+                "Alpha report",
+                "{dropped:?}"
+            );
+            assert_eq!(
+                caption_text(&format!("Alpha {dropped} report")),
+                "Alpha report"
+            );
+            assert_eq!(caption_text(&dropped.to_string()), dropped.to_string());
+        }
+        // KWin keeps these, though they show nothing or little.
+        for kept in ['\u{34f}', '\u{3164}', '\u{fe0f}', '\u{fffd}'] {
+            let title = format!("Alpha report{kept}");
+            assert_eq!(caption_text(&title), title);
+        }
+        assert_eq!(
+            caption_text("Alpha\r\t\u{85}\u{2028}report "),
+            "Alpha report"
+        );
+        assert_eq!(caption_text(""), "");
     }
 
     #[test]

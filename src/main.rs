@@ -15036,7 +15036,8 @@ async fn cdp_is_process(browser: &chromiumoxide::Browser, pid: i32) -> bool {
 
 /// The tab of the CDP browser that its window `caption` shows, out of the
 /// browser's `targets`: exactly one tab has the caption's title (the showing
-/// one, if several do). None leaves the address bar to do it.
+/// one, if several do; two windows can each show one, and then neither is
+/// taken). None leaves the address bar to do it.
 async fn cdp_active_tab(
     browser: &chromiumoxide::Browser,
     targets: &[chromiumoxide::cdp::browser_protocol::target::TargetInfo],
