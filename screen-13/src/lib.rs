@@ -94,7 +94,9 @@ impl Window {
     /// that lasts. When `on_idle` returns true, one frame is drawn and
     /// presented at once without waiting for a frame callback. The swapchain
     /// should then use a present mode that does not wait for one either
-    /// (`v_sync(false)`), or that draw can block.
+    /// (`v_sync(false)`), or that draw can block. A window the compositor has
+    /// not given a size yet cannot draw, so there `on_idle` returns true only
+    /// to end the loop.
     pub fn run_with_submission_idle_and_event_callbacks<F, P, I, E>(
         self,
         draw_fn: F,
@@ -251,14 +253,14 @@ impl Window {
                 if let Some(interval) = self.idle_interval {
                     let now = Instant::now();
                     if now >= self.next_idle {
-                        let can_report_idle = self
-                            .active_window
-                            .as_ref()
-                            .is_some_and(|window| window.configured);
-                        let draw_now = can_report_idle && (self.on_idle)();
+                        let draw_now = (self.on_idle)();
                         if let Some(active_window) =
                             self.active_window.as_mut().filter(|_| draw_now)
                         {
+                            if !active_window.configured {
+                                event_loop.exit();
+                                return;
+                            }
                             // No frame callback is on its way, or `on_idle`
                             // would not have asked: draw without one.
                             match active_window.draw(
