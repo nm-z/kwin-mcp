@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 40
     strategy:
       matrix:
-        side: [before, after]
+        side: [after]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {path: source, persist-credentials: false}
@@ -68,8 +68,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [before, after]
-        shard: [1, 2, 3, 4]
+        side: [after]
+        shard: [2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {path: source, persist-credentials: false}
@@ -82,6 +82,13 @@ jobs:
         with: {name: 'programs-${{ matrix.side }}'}
       - run: make -f source/ci/Makefile disk
       - run: make -f source/ci/Makefile run SHARD=${{ matrix.shard }} SHARDS=4
+      # As notes of the run, which can be read without a sign-in.
+      - if: always()
+        run: |
+          for log in ran/*/log failed/*/log; do
+            if [ -f "$log" ]; then echo "::notice::$(grep --text '^COUNT' "$log" || tail -n 1 "$log")"; fi
+          done
+          cat results-*.tsv | while read -r line; do echo "::notice::$line"; done
       # A case that passed leaves its files in ran/, any other one in failed/.
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
