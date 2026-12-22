@@ -10,6 +10,7 @@ macro_rules! eprintln {
 mod browser_address;
 mod drawn_frame;
 mod file_import;
+mod look_ahead;
 
 mod fuse_bridge {
     //! FUSE inside the isolated session.
@@ -8603,15 +8604,15 @@ impl KwinMcp {
     fn earlier_name(
         &self,
         object: &str,
-        node: &AtspiNode,
+        (name, role): (&str, &str),
         asked: &dyn Fn(&str) -> bool,
     ) -> Option<String> {
-        if ui_names::query_matches(asked, &node.name, &node.role) {
+        if ui_names::query_matches(asked, name, role) {
             return None;
         }
         let seen = self.seen_names.lock().ok()?;
-        seen.earlier_name(object, &node.name, std::time::Instant::now(), &|name| {
-            ui_names::query_matches(asked, name, &node.role)
+        seen.earlier_name(object, name, std::time::Instant::now(), &|name| {
+            ui_names::query_matches(asked, name, role)
         })
         .map(str::to_owned)
     }
@@ -13400,13 +13401,29 @@ async fn read_input_value(acc: &atspi::proxy::accessible::AccessibleProxy<'_>) -
 async fn atspi_node(
     acc: &atspi::proxy::accessible::AccessibleProxy<'_>,
 ) -> Result<AtspiNode, KwinError> {
-    use atspi::proxy::proxy_ext::ProxyExt;
-    let mut name = acc.name().await.unwrap_or_default();
-    let role = acc.get_role_name().await.unwrap_or_default();
-    let raw_states = acc
-        .get_state()
-        .await
-        .unwrap_or_default()
+    let target = acc.inner();
+    let component = atspi::proxy::component::ComponentProxy::builder(target.connection())
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .destination(target.destination().to_owned())?
+        .path(target.path().to_owned())?
+        .build()
+        .await?;
+    // Asked together: one after the other the answers of a large page took twice as long.
+    let (name, role, states, bounds) = futures::future::join4(
+        acc.name(),
+        acc.get_role_name(),
+        acc.get_state(),
+        component.get_extents(atspi::CoordType::Screen),
+    )
+    .await;
+    // A node without bounds has no Component interface; one that is gone answers nothing.
+    let (role, states) = match (role, states) {
+        (Err(error), Err(_)) => return Err(error.into()),
+        (role, states) => (role.unwrap_or_default(), states.unwrap_or_default()),
+    };
+    let mut name = name.unwrap_or_default();
+    let bounds = bounds.unwrap_or_default();
+    let raw_states = states
         .into_iter()
         .map(|s| format!("{s:?}"))
         .collect::<Vec<_>>();
@@ -13425,13 +13442,6 @@ async fn atspi_node(
     if control && !states.iter().any(|state| state == "enabled") {
         states.push("disabled".to_owned());
     }
-    let bounds = match acc.proxies().await?.component().await {
-        Ok(c) => c
-            .get_extents(atspi::CoordType::Screen)
-            .await
-            .unwrap_or_default(),
-        Err(_) => (0, 0, 0, 0),
-    };
     let value = if matches!(role.as_str(), "entry" | "spin button") {
         read_input_value(acc).await
     } else {
@@ -22319,15 +22329,38 @@ impl KwinMcp {
                     // of the wanted role met on the way down, with whether each is listed.
                     let label_search = params.role.is_some() && match_mode != FindMatch::Contains;
                     let mut owners: Vec<(AtspiNode, String, bool)> = Vec::new();
-                    // Each entry carries the index of the nearest matched ancestor, so a
-                    // match inside a matched element is counted there, not listed again.
-                    let mut stack = vec![(frame_obj.clone(), None::<usize>, None::<usize>)];
-                    while let Some((obj, matched_ancestor, owner)) = stack.pop() {
+                    let asked = |text: &str| match_mode.matches(text, &query);
+                    // For the children of each step: the index of the nearest matched
+                    // ancestor, so a match inside a matched element is counted there and
+                    // not listed again, and that of the nearest owner.
+                    let mut above: std::collections::HashMap<usize, (Option<usize>, Option<usize>)> =
+                        std::collections::HashMap::new();
+                    let mut walk = look_ahead::Walk::new(&bus, frame_obj.clone());
+                    while let Some(step) = walk.next().await {
                         visited += 1;
                         if visited > FIND_UI_MAX_NODES || elements.len() >= FIND_UI_MAX_MATCHES {
                             return Err(McpError::internal_error("native search reached its node/match limit", None));
                         }
-                        let Ok(acc) = obj.as_accessible_proxy(&bus).await else { continue; };
+                        let (matched_ancestor, owner) =
+                            step.parent.and_then(|parent| above.get(&parent).copied()).unwrap_or_default();
+                        above.insert(step.id, (matched_ancestor, owner));
+                        let Some((name, role)) = &step.label else { continue; };
+                        // Most nodes of a page are nothing to this search. Their states
+                        // and bounds are not asked for.
+                        let object = format!(
+                            "{}{}", step.object.name().map(ToString::to_string).unwrap_or_default(), step.object.path(),
+                        );
+                        let role_fits = find_ui_role_matches(params.role.as_deref(), role);
+                        let text = find_ui_search_text(name);
+                        let concerns = role == "document web"
+                            // Its name can be its placeholder, which is one more question.
+                            || name.is_empty() && ATSPI_CONTROL_ROLES.contains(&role.as_str())
+                            || role_fits && (ui_names::query_matches(&asked, name, role)
+                                || self.earlier_name(&object, (name.as_str(), role.as_str()), &asked).is_some())
+                            || label_search && (role_fits && !folds_into_ancestor(role)
+                                || folds_into_ancestor(role) && asked(&text));
+                        if !concerns { continue; }
+                        let Ok(acc) = step.object.as_accessible_proxy(&bus).await else { continue; };
                         let Ok(node) = atspi_node(&acc).await else { continue; };
                         if node.role == "document web" {
                             shown_pages.push(ShownPage {
@@ -22339,12 +22372,10 @@ impl KwinMcp {
                         }
                         let mut descendant_of = matched_ancestor;
                         let mut owned_by = owner;
-                        let object = format!("{}{}", acc.inner().destination(), acc.inner().path());
-                        let asked = |text: &str| match_mode.matches(text, &query);
                         // A page can rename an element between the call that
                         // reported it and this one (a rotating hint): a name it
                         // was reported under still matches it.
-                        let earlier_name = self.earlier_name(&object, &node, &asked);
+                        let earlier_name = self.earlier_name(&object, (node.name.as_str(), node.role.as_str()), &asked);
                         let name = find_ui_search_text(&node.name);
                         let named = node.is_useful() && asked(&name);
                         let role_fits = find_ui_role_matches(params.role.as_deref(), &node.role);
@@ -22406,10 +22437,7 @@ impl KwinMcp {
                             owners.push((node, acc.inner().path().to_string(), false));
                             owned_by = Some(owners.len() - 1);
                         }
-                        stack.extend(
-                            acc.get_children().await.unwrap_or_default().into_iter().rev()
-                                .map(|child| (child, descendant_of, owned_by)),
-                        );
+                        above.insert(step.id, (descendant_of, owned_by));
                     }
                 }
             }
