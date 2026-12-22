@@ -150,7 +150,7 @@ and checks a window, a screenshot, the session's network and files, and that
 KWIN_MCP_E2E=1 cargo test --test no_new_privs_e2e -- --ignored --test-threads=1
 ```
 
-## How sessions end (#867, #868, #879, #893, #899)
+## How sessions end (#867, #868, #879, #893, #899, #1150)
 
 `session_end_reports_e2e.rs` starts real desktops and ends them the ways the
 reports describe:
@@ -172,6 +172,11 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   exited owner;
 - the owner re-executes while another server forwards calls to it: the running
   call finishes first and the next one is retried;
+- a server re-executes itself (#1150) with a frozen desktop, which it resumes
+  before; into an image that finds one frozen; and with a compositor stopped by
+  SIGSTOP beside one that runs. The running desktop is served, the other is listed
+  as `unreachable` with nothing of it removed, also after a second re-execution,
+  comes back when its compositor goes on, and can be stopped when it does not;
 - `session_stop` with a stopped compositor, with processes that ignore
   SIGTERM, and with a browser that does not exit (needs Google Chrome) answers
   within its bounds, lists its stages, and leaves nothing of the session

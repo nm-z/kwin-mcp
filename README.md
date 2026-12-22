@@ -683,7 +683,9 @@ is stopped, and a dead, expired, or blocked-start handle is cleared with its
 lifecycle record. A `session_start` whose host call stays blocked past its budget
 is listed as `start_blocked`; `session_stop` answers `cleanup_pending` until that
 call returns, then clears the handle. A stop of an ID whose record is already
-cleared is a confirmed no-op.
+cleared is a confirmed no-op. An `unreachable` desktop
+([below](#compositor-does-not-answer)) is ended as far as that works without its
+compositor: browsers are not asked to close first.
 
 Configure MCP clients to launch the current `kwin-mcp` executable directly.
 The historical `kwin-mcp-shim` has its own session listing and hides these
@@ -1236,6 +1238,16 @@ killed outright records nothing; the later call still names the exited owner.
 A server that re-executes itself for a new binary finishes the calls other
 servers forwarded to it first, and a forwarding server retries for up to
 5 seconds while the owner is running, so such a call is slower, not lost.
+
+<a id="compositor-does-not-answer"></a>
+Before it re-executes itself, a server resumes the desktops it froze to save RAM and
+freezes none any more; the new image resumes what it still finds frozen. The new image
+then connects to all compositors at once and serves after at most 10 seconds. A desktop
+whose compositor has not answered by then is listed as `unreachable` with the reason in
+`diagnostic.exit_summary`, and calls to it return that reason. Nothing of it is stopped or
+removed, because its programs may still run. The server goes on trying: the session is
+`running` again, under the same ID, once its compositor answers. `session_stop` ends it
+([#1150](https://github.com/nm-z/kwin-mcp/issues/1150)).
 
 Completed server-shutdown records are also mirrored to the legacy
 `session-lifecycle.jsonl` format for older servers. Explicit stops and expiry

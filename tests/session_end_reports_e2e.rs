@@ -3,7 +3,8 @@
 //! What a caller is told when a session ends without being stopped: its
 //! sandbox is terminated from outside (#868), its server is signalled while a
 //! call runs (#867), its server is killed (#893), or its owner re-executes
-//! itself while another server forwards calls to it (#867).
+//! itself while another server forwards calls to it (#867). And what becomes of a
+//! desktop whose compositor does not answer when its owner re-executes itself (#1150).
 //!
 //! Every case starts a real isolated desktop:
 //! `systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=600
@@ -473,16 +474,27 @@ fn a_session_ends_with_its_killed_owner_and_a_later_call_names_the_owner() {
     );
 }
 
+/// A copy of the server's binary to run the server from, so that a test can replace it,
+/// which is how an installed update reaches a running server.
+fn installed_copy(fixture: &Fixture, binary: &Path) -> PathBuf {
+    let copy = fixture.0.join("bin/kwin-mcp");
+    std::fs::create_dir_all(copy.parent().expect("bin directory")).expect("create bin");
+    std::fs::copy(binary, &copy).expect("copy the server binary");
+    copy
+}
+
+fn install(program: &Path, copy: &Path) {
+    let update = copy.with_extension("new");
+    std::fs::copy(program, &update).expect("write the updated binary");
+    std::fs::rename(&update, copy).expect("install the updated binary");
+}
+
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
 fn forwarded_calls_survive_the_owner_re_executing() {
     let fixture = Fixture::new("end-reexec");
     let binary = server_binary();
-    // The owner runs from a copy, so the test can replace its binary, which
-    // is how an installed update reaches a running server.
-    let copy = fixture.0.join("bin/kwin-mcp");
-    std::fs::create_dir_all(copy.parent().expect("bin directory")).expect("create bin");
-    std::fs::copy(&binary, &copy).expect("copy the server binary");
+    let copy = installed_copy(&fixture, &binary);
     let mut owner = Server::start(&fixture, "owner", &copy);
     let (session, _) = owner.start_session();
     let mut other = Server::start(&fixture, "other", &binary);
@@ -496,9 +508,7 @@ fn forwarded_calls_survive_the_owner_re_executing() {
             "host_path":never, "timeout_seconds":12}),
     );
     std::thread::sleep(Duration::from_secs(1));
-    let update = fixture.0.join("bin/kwin-mcp.new");
-    std::fs::copy(&binary, &update).expect("write the updated binary");
-    std::fs::rename(&update, &copy).expect("install the updated binary");
+    install(&binary, &copy);
 
     let finished = other.reply(waiting).expect("answer to the forwarded call");
     assert_ne!(
@@ -525,10 +535,156 @@ fn forwarded_calls_survive_the_owner_re_executing() {
     );
 }
 
+// ── A compositor that does not answer a re-executed server (#1150) ──────
+
+fn wait_for_reattachment(server: &Server, times: usize, sessions: usize) {
+    let line = format!("reload: reattached {sessions} sessions");
+    wait_until(
+        &format!("the server says {times} times: {line}"),
+        Duration::from_secs(40),
+        || server.stderr().matches(&line).count() == times,
+    );
+}
+
+fn freeze(scope: &Path) {
+    std::fs::write(scope.join("cgroup.freeze"), "1").expect("freeze the desktop");
+    wait_until("the desktop is frozen", Duration::from_secs(10), || {
+        std::fs::read_to_string(scope.join("cgroup.events"))
+            .is_ok_and(|events| events.lines().any(|line| line == "frozen 1"))
+    });
+}
+
+fn listed_session(server: &mut Server, session: &str) -> Value {
+    let listed = server.tool("session_list", json!({}));
+    listed["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|entry| entry["session_id"] == session))
+        .unwrap_or_else(|| panic!("{session} is not listed: {listed}"))
+        .clone()
+}
+
+fn assert_serves(server: &mut Server, session: &str) {
+    let windows = server.tool("window_list", json!({"session_id":session}));
+    assert!(windows["error"].is_null(), "{session}: {windows}");
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
+fn a_frozen_desktop_is_resumed_before_its_server_re_executes() {
+    let fixture = Fixture::new("reexec-frozen");
+    let binary = server_binary();
+    let copy = installed_copy(&fixture, &binary);
+    let mut server = Server::start(&fixture, "server", &copy);
+    let (session, sandbox) = server.start_session();
+    freeze(&scope_directory(sandbox));
+
+    install(&binary, &copy);
+    wait_for_reattachment(&server, 1, 1);
+    let log = server.stderr();
+    let resumed = log.find(&format!("memory: resumed {session} for a re-execution"));
+    let executed = log.find("reload: re-executing PID");
+    assert!(resumed.is_some() && resumed < executed, "{log}");
+    assert_serves(&mut server, &session);
+}
+
+/// The image before the new one can be one that leaves its idle desktops frozen.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
+fn a_new_image_resumes_a_desktop_it_finds_frozen() {
+    let fixture = Fixture::new("reexec-finds-frozen");
+    let binary = server_binary();
+    let copy = installed_copy(&fixture, &binary);
+    let mut server = Server::start(&fixture, "server", &copy);
+    let (session, sandbox) = server.start_session();
+
+    // Runs after the last act of the old image and before the first of the new one.
+    let between = fixture.0.join("freeze-then-start");
+    std::fs::write(
+        &between,
+        format!(
+            "#!/bin/sh\necho 1 > '{}/cgroup.freeze' && echo 'test: frozen' >&2\nexec '{}' \"$@\"\n",
+            scope_directory(sandbox).display(),
+            binary.display()
+        ),
+    )
+    .expect("write the program that freezes the desktop");
+    std::fs::set_permissions(
+        &between,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("make it executable");
+    install(&between, &copy);
+
+    wait_for_reattachment(&server, 1, 1);
+    assert!(
+        server.stderr().contains("test: frozen"),
+        "{}",
+        server.stderr()
+    );
+    assert_serves(&mut server, &session);
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
+fn a_compositor_that_does_not_answer_holds_up_no_other_desktop() {
+    let fixture = Fixture::new("reexec-silent");
+    let binary = server_binary();
+    let copy = installed_copy(&fixture, &binary);
+    let mut server = Server::start(&fixture, "server", &copy);
+    let (silent, sandbox) = server.start_session();
+    let started = server.tool("session_start", json!({"width":1280, "height":720}));
+    let running = started["result"]["structuredContent"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no session: {started}"))
+        .to_owned();
+    let compositors = scope_processes(sandbox, "kwin_wayland");
+    assert_eq!(compositors.len(), 1, "{compositors:?}");
+    signal(compositors[0], nix::libc::SIGSTOP);
+
+    // The second time, the image that hands the desktop on never reached it either.
+    for times in 1..=2 {
+        install(&binary, &copy);
+        wait_for_reattachment(&server, times, 1);
+        assert_serves(&mut server, &running);
+        let entry = listed_session(&mut server, &silent);
+        assert_eq!(entry["status"], "unreachable", "{entry}");
+        let reason = entry["diagnostic"]["exit_summary"].as_str();
+        assert!(
+            reason.is_some_and(|reason| reason.contains("did not answer within")),
+            "{entry}"
+        );
+        let refused = server.tool("window_list", json!({"session_id":silent}));
+        let message = refused["error"]["message"].as_str();
+        assert!(
+            message.is_some_and(|message| message.contains("comes back by itself")),
+            "{refused}"
+        );
+        assert!(!process_gone(sandbox) && !process_gone(compositors[0]));
+        let workdir = entry["diagnostic"]["workdir"].as_str().expect("workdir");
+        assert!(Path::new(workdir).join("bus").exists(), "{entry}");
+    }
+
+    signal(compositors[0], nix::libc::SIGCONT);
+    wait_until("the desktop is back", Duration::from_secs(30), || {
+        listed_session(&mut server, &silent)["status"] == "running"
+    });
+    assert_serves(&mut server, &silent);
+
+    signal(compositors[0], nix::libc::SIGSTOP);
+    install(&binary, &copy);
+    wait_for_reattachment(&server, 3, 1);
+    let stopped = server.tool("session_stop", json!({"session_id":silent}));
+    assert_eq!(
+        stopped["result"]["structuredContent"]["status"], "stopped",
+        "{stopped}"
+    );
+    assert!(process_gone(sandbox) && process_gone(compositors[0]));
+    assert_serves(&mut server, &running);
+}
+
 // ── session_stop answers within its limit (#899) ────────────────────────
 
-/// The PIDs in the session's scope whose process name is `name`.
-fn scope_processes(sandbox: i32, name: &str) -> Vec<i32> {
+fn scope_directory(sandbox: i32) -> PathBuf {
     let cgroup =
         std::fs::read_to_string(format!("/proc/{sandbox}/cgroup")).expect("sandbox cgroup");
     let path = cgroup
@@ -536,7 +692,12 @@ fn scope_processes(sandbox: i32, name: &str) -> Vec<i32> {
         .filter_map(|line| line.strip_prefix("0::"))
         .next()
         .expect("cgroup v2 path");
-    let members = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/cgroup.procs"))
+    PathBuf::from(format!("/sys/fs/cgroup{path}"))
+}
+
+/// The PIDs in the session's scope whose process name is `name`.
+fn scope_processes(sandbox: i32, name: &str) -> Vec<i32> {
+    let members = std::fs::read_to_string(scope_directory(sandbox).join("cgroup.procs"))
         .expect("scope members");
     members
         .lines()
