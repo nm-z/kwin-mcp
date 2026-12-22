@@ -112,8 +112,9 @@ It is run the same way.
 titles hold characters that KWin's caption lacks (#1068) or are longer than the
 caption (#1072), in a Wayland and in an X11 Chrome window, and checks that
 `browser_eval`, `browser_read` and the address bar route of `browser_navigate`
-reach the showing tab, and that two windows with one caption are refused. It is
-run the same way.
+reach the showing tab, and that two windows with one caption are refused. Pages that
+answer late or never check the same for a tab that has no title yet, in an app window
+and in a German Chrome too. It is run the same way.
 
 `tests/kwin_discovery_e2e.rs` covers `session_start` between KWin's ready
 Wayland socket and its input interface (#1067). A stand-in `kwin_wayland` ends,
