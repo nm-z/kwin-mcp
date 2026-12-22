@@ -14605,13 +14605,29 @@ impl ClickRefusal<'_> {
         } else if self.matches.is_empty() {
             self.explain_no_match()
         } else {
+            let name = |element: &serde_json::Value| {
+                find_ui_search_text(element["name"].as_str().unwrap_or_default())
+            };
+            // With CDP the search lists a page element from both sources. What
+            // accessibility lists too is not known from the DOM alone, and the
+            // reason against the click is the accessible match's.
+            let accessible: Vec<String> = self
+                .matches
+                .iter()
+                .filter(|element| click_block(element) != Some(ClickBlock::PageDom))
+                .map(name)
+                .collect();
             let mut cause = "";
             let mut parts = Vec::new();
             for block in ClickBlock::ALL {
                 let blocked: Vec<&serde_json::Value> = self
                     .matches
                     .iter()
-                    .filter(|element| click_block(element) == Some(block))
+                    .filter(|&element| {
+                        click_block(element) == Some(block)
+                            && (block != ClickBlock::PageDom
+                                || !accessible.contains(&name(element)))
+                    })
                     .collect();
                 let Some(first) = blocked.first() else {
                     continue;
@@ -34035,6 +34051,21 @@ mod startup_report_tests {
         assert_eq!(cause, "frame_not_paired_with_window");
         assert!(
             text.contains("several windows") && text.contains("caption"),
+            "{text}"
+        );
+        // With CDP the same button is listed from the page DOM too (#1084). Only
+        // one that accessibility lacks is known from there alone.
+        let (cause, text) = explain(None, false, &[dom.clone(), twin.clone()], &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(!text.contains("page DOM"), "{text}");
+        let only_dom = element(
+            "button",
+            "Wallet settings",
+            serde_json::json!({"backend":"cdp"}),
+        );
+        let (_, text) = explain(None, false, &[dom, twin, only_dom], &[], &[]);
+        assert!(
+            text.contains("button 'Wallet settings': known only from the page DOM"),
             "{text}"
         );
         // A search cut short is said, not reported as no match.
