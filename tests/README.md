@@ -101,6 +101,12 @@ names an Edge launcher (an unpacked `.deb`'s `opt/microsoft/msedge/microsoft-edg
 on a path a session sees, such as under `/var/tmp`), and reports itself skipped
 otherwise.
 
+`tests/home_overlays_e2e.rs` starts sessions on a made-up HOME with 500 folders and
+a mount below one of them (#1094), and counts the session's overlays with and
+without root's view of HOME. A user namespace around the server stands in for
+root. The server has to be a debug build, which takes another path for the view.
+It is run the same way.
+
 `tests/caption_titles_e2e.rs` opens made-up PDFs and pages from 127.0.0.1 whose
 titles hold characters that KWin's caption lacks (#1068) or are longer than the
 caption (#1072), in a Wayland and in an X11 Chrome window, and checks that
