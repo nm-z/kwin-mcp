@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 
 /// A page that keeps ctrl+l and alt+d for itself, as a web terminal does (#853).
 const TRAP: &str = "<script>addEventListener('keydown',e=>{if((e.ctrlKey&&e.key=='l')||(e.altKey&&e.key=='d'))e.preventDefault()},true)</script>";
+/// Opens a dialog, which takes the keyboard, soon after the address bar has taken it
+/// from the page.
+const ALERT: &str = "<script>addEventListener('blur', () => setTimeout(() => alert('taken'), 900), {once: true})</script>";
 /// A page whose handler holds ctrl+l for 1.5 s before Chrome gets it back, as a
 /// busy page does: the address bar takes focus only after typing has begun (#865).
 const STALL: &str = "<script>addEventListener('keydown',e=>{if(e.ctrlKey&&e.key=='l'){const t=Date.now();while(Date.now()-t<1500);}},true)</script>";
@@ -128,6 +131,7 @@ impl Fixture {
             ),
             "/redirect" => ("302 Found", "Location: /elsewhere\r\n", String::new()),
             "/favicon.ico" => ("404 Not Found", "", String::new()),
+            "/alert" => ("200 OK", "Content-Type: text/html\r\n", page(ALERT)),
             "/trap" => ("200 OK", "Content-Type: text/html\r\n", page(TRAP)),
             "/stall" => ("200 OK", "Content-Type: text/html\r\n", page(STALL)),
             "/links" => ("200 OK", "Content-Type: text/html\r\n", page(LINKS)),
@@ -381,9 +385,14 @@ impl Wire {
     }
 
     fn launch(&mut self, command: String) -> Value {
+        self.launch_with(command, true)
+    }
+
+    /// A launch that offers the browser the session's debugging port, or not.
+    fn launch_with(&mut self, command: String, cdp: bool) -> Value {
         let launched = self.tool(
             "launch_app",
-            json!({"command":command, "window_timeout_seconds":40}),
+            json!({"command":command, "cdp":cdp, "window_timeout_seconds":40}),
         );
         assert!(launched["error"].is_null(), "{launched}");
         launched
@@ -493,9 +502,10 @@ fn navigate_while_another_window_takes_focus(
     reply
 }
 
-/// A session with Chrome on the fixture's `/alpha`: with a profile of its own,
-/// which lets branded Chrome expose CDP, or with the default profile, which does
-/// not. Returns the id of the browser window.
+/// A session with Chrome on the fixture's `/alpha`: on a profile of its own with
+/// CDP, or on the default profile and launched without it (`cdp: false`), which is
+/// how a browser comes to be driven through its address bar. Returns the id of the
+/// browser window.
 fn browser(name: &str, fixture: &Fixture, cdp: bool) -> (Wire, String) {
     browser_with(name, fixture, cdp, &[])
 }
@@ -516,10 +526,8 @@ fn browser_with(
     } else {
         String::new()
     };
-    let launched = wire.launch(format!(
-        "google-chrome-stable {profile}{}",
-        fixture.url("/alpha")
-    ));
+    let command = format!("google-chrome-stable {profile}{}", fixture.url("/alpha"));
+    let launched = wire.launch_with(command, cdp);
     assert_eq!(
         launched["result"]["structuredContent"]["cdp"] == true,
         cdp,
@@ -626,10 +634,11 @@ fn another_window_taking_focus_is_not_reported_as_the_page() {
     // #866: the title of the window that took focus was returned as the page.
     let fixture = Fixture::start();
     let (mut wire, first) = browser("866", &fixture, false);
-    wire.launch(format!(
+    let command = format!(
         "google-chrome-stable --new-window {}",
         fixture.url("/other")
-    ));
+    );
+    wire.launch_with(command, false);
     let other = wire.window_titled("fixture/other");
     let activated = wire.tool("window_activate", json!({"window_id":first}));
     assert!(activated["error"].is_null(), "{activated}");
@@ -770,6 +779,24 @@ fn text_comes_from_the_dom_while_the_page_has_not_shown_its_content() {
     let read = wire.tool("browser_read", json!({}));
     let rendered = &read["result"]["structuredContent"];
     assert!(rendered.get("text_source").is_none(), "{read}");
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn an_address_is_entered_again_when_a_dialog_took_the_keyboard() {
+    // #1085: the bar kept the start of the address, and Return could press a button.
+    let fixture = Fixture::start();
+    let (mut wire, _) = browser("1085", &fixture, true);
+    let dialog = fixture.url("/alert");
+    landed(&wire.navigate(&dialog), &dialog, "cdp");
+    let by_hand = fixture.url("/by-hand");
+    let typed = wire.tool(
+        "browser_navigate",
+        json!({"url":by_hand, "method":"address_bar", "speed":3}),
+    );
+    landed(&typed, &by_hand, TYPED);
+    assert_eq!(fixture.requests_for("/by-hand"), 1, "{typed}");
+    wire.keep("1085-typed-again-after-a-dialog");
 }
 
 #[test]

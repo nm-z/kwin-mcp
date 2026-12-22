@@ -310,6 +310,7 @@ mod netns_holder;
 mod network;
 mod placement;
 mod portal_eis;
+mod script_check;
 mod secret_service;
 mod security_keys;
 mod serial_devices;
@@ -4918,6 +4919,9 @@ impl OverlayPlan {
                 }
             }
         }
+        // The folders below belong to other programs, and one can vanish until
+        // bwrap runs. So bwrap decides: it leaves out a source that is gone then,
+        // and the masks for its entries land in an empty directory.
         for (index, source) in self.sqlite_binds.iter().enumerate() {
             // A hidden ancestor may have been added after alias discovery.
             // Do not recover its descendants through a separate mount.
@@ -4929,7 +4933,7 @@ impl OverlayPlan {
                 continue;
             }
             let destination = PathBuf::from(format!("{HOST_SQLITE_ROOT}/{index}"));
-            command.arg("--ro-bind").arg(source).arg(&destination);
+            command.arg("--ro-bind-try").arg(source).arg(&destination);
             for socket in &self.sqlite_blocked_sockets {
                 if let Ok(relative) = socket.strip_prefix(source)
                     && std::fs::symlink_metadata(socket).is_ok()
@@ -4964,7 +4968,7 @@ impl OverlayPlan {
             command
                 .arg("--dir")
                 .arg(&destination)
-                .arg("--ro-bind")
+                .arg("--ro-bind-try")
                 .arg(source)
                 .arg(&destination);
             for path in self.graphical_socket_paths.iter().chain(&self.empty_dirs) {
@@ -7215,6 +7219,36 @@ fn death_summary_note(death: &serde_json::Value) -> String {
         .map_or_else(String::new, |summary| format!(": {summary}"))
 }
 
+/// Why the sandbox of a desktop ended. Read before the teardown removes the sandbox log
+/// and the workdir's files, which say part of it.
+async fn sandbox_exit_diagnostic(
+    status: std::process::ExitStatus,
+    scope: SessionScope,
+    workdir: PathBuf,
+) -> serde_json::Value {
+    tokio::task::spawn_blocking(move || {
+        let mut diagnostic = scope.diagnose(status);
+        let top_process = if no_new_privs() {
+            SANDBOX_TOP_HOLDER
+        } else {
+            SANDBOX_TOP_PASTA
+        };
+        let evidence = sandbox_exit_evidence(
+            status,
+            &workdir,
+            &session_disk_path(&workdir).join("sandbox.log"),
+            top_process,
+            std::time::SystemTime::now(),
+        );
+        if let Some(fields) = diagnostic.as_object_mut() {
+            fields.extend(evidence);
+        }
+        diagnostic
+    })
+    .await
+    .unwrap_or_else(|error| serde_json::json!({"status":"dead", "reason":"sandbox_exited", "diagnostic_error":error.to_string()}))
+}
+
 /// The one-line detail a dead session's lifecycle record keeps: the exit
 /// summary and the end of the sandbox log.
 fn death_detail(death: &serde_json::Value) -> Option<String> {
@@ -7944,6 +7978,9 @@ struct KwinMcp {
     /// The cleanup of a stop that answered before it had ended. The next
     /// session_stop, or shutdown, waits for it here.
     pending_stop: Arc<tokio::sync::Mutex<Option<PendingStop>>>,
+    /// Set while the compositor of a desktop from before a re-execution has not
+    /// answered this image.
+    unreached: Arc<std::sync::Mutex<Option<Unreached>>>,
     /// Tool calls under way, and what a shortage of RAM on the host did to the desktop.
     saver: Arc<memory_pressure::Saver>,
     display: DisplayConfig,
@@ -8273,11 +8310,24 @@ impl KwinMcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+    fn unreached(&self) -> std::sync::MutexGuard<'_, Option<Unreached>> {
+        self.unreached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn set_death(&self, diagnostic: serde_json::Value) {
         *self
             .death
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(diagnostic);
+    }
+
+    fn clear_death(&self) {
+        *self
+            .death
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The handle's registry phase. The desktop is read before the terminal
@@ -8488,6 +8538,32 @@ impl KwinMcp {
     }
 
     async fn check_liveness(&self) -> Option<serde_json::Value> {
+        let ended = self
+            .unreached()
+            .as_mut()
+            .and_then(|desktop| Some((desktop.ended()?, desktop.saved.remains())));
+        if let Some((
+            status,
+            DesktopRemains {
+                scope,
+                host_xdg_dir,
+                ..
+            },
+        )) = ended
+        {
+            let diagnostic = sandbox_exit_diagnostic(status, scope, host_xdg_dir).await;
+            let Some(desktop) = self.unreached().take() else {
+                return self.death_record();
+            };
+            self.set_death(diagnostic.clone());
+            let remains = desktop.give_up();
+            let _ = tokio::task::spawn_blocking(move || {
+                clear_remains(remains, &StopProgress::default())
+            })
+            .await;
+            eprintln!("session died: {}: {diagnostic}", self.session_id);
+            return Some(diagnostic);
+        }
         if let Some(death) = self.death_record() {
             return Some(death);
         }
@@ -8503,31 +8579,9 @@ impl KwinMcp {
                 return None;
             }
         };
-        let scope = session.scope.clone();
-        let workdir = session.host_xdg_dir.clone();
-        // Teardown below removes the sandbox log and the workdir's files, so
-        // what they say about the exit is read into the death record first.
-        let diagnostic = tokio::task::spawn_blocking(move || {
-            let mut diagnostic = scope.diagnose(status);
-            let top_process = if no_new_privs() {
-                SANDBOX_TOP_HOLDER
-            } else {
-                SANDBOX_TOP_PASTA
-            };
-            let evidence = sandbox_exit_evidence(
-                status,
-                &workdir,
-                &session_disk_path(&workdir).join("sandbox.log"),
-                top_process,
-                std::time::SystemTime::now(),
-            );
-            if let Some(fields) = diagnostic.as_object_mut() {
-                fields.extend(evidence);
-            }
-            diagnostic
-        })
-        .await
-        .unwrap_or_else(|error| serde_json::json!({"status":"dead", "reason":"sandbox_exited", "diagnostic_error":error.to_string()}));
+        let diagnostic =
+            sandbox_exit_diagnostic(status, session.scope.clone(), session.host_xdg_dir.clone())
+                .await;
         self.set_death(diagnostic.clone());
         let stopped = guard.take();
         drop(guard);
@@ -8660,6 +8714,7 @@ impl KwinMcp {
             pending_cleanup: Arc::new(std::sync::Mutex::new(None)),
             launches: Arc::default(),
             pending_stop: Arc::default(),
+            unreached: Arc::default(),
             saver: Arc::default(),
             display,
             frame_sockets: None,
@@ -8865,14 +8920,14 @@ impl KwinMcp {
         }
     }
     /// Resume the desktop if the host's shortage of RAM had frozen it.
-    async fn wake(&self) {
+    async fn wake(&self, purpose: &str) {
         let Some(directory) = self.session.read().await.as_ref().and_then(|session| {
             session_scope_cgroup_directory(session.sandbox_child.id(), &session.scope.unit)
         }) else {
             return;
         };
         if self.saver.wake(&directory) {
-            eprintln!("memory: resumed {} for a tool call", self.session_id);
+            eprintln!("memory: resumed {} for {purpose}", self.session_id);
         }
     }
     /// Whether the host may take this desktop's RAM: nobody uses it, and nobody has
@@ -9108,7 +9163,8 @@ impl KwinMcp {
             eprintln!("shutdown: autoclean owns {}", dir.display());
         }
         let stopped = self.session.write().await.take();
-        let session_was_live = stopped.is_some();
+        let unreached = self.unreached().take();
+        let session_was_live = stopped.is_some() || unreached.is_some();
         if let Some(sess) = stopped {
             if let Ok(mut clipboards) = self.clipboards.lock() {
                 clipboards
@@ -9116,6 +9172,13 @@ impl KwinMcp {
                     .remove(&sess.host_xdg_dir.join("wayland-0"));
             }
             teardown_blocking(sess).await;
+        }
+        if let Some(desktop) = unreached {
+            let remains = desktop.give_up();
+            let _ = tokio::task::spawn_blocking(move || {
+                clear_remains(remains, &StopProgress::default())
+            })
+            .await;
         }
         let cleanup = self.workdir.remove();
         let cleanup_changed = !matches!(&cleanup, WorkdirCleanup::NothingOwned);
@@ -12187,6 +12250,11 @@ if [[ -z $real ]]; then
   esac
 fi
 [[ -n $real ]] || exit 127
+# The "Can't update Chrome" notice of a build a few months old. It takes the keyboard
+# some seconds after the launch, in a bubble or, over an --app window, in a window of
+# its own (#1079, #1085).
+notice=OutdatedBuildDetector
+args=()
 ozone=0 wallet=0 a11y=0 silent_debugger=0 test_type=0 custom_profile=0 profile_value=0
 first_run=0 default_check=0 profile_named=0
 for arg in "$@"; do
@@ -12205,8 +12273,12 @@ for arg in "$@"; do
     --test-type) test_type=1 ;;
     --no-first-run) first_run=1 ;;
     --no-default-browser-check) default_check=1 ;;
+    # Chrome reads one --disable-features, the last: this one instead of ours.
+    --disable-features=*) arg+=,$notice ;;
   esac
+  args+=("$arg")
 done
+set -- "${args[@]}"
 flags=()
 (( ozone )) || flags+=(--ozone-platform=wayland)
 (( wallet )) || flags+=(--password-store=kwallet6)
@@ -12228,11 +12300,7 @@ case "$name" in
     # documents never drew while a plain WebGL clear did (#1003). ANGLE on
     # OpenGL draws them. These follow the launcher's flags file, so they win
     # over it, and come before the caller's arguments, which win over them.
-    # OutdatedBuildDetector is the "Can't update Chrome" notice of a build a few
-    # months old. Over an --app window it is a window of its own, which takes
-    # the focus from the page a moment after the launch (#1079). Chrome reads
-    # one --disable-features, the last, so all of them stand in this one.
-    flags+=(--use-angle=gl --disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,OutdatedBuildDetector)
+    flags+=(--use-angle=gl "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,$notice")
     ;;
 esac
 # With two or more profiles a browser may open its profile picker, a window
@@ -14786,13 +14854,29 @@ impl ClickRefusal<'_> {
         } else if self.matches.is_empty() {
             self.explain_no_match()
         } else {
+            let name = |element: &serde_json::Value| {
+                find_ui_search_text(element["name"].as_str().unwrap_or_default())
+            };
+            // With CDP the search lists a page element from both sources. What
+            // accessibility lists too is not known from the DOM alone, and the
+            // reason against the click is the accessible match's.
+            let accessible: Vec<String> = self
+                .matches
+                .iter()
+                .filter(|element| click_block(element) != Some(ClickBlock::PageDom))
+                .map(name)
+                .collect();
             let mut cause = "";
             let mut parts = Vec::new();
             for block in ClickBlock::ALL {
                 let blocked: Vec<&serde_json::Value> = self
                     .matches
                     .iter()
-                    .filter(|element| click_block(element) == Some(block))
+                    .filter(|&element| {
+                        click_block(element) == Some(block)
+                            && (block != ClickBlock::PageDom
+                                || !accessible.contains(&name(element)))
+                    })
                     .collect();
                 let Some(first) = blocked.first() else {
                     continue;
@@ -15083,6 +15167,9 @@ const NAVIGATION_POLL: Duration = Duration::from_millis(200);
 const CDP_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the address bar may take to report focus after it was asked for.
 const ADDRESS_FOCUS_WAIT: Duration = Duration::from_millis(1500);
+/// How often an address is entered when the address bar does not get all of it, because
+/// something else in the window takes the keyboard meanwhile.
+const ADDRESS_ATTEMPTS: u32 = 2;
 /// How long the address bar may take to show a typed address.
 const ADDRESS_TEXT_WAIT: Duration = Duration::from_secs(2);
 /// The same for a pasted address, which can be hundreds of thousands of characters.
@@ -15124,7 +15211,7 @@ async fn address_entered(
 ) -> Result<(), Option<String>> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let text = ui.address_text(wait).await;
+        let text = ui.address_text().await;
         if text.as_deref() == Some(address) {
             return Ok(());
         }
@@ -15428,29 +15515,55 @@ impl CdpSlot {
         Ok((link, targets))
     }
 
-    /// After tab `target` gave no answer in time: whether a new connection to
-    /// the browser on `port` runs script in it. `answering` only asks the kept
-    /// connection for the browser's targets, which the browser process
+    /// After tab `target` gave no answer in time: whether its page runs script
+    /// on a new connection to the browser on `port`. `answering` only asks the
+    /// kept connection for the browser's targets, which the browser process
     /// answers itself, so a connection whose requests to the tab no longer come
-    /// back stays in place for every later call (#1015). When the new one runs
-    /// the tab's script, it replaces the kept one.
+    /// back stays in place for every later call (#1015). When the page runs
+    /// script, a new link replaces the kept one. The script goes first, on a
+    /// plain connection to the tab: a link sends none before it has set the tab
+    /// up, which it never has with a page that hangs and only late on a slow
+    /// machine (#1115).
     async fn replace_stalled(
         &self,
         port: u16,
         target: chromiumoxide::cdp::browser_protocol::target::TargetId,
     ) -> PageStall {
         let _dialing = self.dialing.lock().await;
-        let Ok(link) = cdp_dial(port).await else {
-            return PageStall::Page;
-        };
-        let Ok(Ok(page)) =
-            tokio::time::timeout(CDP_STEP_TIMEOUT, link.browser.get_page(target)).await
-        else {
-            return PageStall::Page;
-        };
-        if !page_runs_script(&page).await {
-            return PageStall::Page;
+        match script_check::script_check(port, target.inner()).await {
+            script_check::ScriptCheck::Ran => {}
+            script_check::ScriptCheck::Held => return PageStall::Page,
+            script_check::ScriptCheck::Unfinished(why) => return PageStall::Unknown(why),
         }
+        let link = match cdp_dial(port).await {
+            Ok(link) => link,
+            Err(error) => {
+                return PageStall::Unknown(format!(
+                    "the page runs script, but a new connection to the browser failed ({error})"
+                ));
+            }
+        };
+        let reached = tokio::time::timeout(PAGE_READ_TIMEOUT, async {
+            // The link has the tab once it has attached to it.
+            let page = loop {
+                if let Ok(page) = link.browser.get_page(target.clone()).await {
+                    break page;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            page_runs_script(&page, PAGE_READ_TIMEOUT)
+                .await
+                .then_some(page)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(page) = reached else {
+            return PageStall::Unknown(format!(
+                "the page runs script, but a new connection to the browser did not reach it within {} seconds",
+                PAGE_READ_TIMEOUT.as_secs()
+            ));
+        };
         eprintln!(
             "cdp: the kept connection on port {port} stopped answering the tab while a new one runs its script; the new one replaces it"
         );
@@ -15497,11 +15610,10 @@ async fn isolated_context(
 }
 
 /// Whether a tab runs a one-line script the way browser_eval runs one, in a
-/// world of its own and in REPL mode with the promise awaited, within
-/// `CDP_STEP_TIMEOUT`.
-async fn page_runs_script(page: &chromiumoxide::Page) -> bool {
+/// world of its own and in REPL mode with the promise awaited, within `wait`.
+async fn page_runs_script(page: &chromiumoxide::Page, wait: Duration) -> bool {
     use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
-    tokio::time::timeout(CDP_STEP_TIMEOUT, async {
+    tokio::time::timeout(wait, async {
         let context = isolated_context(page, PAGE_EVAL_WORLD).await.ok()?;
         let probe = EvaluateParams::builder()
             .expression("1")
@@ -15522,13 +15634,17 @@ async fn page_runs_script(page: &chromiumoxide::Page) -> bool {
 
 /// Why a tab gave no answer within a call's budget.
 enum PageStall {
-    /// A new connection to the same tab runs script at once, so the kept
-    /// connection was the part that stalled. The new one has replaced it;
-    /// this is the tab on it.
+    /// A new connection to the same tab runs script, so the kept connection
+    /// was the part that stalled. The new one has replaced it; this is the
+    /// tab on it.
     Connection(chromiumoxide::Page),
-    /// A new connection gets no answer either: the page's own script thread
-    /// is busy or held, by a JavaScript dialog or a paused debugger for one.
+    /// A script sent on a new connection got no answer either, while the
+    /// browser itself answered there: the page's own script thread is busy
+    /// or held, by a JavaScript dialog or a paused debugger for one.
     Page,
+    /// The check did not come to an end, for this reason. It says nothing
+    /// about the page.
+    Unknown(String),
 }
 
 /// The committed entry of a tab, from the browser process: it answers while the
@@ -20754,6 +20870,7 @@ impl KwinMcp {
         let progress = Arc::new(StopProgress::default());
         let mut cookie_errors = Vec::new();
         let mut session = None;
+        let mut remains = None;
         match plan {
             session_registry::StopPlan::Teardown => {
                 // The stopped status is recorded before the desktop is released,
@@ -20796,20 +20913,31 @@ impl KwinMcp {
                     session = Some(sess);
                 }
             }
-            session_registry::StopPlan::Clear => {}
+            session_registry::StopPlan::Clear => {
+                if let Some(desktop) = self.unreached().take() {
+                    self.set_death(terminal_record(
+                        session_registry::STATUS_STOPPED,
+                        SESSION_LIFECYCLE_REASON_SESSION_STOP,
+                    ));
+                    remains = Some(desktop.give_up());
+                }
+            }
             session_registry::StopPlan::Abandon => self.set_death(terminal_record(
                 session_registry::STATUS_START_FAILED,
                 SESSION_LIFECYCLE_REASON_START_FAILED,
             )),
         }
-        let desktop_stopped = matches!(plan, session_registry::StopPlan::Teardown);
+        let desktop_stopped =
+            matches!(plan, session_registry::StopPlan::Teardown) || remains.is_some();
         let abandon = matches!(plan, session_registry::StopPlan::Abandon);
         let workdir = Arc::clone(&self.workdir);
         let job_progress = Arc::clone(&progress);
         let job = tokio::task::spawn_blocking(move || {
-            let report: TeardownReport = session
-                .map(|sess| teardown(sess, &job_progress))
-                .unwrap_or_default();
+            let report: TeardownReport = match (session, remains) {
+                (Some(session), _) => teardown(session, &job_progress),
+                (None, Some(remains)) => clear_remains(remains, &job_progress),
+                (None, None) => TeardownReport::default(),
+            };
             job_progress.begin(STAGE_WORKDIR);
             let cleanup = workdir.remove();
             job_progress.end();
@@ -21672,7 +21800,7 @@ impl KwinMcp {
             .with_session(|s| Ok((s.cdp.clone(), s.cdp_forward_port)))
             .await
         else {
-            return PageStall::Page;
+            return PageStall::Unknown("the session has ended".to_owned());
         };
         cdp.replace_stalled(port, page.target_id().clone()).await
     }
@@ -22488,7 +22616,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "browser_read",
-        description = "Read the page in the active tab of the focused Chromium-family browser window through CDP, without a save dialog. format=text (default) is the text a reader sees, or the DOM's text when Chrome has rendered under a quarter of it (text_source=dom: a page still revealing its content); html is the outer HTML without the contents of scripts (ld+json metadata stays) and style sheets; links is one line per link: its text, a tab, its absolute href (as find_ui_elements reports it); for links, strip_query=true drops each href's ?query and #fragment and dedupe=true keeps one line per href. selector is a CSS selector: only the elements it matches are read (outermost matches, joined by newlines; matched counts them), else the whole document. One call returns at most max_chars characters (1 to 30000, the default; JavaScript string units) from offset; the result has url, title, offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same arguments. The page is read again on every call, so a page that changed in between shows as a different total_chars. Reads the top document only: an iframe's content, cookies, storage and the values typed into fields are never returned, and the value attribute of a password field is removed from html. Needs CDP (launch_app reported cdp_port; pass cdp=false there to go without): without it the error has reason cdp_unavailable and nothing is read. A connection that stopped answering, or that a server reload dropped, is made again on the same port; cdp_unresponsive means the browser answered on neither. Other reasons: not_a_browser, tab_not_found (the active window is a dialog or shows no page of the connected browser), internal_page (chrome:// and extension pages are not read), invalid_selector, invalid_option, no_match, page_unresponsive.",
+        description = "Read the page in the active tab of the focused Chromium-family browser window through CDP, without a save dialog. format=text (default) is the text a reader sees, or the DOM's text when Chrome has rendered under a quarter of it (text_source=dom: a page still revealing its content); html is the outer HTML without the contents of scripts (ld+json metadata stays) and style sheets; links is one line per link: its text, a tab, its absolute href (as find_ui_elements reports it); for links, strip_query=true drops each href's ?query and #fragment and dedupe=true keeps one line per href. selector is a CSS selector: only the elements it matches are read (outermost matches, joined by newlines; matched counts them), else the whole document. One call returns at most max_chars characters (1 to 30000, the default; JavaScript string units) from offset; the result has url, title, offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same arguments. The page is read again on every call, so a page that changed in between shows as a different total_chars. Reads the top document only: an iframe's content, cookies, storage and the values typed into fields are never returned, and the value attribute of a password field is removed from html. Needs CDP (launch_app reported cdp_port; pass cdp=false there to go without): without it the error has reason cdp_unavailable and nothing is read. A connection that stopped answering, or that a server reload dropped, is made again on the same port; cdp_unresponsive means the browser answered on neither in time, so call again. Other reasons: not_a_browser, tab_not_found (the active window is a dialog or shows no page of the connected browser), internal_page (chrome:// and extension pages are not read), invalid_selector, invalid_option, no_match, page_unresponsive.",
         annotations(read_only_hint = true)
     )]
     async fn browser_read(
@@ -22569,11 +22697,24 @@ impl KwinMcp {
                 PageStall::Connection(fresh) => {
                     tokio::time::timeout(PAGE_READ_TIMEOUT, read_in_isolated_world(&fresh, script))
                         .await
-                        .map_err(|_| unresponsive(", also on a new connection"))?
+                        .map_err(|_| {
+                            unresponsive(
+                                ", also on a new connection, on which it ran a one-line script: it is slow, not held",
+                            )
+                        })?
                 }
                 PageStall::Page => {
                     return Err(unresponsive(
-                        ", and a new connection to the same tab got no answer to a one-line script either: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger",
+                        ", and a new connection to the same tab got no answer to a one-line script either, while the browser itself answered there: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger",
+                    ));
+                }
+                PageStall::Unknown(why) => {
+                    return Err(refuse(
+                        "cdp_unresponsive",
+                        format!(
+                            "the page did not hand over its content within {} seconds, and whether the page or the connection to it is the cause is not known: {why}. Call browser_read again",
+                            PAGE_READ_TIMEOUT.as_secs()
+                        ),
                     ));
                 }
             },
@@ -22736,21 +22877,34 @@ impl KwinMcp {
             })?,
             // The expression is not run again: it may have run, with its effects.
             Err(_) => {
-                let replaced = matches!(self.page_stall(&page).await, PageStall::Connection(_));
                 let seconds = PAGE_READ_TIMEOUT.as_secs();
-                let detail = if replaced {
-                    format!(
-                        "the page gave no value within {seconds} seconds on the connection kwin-mcp kept to the browser, while a new connection to the same tab ran a one-line script at once. The new connection has replaced the kept one, so the next call reaches the page; whether this expression ran is unknown, so check its effect before calling browser_eval again"
-                    )
-                } else {
-                    format!(
-                        "the page gave no value within {seconds} seconds, and a new connection to the same tab got no answer to a one-line script either: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger"
-                    )
+                let (reason, replaced, detail) = match self.page_stall(&page).await {
+                    PageStall::Connection(_) => (
+                        "page_unresponsive",
+                        true,
+                        format!(
+                            "the page gave no value within {seconds} seconds on the connection kwin-mcp kept to the browser, while a new connection to the same tab ran a one-line script. The new connection has replaced the kept one, so the next call reaches the page; whether this expression ran is unknown, so check its effect before calling browser_eval again"
+                        ),
+                    ),
+                    PageStall::Page => (
+                        "page_unresponsive",
+                        false,
+                        format!(
+                            "the page gave no value within {seconds} seconds, and a new connection to the same tab got no answer to a one-line script either, while the browser itself answered there: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger"
+                        ),
+                    ),
+                    PageStall::Unknown(why) => (
+                        "cdp_unresponsive",
+                        false,
+                        format!(
+                            "the page gave no value within {seconds} seconds, and whether the page or the connection to it is the cause is not known: {why}. Whether this expression ran is unknown too, so check its effect before calling browser_eval again"
+                        ),
+                    ),
                 };
                 return Err(McpError::invalid_params(
-                    format!("Nothing was evaluated: {detail}."),
+                    format!("No value came back: {detail}."),
                     Some(serde_json::json!({
-                        "reason": "page_unresponsive",
+                        "reason": reason,
                         "connection_replaced": replaced,
                     })),
                 ));
@@ -22795,7 +22949,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "browser_navigate",
-        description = "Open a URL in the active tab of the focused Chromium-family browser window and verify where the tab landed. With CDP (launch_app reported cdp_port) the tab is navigated directly: no keys are sent, the clipboard is untouched, and the page gets keyboard focus. Some bot-protected sites answer such navigations with an error page and typed ones with the page. With method=address_bar, or without CDP, the address bar is focused through accessibility (ctrl+l as fallback, so a page that delays or consumes the shortcut cannot swallow the address), the URL is typed, or pasted when longer than 128 characters (the session clipboard is restored), inline completion is removed with Delete, and Return is pressed only after the bar's text equals the URL. Success means the tab reached the address or the page that address redirected to: title, url, method, and redirected=true with requested_url after a redirect; loading=true if the page still loads; script_ready=false (CDP) if the page does not run script yet; window_active=false if another window took focus meanwhile. Anything else is an error whose reason says what happened: download (the tab keeps its page), load_failed (Chrome's error page; the net error with CDP), not_navigated, pending, tab_changed (another tab was selected before the page could be read), searched, unverified, address_bar_unavailable, address_bar_not_focused, address_not_entered (Return was not pressed), url_too_long_for_address_bar. navigation_submitted tells whether the browser was asked to open the address. A URL without a scheme is opened as http:// (Chrome upgrades to https where the site answers there), so a bare host or IP is never searched for; a leading / is a file path. url is printable ASCII without spaces, at most 2097152 characters with CDP (Chrome's own limit) and 512000 without."
+        description = "Open a URL in the active tab of the focused Chromium-family browser window and verify where the tab landed. With CDP (launch_app reported cdp_port) the tab is navigated directly: no keys are sent, the clipboard is untouched, and the page gets keyboard focus. Some bot-protected sites answer such navigations with an error page and typed ones with the page. With method=address_bar, or without CDP, the address bar is focused through accessibility (ctrl+l as fallback, so a page that delays or consumes the shortcut cannot swallow the address), the URL is typed, or pasted when longer than 128 characters (the session clipboard is restored), inline completion is removed with Delete, and Return is pressed only after the bar's text equals the URL. Success means the tab reached the address or the page that address redirected to: title, url, method, and redirected=true with requested_url after a redirect; loading=true if the page still loads; script_ready=false (CDP) if the page does not run script yet, null if unknown; window_active=false if another window took focus meanwhile. Anything else is an error whose reason says what happened: download (the tab keeps its page), load_failed (Chrome's error page; the net error with CDP), not_navigated, pending, tab_changed (another tab was selected before the page could be read), searched, unverified, address_bar_unavailable, address_bar_not_focused, address_not_entered (Return was not pressed), url_too_long_for_address_bar. navigation_submitted tells whether the browser was asked to open the address. A URL without a scheme is opened as http:// (Chrome upgrades to https where the site answers there), so a bare host or IP is never searched for; a leading / is a file path. url is printable ASCII without spaces, at most 2097152 characters with CDP (Chrome's own limit) and 512000 without."
     )]
     async fn browser_navigate(
         &self,
@@ -23005,16 +23159,29 @@ impl KwinMcp {
                 let script_ready = BROWSER_OWN_PAGES
                     .iter()
                     .any(|scheme| landed.starts_with(scheme))
-                    || page_runs_script(&page).await
-                    || matches!(self.page_stall(&page).await, PageStall::Connection(_));
+                    || page_runs_script(&page, CDP_STEP_TIMEOUT).await;
+                let stall = if script_ready {
+                    None
+                } else {
+                    Some(self.page_stall(&page).await)
+                };
                 let (title, window_active) = window_caption(&conn, &unique, &runtime, &active.id)
                     .await
                     .unwrap_or((entry_title, true));
                 let (mut text, mut data) =
                     navigation_result("cdp", &title, &target, &landed, !loaded, window_active);
-                if !script_ready {
-                    data["script_ready"] = serde_json::json!(false);
-                    text.push_str(". The page does not run script yet, on kwin-mcp's connection or on a new one: its script thread is busy or held (a JavaScript dialog shows in a screenshot), so browser_eval and browser_read wait for it");
+                match stall {
+                    None | Some(PageStall::Connection(_)) => {}
+                    Some(PageStall::Page) => {
+                        data["script_ready"] = serde_json::json!(false);
+                        text.push_str(". The page does not run script yet, on kwin-mcp's connection or on a new one: its script thread is busy or held (a JavaScript dialog shows in a screenshot), so browser_eval and browser_read wait for it");
+                    }
+                    Some(PageStall::Unknown(why)) => {
+                        data["script_ready"] = serde_json::Value::Null;
+                        text.push_str(&format!(
+                            ". Whether the page runs script yet is not known: {why}"
+                        ));
+                    }
                 }
                 return Ok(structured_result(&peer, text, data).await);
             }
@@ -23060,30 +23227,47 @@ impl KwinMcp {
             window_id: &active.id,
             browser_title: None,
         };
-        // Asked for also when the bar already reports focus: the report can be
-        // stale, and asking again changes nothing in a bar that has it.
-        ui.focus_address().await;
-        let mut focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await;
-        if !focused {
-            navigation_key(&sess.eis, "ctrl+l", pace).await?;
-            focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT).await;
-        }
-        if !focused {
-            return Err(navigation_error(
+        let mut clipboard_kept = true;
+        let mut attempts = 0;
+        let entered = loop {
+            attempts += 1;
+            // Asked for also when the bar already reports focus: the report can be
+            // stale, and asking again changes nothing in a bar that has it.
+            ui.focus_address().await;
+            let mut focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await;
+            if !focused {
+                navigation_key(&sess.eis, "ctrl+l", pace).await?;
+                focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT).await;
+            }
+            if !focused {
+                if attempts > 1 {
+                    break Err(ui.address_text().await);
+                }
+                return Err(navigation_error(
                 "address_bar_not_focused",
                 "The address bar did not take keyboard focus, neither when asked through accessibility nor with ctrl+l (a dialog may hold the window, or the page may consume the shortcut). The address was not typed. Click the address bar and call browser_navigate again: it continues from a focused address bar.".to_owned(),
                 false,
                 true,
                 requested,
             ));
-        }
-        check_typing_window(&typing_window)
-            .await
-            .map_err(|error| refuse(error.reason(), error.to_string()))?;
-        navigation_key(&sess.eis, "ctrl+a", pace).await?;
-        let mut clipboard_kept = true;
-        let entered = if typed {
-            type_with_profile(&sess.eis, &target, &keys, pace, None, &typing_window)
+            }
+            check_typing_window(&typing_window).await.map_err(|error| {
+                if attempts == 1 {
+                    return refuse(error.reason(), error.to_string());
+                }
+                navigation_error(
+                    error.reason(),
+                    format!(
+                        "{error}, before {shown_target} was entered a second time. Some of it may be in the address bar. Return was not pressed, and the tab keeps its page."
+                    ),
+                    false,
+                    false,
+                    requested.clone(),
+                )
+            })?;
+            navigation_key(&sess.eis, "ctrl+a", pace).await?;
+            let entered = if typed {
+                type_with_profile(&sess.eis, &target, &keys, pace, None, &typing_window)
                 .await
                 .map_err(|mut error| {
                     error.message = format!(
@@ -23096,44 +23280,55 @@ impl KwinMcp {
                     }
                     error
                 })?;
-            // The address bar completes the typed text inline; the completion is
-            // selected, so Delete removes it and leaves what was typed.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            navigation_key(&sess.eis, "Delete", pace).await?;
-            address_entered(&ui, &target, ADDRESS_TEXT_WAIT).await
-        } else {
-            let socket = sess.host_xdg_dir.join("wayland-0");
-            let (store, text) = (self.clipboards.clone(), target.clone());
-            let loan = tokio::task::spawn_blocking(move || {
-                store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
-                    .lend(&socket, &text)
-            })
-            .await
-            .map_err(|error| KwinError::Msg(format!("clipboard task failed: {error}")))?
-            .map_err(KwinError::from)?;
-            let pasted = navigation_key(&sess.eis, KEYBOARD_PASTE_SHORTCUT, pace).await;
-            // Chrome reads the selection after the shortcut; it is the agent's again
-            // only once the address bar shows the address.
-            let entered = match &pasted {
-                Ok(()) => address_entered(&ui, &target, ADDRESS_PASTE_WAIT).await,
-                Err(_) => Err(None),
+                // The address bar completes the typed text inline; the completion is
+                // selected, so Delete removes it and leaves what was typed.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                navigation_key(&sess.eis, "Delete", pace).await?;
+                address_entered(&ui, &target, ADDRESS_TEXT_WAIT).await
+            } else {
+                let socket = sess.host_xdg_dir.join("wayland-0");
+                let (store, text) = (self.clipboards.clone(), target.clone());
+                let loan = tokio::task::spawn_blocking(move || {
+                    store
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
+                        .lend(&socket, &text)
+                })
+                .await
+                .map_err(|error| KwinError::Msg(format!("clipboard task failed: {error}")))?
+                .map_err(KwinError::from)?;
+                let pasted = navigation_key(&sess.eis, KEYBOARD_PASTE_SHORTCUT, pace).await;
+                // Chrome reads the selection after the shortcut; it is the agent's again
+                // only once the address bar shows the address.
+                let entered = match &pasted {
+                    Ok(()) => address_entered(&ui, &target, ADDRESS_PASTE_WAIT).await,
+                    Err(_) => Err(None),
+                };
+                let store = self.clipboards.clone();
+                clipboard_kept &= tokio::task::spawn_blocking(move || {
+                    store
+                        .lock()
+                        .is_ok_and(|mut store| store.take_back(loan).is_ok())
+                })
+                .await
+                .unwrap_or(false);
+                pasted?;
+                entered
             };
-            let store = self.clipboards.clone();
-            clipboard_kept = tokio::task::spawn_blocking(move || {
-                store
-                    .lock()
-                    .is_ok_and(|mut store| store.take_back(loan).is_ok())
-            })
-            .await
-            .unwrap_or(false);
-            pasted?;
-            entered
+            // The browser can open a bubble of its own at any moment, and that takes the
+            // keyboard: the keys after it do not arrive here, and Return would press its
+            // button. So Return needs the whole address and the keyboard (#1085).
+            if entered.is_ok() && address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await {
+                break Ok(());
+            }
+            if attempts == ADDRESS_ATTEMPTS {
+                break Err(ui.address_text().await);
+            }
         };
         if let Err(held_text) = entered {
             // Put the page's own address back, if the keys can still reach the bar.
-            if ui.address_focused().await {
+            let has_keyboard = ui.address_focused().await;
+            if has_keyboard {
                 let _ = navigation_key(&sess.eis, "Escape", pace).await;
                 let _ = navigation_key(&sess.eis, "Escape", pace).await;
             }
@@ -23141,12 +23336,18 @@ impl KwinMcp {
                 Some(text) => format!("held {:?}", browser_address::shown_url(&text)),
                 None => "could not be read".to_owned(),
             };
+            let way = if typed { "typed" } else { "pasted" };
             return Err(navigation_error(
                 "address_not_entered",
-                format!(
-                    "The address bar {held_text} instead of {shown_target} after the address was {}, so Return was not pressed and the tab keeps its page. Some of the text may have reached the page; take a screenshot before retrying.",
-                    if typed { "typed" } else { "pasted" }
-                ),
+                if has_keyboard {
+                    format!(
+                        "The address bar {held_text} instead of {shown_target} after the address was {way}, so Return was not pressed and the tab keeps its page. Some of the text may have reached the page; take a screenshot before retrying."
+                    )
+                } else {
+                    format!(
+                        "Something else in the window took the keyboard while {shown_target} was {way} into the address bar, which {held_text}. Return was not pressed, and the tab keeps its page. Take a screenshot, close what has the keyboard, such as a bubble of the browser, and retry."
+                    )
+                },
                 false,
                 false,
                 requested,
@@ -31125,7 +31326,7 @@ impl SessionRouter {
         // Counted before the desktop is resumed, so it is not frozen again until
         // the call has ended.
         let _call = session.saver.call();
-        session.wake().await;
+        session.wake("a tool call").await;
         let start = request.name == "session_start";
         let stop = request.name == "session_stop";
         if !start
@@ -31138,7 +31339,7 @@ impl SessionRouter {
                 .unwrap_or("dead");
             // A session that ended took its viewer with it, which is what
             // viewer_close asks for; the handle itself is session_stop's.
-            if request.name == "viewer_close" {
+            if request.name == "viewer_close" && status != session_registry::STATUS_UNREACHABLE {
                 return Ok(viewer_closed_with_session(
                     &context.peer,
                     &id,
@@ -31150,12 +31351,17 @@ impl SessionRouter {
             }
             return Err(McpError::internal_error(
                 format!(
-                    "Session {id} is {status}: {}{} (RAM limit {}). Call session_stop, then session_start without session_id; relaunch apps to resume your task.",
+                    "Session {id} is {status}: {}{} (RAM limit {}). {}",
                     death["reason"],
                     death_summary_note(&death),
                     death["memory_max_bytes"]
                         .as_u64()
-                        .map_or_else(|| "unknown".to_owned(), |bytes| format!("{bytes} bytes"))
+                        .map_or_else(|| "unknown".to_owned(), |bytes| format!("{bytes} bytes")),
+                    if status == session_registry::STATUS_UNREACHABLE {
+                        death["resume_guidance"].as_str().unwrap_or_default()
+                    } else {
+                        "Call session_stop, then session_start without session_id; relaunch apps to resume your task."
+                    }
                 ),
                 Some(death),
             ));
@@ -31798,7 +32004,7 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
 
 const RESUME_DESCRIPTOR: &str = "KWIN_MCP_RESUME_FD";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SessionRestore {
     #[serde(default)]
     host_write_paths: Vec<PathBuf>,
@@ -31850,41 +32056,22 @@ struct SessionRestore {
     lease_fd: Option<i32>,
 }
 
-/// A desktop of the previous image, for the case that this one does not take it over.
+/// A desktop of the previous image, for the case that this one ends before it is among
+/// its sessions.
 struct LeftDesktop {
     id: String,
-    lease_fd: Option<i32>,
+    /// The server that made its workdir deletes it.
+    owns_workdir: bool,
     remains: DesktopRemains,
 }
 
 impl From<&SessionRestore> for LeftDesktop {
     fn from(saved: &SessionRestore) -> Self {
-        let process = |pid| SessionProcess { pid, status: None };
         Self {
             id: saved.id.clone(),
-            lease_fd: saved.lease_fd,
-            remains: DesktopRemains {
-                scope: saved.session_scope(),
-                sandbox_child: process(saved.sandbox_pid),
-                sandbox_stdin: None,
-                service_proxy_children: saved.proxies.iter().copied().map(process).collect(),
-                viewer_child: saved.viewer.map(process),
-                cookie_roots: saved.cookie_roots.clone(),
-                cookie_errors: saved.cookie_errors.clone(),
-                overlay_work_paths: saved.overlay_work_paths.clone(),
-                host_xdg_dir: saved.path.clone(),
-            },
+            owns_workdir: saved.lease_fd.is_some(),
+            remains: saved.remains(),
         }
-    }
-}
-
-impl SessionRestore {
-    fn session_scope(&self) -> SessionScope {
-        let mut scope = self.scope.clone();
-        if scope.unit.is_empty() {
-            scope.unit.clone_from(&self.scope_unit);
-        }
-        scope.recover(self.sandbox_pid)
     }
 }
 
@@ -31924,6 +32111,351 @@ fn retain_descriptor(
     retained.push(copy);
     Ok(number)
 }
+impl SessionRestore {
+    fn session_scope(&self) -> SessionScope {
+        let mut scope = self.scope.clone();
+        if scope.unit.is_empty() {
+            scope.unit.clone_from(&self.scope_unit);
+        }
+        scope.recover(self.sandbox_pid)
+    }
+
+    /// What there is to end of the desktop, without asking anything in it.
+    fn remains(&self) -> DesktopRemains {
+        let process = |pid| SessionProcess { pid, status: None };
+        DesktopRemains {
+            scope: self.session_scope(),
+            sandbox_child: process(self.sandbox_pid),
+            sandbox_stdin: None,
+            service_proxy_children: self.proxies.iter().copied().map(process).collect(),
+            viewer_child: self.viewer.map(process),
+            cookie_roots: self.cookie_roots.clone(),
+            cookie_errors: self.cookie_errors.clone(),
+            overlay_work_paths: self.overlay_work_paths.clone(),
+            host_xdg_dir: self.path.clone(),
+        }
+    }
+}
+
+/// The descriptors a desktop needs open for as long as its programs live: the socket of
+/// its input devices' bus name, the sandbox's standard input and the devices themselves.
+struct SessionDescriptors {
+    proxy: std::os::fd::OwnedFd,
+    stdin: std::os::fd::OwnedFd,
+    mouse: std::os::fd::OwnedFd,
+    keyboard: std::os::fd::OwnedFd,
+}
+
+impl SessionDescriptors {
+    fn adopt(saved: &SessionRestore) -> std::io::Result<Self> {
+        Ok(Self {
+            proxy: adopt_descriptor(saved.proxy_fd)?,
+            stdin: adopt_descriptor(saved.stdin_fd)?,
+            mouse: adopt_descriptor(saved.mouse_fd)?,
+            keyboard: adopt_descriptor(saved.keyboard_fd)?,
+        })
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            proxy: self.proxy.try_clone()?,
+            stdin: self.stdin.try_clone()?,
+            mouse: self.mouse.try_clone()?,
+            keyboard: self.keyboard.try_clone()?,
+        })
+    }
+}
+
+/// How long the new image of a server that re-executed itself waits for the compositors
+/// of its desktops, all at once, before it serves without those that have not answered.
+const REATTACH_LIMIT: Duration = Duration::from_secs(10);
+/// The pause before another try, when a compositor answered with an error.
+const REATTACH_PAUSE: Duration = Duration::from_secs(1);
+/// What to do about a desktop this server still tries to reach.
+const UNREACHED_GUIDANCE: &str =
+    "The session comes back by itself when its compositor answers. session_stop ends it.";
+
+/// A desktop from before a re-execution whose compositor has not answered this image. Its
+/// programs may live, so everything they need stays open and nothing of it is removed.
+struct Unreached {
+    saved: SessionRestore,
+    descriptors: SessionDescriptors,
+    /// Waited for here alone: the exit of a process can be collected once.
+    sandbox: SessionProcess,
+    /// Goes on waiting for the compositor, and publishes the desktop once it answers.
+    waiting: tokio::task::AbortHandle,
+}
+
+impl Unreached {
+    /// How the desktop's sandbox ended, if it has.
+    fn ended(&mut self) -> Option<std::process::ExitStatus> {
+        self.sandbox.try_wait().unwrap_or_else(|error| {
+            eprintln!("session liveness: {}: {error}", self.saved.id);
+            None
+        })
+    }
+
+    /// The state another image needs to try again.
+    fn save(
+        &self,
+        workdir: &WorkdirOwnership,
+        retained: &mut Vec<std::os::fd::OwnedFd>,
+    ) -> std::io::Result<SessionRestore> {
+        let mut saved = self.saved.clone();
+        saved.proxy_fd = retain_descriptor(&self.descriptors.proxy, retained)?;
+        saved.stdin_fd = retain_descriptor(&self.descriptors.stdin, retained)?;
+        saved.mouse_fd = retain_descriptor(&self.descriptors.mouse, retained)?;
+        saved.keyboard_fd = retain_descriptor(&self.descriptors.keyboard, retained)?;
+        saved.lease_fd = workdir.saved_lease(retained)?;
+        Ok(saved)
+    }
+
+    /// Give the desktop up. Its compositor cannot be asked to close anything, so what is
+    /// left is to end its processes.
+    fn give_up(self) -> DesktopRemains {
+        self.waiting.abort();
+        let remains = DesktopRemains {
+            sandbox_child: self.sandbox,
+            sandbox_stdin: Some(self.descriptors.stdin),
+            ..self.saved.remains()
+        };
+        drop(SocketLinks(self.saved.socket_links));
+        remains
+    }
+}
+
+async fn connect_compositor(saved: &SessionRestore) -> anyhow::Result<(zbus::Connection, Eis)> {
+    let address = format!("unix:path={}", saved.path.join("bus").display());
+    let bus = zbus::connection::Builder::address(address.as_str())?
+        .build()
+        .await?;
+    let kwin = KWinEisProxy::builder(&bus)
+        .destination(saved.kwin_unique.as_str())?
+        .build()
+        .await?;
+    let (input, _) = kwin.connect_to_eis(EIS_CAPS_KBD_POINTER).await?;
+    let eis = tokio::task::spawn_blocking(move || Eis::from_fd(input.into())).await??;
+    Ok((bus, eis))
+}
+
+impl KwinMcp {
+    /// The handle of a desktop from before a re-execution, and the task that connects to
+    /// the desktop again and publishes it.
+    fn begin_reattach(
+        router: &SessionRouter,
+        saved: SessionRestore,
+    ) -> anyhow::Result<(Self, tokio::task::JoinHandle<()>)> {
+        let mut service = Self::new(router.display);
+        service.session_id = saved.id.clone();
+        service.clipboards = router.clipboards.clone();
+        service.input_log = Some(InputLog::open(
+            &saved.id,
+            saved.input_history.clone(),
+            saved.input_log_path.clone(),
+        )?);
+        service.path = saved.path.clone();
+        if saved.lease_fd.is_some() {
+            service.workdir.inherit_lease(&saved.path, saved.lease_fd)?;
+        }
+        let descriptors = SessionDescriptors::adopt(&saved)?;
+        let task = {
+            // Held over the start of the task, which takes this entry when it is done.
+            let mut unreached = service.unreached();
+            let task = tokio::spawn(
+                service
+                    .clone()
+                    .finish_reattach(saved.clone(), descriptors.try_clone()?),
+            );
+            *unreached = Some(Unreached {
+                sandbox: SessionProcess {
+                    pid: saved.sandbox_pid,
+                    status: None,
+                },
+                saved,
+                descriptors,
+                waiting: task.abort_handle(),
+            });
+            task
+        };
+        Ok((service, task))
+    }
+
+    async fn finish_reattach(self, saved: SessionRestore, descriptors: SessionDescriptors) {
+        let started = std::time::Instant::now();
+        let mut session = match self.reconnect(saved, descriptors).await {
+            Ok(session) => session,
+            Err(error) => {
+                self.note_unreached(
+                    &format!("could not be reached: {error:#}"),
+                    "This server does not try again. session_stop ends the session.",
+                );
+                return;
+            }
+        };
+        // A stop, an exit or another re-execution under way keeps the gate.
+        let _gate = self.start_gate.lock().await;
+        let mut desktop = self.session.write().await;
+        let Some(waited) = self.unreached().take() else {
+            return;
+        };
+        session.sandbox_child = waited.sandbox;
+        *desktop = Some(session);
+        self.clear_death();
+        eprintln!(
+            "reload: {} answered after {} ms",
+            self.session_id,
+            started.elapsed().as_millis()
+        );
+    }
+
+    /// List the desktop as unreachable, with `why`, unless it has been published.
+    fn note_unreached(&self, why: &str, guidance: &str) {
+        let unreached = self.unreached();
+        let Some(desktop) = unreached.as_ref() else {
+            return;
+        };
+        let summary = format!(
+            "after this server re-executed itself the desktop's compositor {why}. Nothing of the desktop was stopped or removed, and its programs may still run"
+        );
+        if self
+            .death_record()
+            .is_some_and(|noted| noted["exit_summary"] == summary)
+        {
+            return;
+        }
+        eprintln!("reload: {}: {summary}", self.session_id);
+        self.set_death(serde_json::json!({
+            "status": session_registry::STATUS_UNREACHABLE,
+            "session_status": session_registry::STATUS_UNREACHABLE,
+            "reason": "compositor_unreachable",
+            "exit_summary": summary,
+            "sandbox_pid": desktop.saved.sandbox_pid,
+            "workdir": desktop.saved.path,
+            "resume_guidance": guidance,
+        }));
+    }
+
+    /// The connection to the desktop's KWin and its input channel, however long KWin takes
+    /// to answer. An error is final: the sandbox has ended, or nobody waits any more.
+    async fn reach_compositor(
+        &self,
+        saved: &SessionRestore,
+    ) -> anyhow::Result<(zbus::Connection, Eis)> {
+        loop {
+            let error = match connect_compositor(saved).await {
+                Ok(reached) => return Ok(reached),
+                Err(error) => error,
+            };
+            if self
+                .unreached()
+                .as_mut()
+                .is_none_or(|desktop| desktop.ended().is_some())
+            {
+                return Err(error);
+            }
+            self.note_unreached(
+                &format!("answered with an error: {error:#}"),
+                UNREACHED_GUIDANCE,
+            );
+            tokio::time::sleep(REATTACH_PAUSE).await;
+        }
+    }
+
+    /// The desktop of `saved`, connected to its compositor and its buses again.
+    async fn reconnect(
+        &self,
+        saved: SessionRestore,
+        descriptors: SessionDescriptors,
+    ) -> anyhow::Result<Session> {
+        let scope = saved.session_scope();
+        // Preserve the input-device bus identity so KWin's queued name does
+        // not replace the session's existing proxy during re-execution.
+        let socket = std::os::unix::net::UnixStream::from(descriptors.proxy.try_clone()?);
+        socket.set_nonblocking(true)?;
+        let socket = tokio::net::UnixStream::from_std(socket)?;
+        let proxy_conn =
+            zbus::connection::Builder::authenticated_socket(socket, saved.proxy_guid.as_str())?
+                .p2p()
+                .unique_name(saved.proxy_name.as_str())?
+                .build()
+                .await?;
+        input_bridge::register_devices(
+            &proxy_conn,
+            vec![
+                input_bridge::InputDevice::new_pointer(saved.mouse_sysname.clone()),
+                input_bridge::InputDevice::new_keyboard(saved.kbd_sysname.clone()),
+            ],
+        )
+        .await?;
+        portal_eis::register(&proxy_conn, &saved.kwin_unique).await?;
+        let (kwin_conn, mut eis) = self.reach_compositor(&saved).await?;
+        eis.audit = self.input_log.clone();
+        let wallet = match saved.wallet {
+            Some(state) => {
+                let address = format!("unix:path={}", saved.path.join("kwallet_bus").display());
+                Some(wallet_mediator::WalletMediator::start_state(&address, state).await?)
+            }
+            None => None,
+        };
+        let secrets = match saved.secrets {
+            Some(store) => {
+                let address = format!("unix:path={}", saved.path.join("kwallet_bus").display());
+                Some(secret_service::SecretService::start(&address, store).await?)
+            }
+            None => None,
+        };
+        Ok(Session {
+            host_write_paths: saved.host_write_paths,
+            scope,
+            kwin_conn,
+            _proxy_conn: proxy_conn,
+            _proxy_socket: descriptors.proxy,
+            kwin_unique_name: saved.kwin_unique,
+            service_bus_address: saved.service_bus,
+            atspi_bus_address: saved.atspi_bus,
+            eis,
+            sandbox_child: SessionProcess {
+                pid: saved.sandbox_pid,
+                status: None,
+            },
+            sandbox_stdin: descriptors.stdin,
+            host_xdg_dir: saved.path,
+            _uinput_mouse: descriptors.mouse,
+            _uinput_keyboard: descriptors.keyboard,
+            mouse_sysname: saved.mouse_sysname,
+            kbd_sysname: saved.kbd_sysname,
+            // The browser keeps its port; the next CDP call connects again (#957).
+            cdp: Arc::new(CdpSlot::new(saved.cdp_port)),
+            cdp_forward_port: saved.cdp_port,
+            service_proxy_children: saved
+                .proxies
+                .into_iter()
+                .map(|pid| SessionProcess { pid, status: None })
+                .collect(),
+            viewer_child: saved.viewer.map(|pid| SessionProcess { pid, status: None }),
+            viewer_unavailable: None,
+            overlay_work_paths: saved.overlay_work_paths,
+            cookie_roots: saved.cookie_roots,
+            cookie_errors: saved.cookie_errors,
+            oversized_read_only_files: saved.oversized_files,
+            _socket_links: SocketLinks(saved.socket_links),
+            screen_width: saved.width,
+            screen_height: saved.height,
+            last_activity: std::time::Instant::now()
+                .checked_sub(Duration::from_millis(saved.idle_millis))
+                .unwrap_or_else(std::time::Instant::now),
+            last_input: saved.input_millis.and_then(|millis| {
+                std::time::Instant::now().checked_sub(Duration::from_millis(millis))
+            }),
+            wallet,
+            secrets,
+            wallet_note: saved.wallet_note,
+            host_browser_profile: saved.host_browser_profile,
+            fuse_enabled: saved.fuse_enabled,
+        })
+    }
+}
+
 fn adopt_descriptor(number: i32) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{BorrowedFd, FromRawFd};
     if number <= 2 {
@@ -31971,8 +32503,8 @@ fn restore_state() -> anyhow::Result<Option<ServerRestore>> {
     Ok(Some(state))
 }
 impl SessionRouter {
-    /// Stops those of `desktops` that [`Self::reattach`] did not take over, because it
-    /// failed or this server was told to end meanwhile.
+    /// Stops those of `desktops` that are not among this server's sessions, because
+    /// [`Self::reattach`] failed or was cut off before it had entered them.
     async fn stop_left(&self, desktops: Vec<LeftDesktop>) {
         let taken = self.entries().unwrap_or_default();
         let left = desktops
@@ -31982,20 +32514,18 @@ impl SessionRouter {
             eprintln!("reload: stopping {}, which was not taken over", desktop.id);
             let mut service = KwinMcp::new(self.display);
             service.session_id = desktop.id;
-            service.path = desktop.remains.host_xdg_dir.clone();
-            if desktop.lease_fd.is_some()
-                && let Err(error) = service
-                    .workdir
-                    .inherit_lease(&service.path, desktop.lease_fd)
-            {
-                eprintln!("reload: {}: workdir lease: {error}", service.session_id);
-            }
-            let remains = desktop.remains;
+            let workdir = desktop.remains.host_xdg_dir.clone();
+            service.path = workdir.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                clear_remains(remains, &StopProgress::default())
+                clear_remains(desktop.remains, &StopProgress::default());
+                // Not with the lease of the reload state: what failed can have closed it.
+                if desktop.owns_workdir
+                    && let Err(error) = remove_session_workdir(&workdir)
+                {
+                    eprintln!("reload: retained {}: {error}", workdir.display());
+                }
             })
             .await;
-            drop(service.workdir.remove());
             service.record_lifecycle(
                 SESSION_LIFECYCLE_STATE_SHUTDOWN_FINISHED,
                 SESSION_LIFECYCLE_REASON_SERVER_SHUTDOWN,
@@ -32005,6 +32535,15 @@ impl SessionRouter {
         .await;
     }
     async fn reattach(&self, state: ServerRestore) -> anyhow::Result<Vec<u8>> {
+        // Before anything asks a desktop: a frozen compositor does not answer, and the
+        // image before this one can be one that did not resume its idle desktops.
+        for saved in &state.sessions {
+            if let Some(directory) =
+                session_scope_cgroup_directory(saved.sandbox_pid, &saved.session_scope().unit)
+            {
+                memory_pressure::thaw(&directory);
+            }
+        }
         self.next
             .store(state.next, std::sync::atomic::Ordering::Relaxed);
         NEXT_BROWSER_LAUNCH.store(state.next_launch, std::sync::atomic::Ordering::Relaxed);
@@ -32021,119 +32560,28 @@ impl SessionRouter {
                     clipboard.primary,
                 )?;
         }
+        let mut waiting = Vec::new();
         for saved in state.sessions {
-            let scope = saved.session_scope();
-            let mut service = KwinMcp::new(self.display);
-            service.session_id = saved.id.clone();
-            service.clipboards = self.clipboards.clone();
-            service.input_log = Some(InputLog::open(
-                &saved.id,
-                saved.input_history,
-                saved.input_log_path,
-            )?);
-            service.path = saved.path.clone();
-            // Preserve the input-device bus identity so KWin's queued name does
-            // not replace the session's existing proxy during re-execution.
-            let proxy_socket = adopt_descriptor(saved.proxy_fd)?;
-            let socket = std::os::unix::net::UnixStream::from(proxy_socket.try_clone()?);
-            socket.set_nonblocking(true)?;
-            let socket = tokio::net::UnixStream::from_std(socket)?;
-            let proxy_conn =
-                zbus::connection::Builder::authenticated_socket(socket, saved.proxy_guid.as_str())?
-                    .p2p()
-                    .unique_name(saved.proxy_name.as_str())?
-                    .build()
-                    .await?;
-            input_bridge::register_devices(
-                &proxy_conn,
-                vec![
-                    input_bridge::InputDevice::new_pointer(saved.mouse_sysname.clone()),
-                    input_bridge::InputDevice::new_keyboard(saved.kbd_sysname.clone()),
-                ],
-            )
-            .await?;
-            let address = format!("unix:path={}", saved.path.join("bus").display());
-            let kwin_conn = zbus::connection::Builder::address(address.as_str())?
-                .build()
-                .await?;
-            portal_eis::register(&proxy_conn, &saved.kwin_unique).await?;
-            let eis_proxy = KWinEisProxy::builder(&kwin_conn)
-                .destination(saved.kwin_unique.as_str())?
-                .build()
-                .await?;
-            let (fd, _) = eis_proxy.connect_to_eis(EIS_CAPS_KBD_POINTER).await?;
-            let mut eis = tokio::task::spawn_blocking(move || Eis::from_fd(fd.into())).await??;
-            eis.audit = service.input_log.clone();
-            let wallet = match saved.wallet {
-                Some(state) => {
-                    let address = format!("unix:path={}", saved.path.join("kwallet_bus").display());
-                    Some(wallet_mediator::WalletMediator::start_state(&address, state).await?)
-                }
-                None => None,
-            };
-            let secrets = match saved.secrets {
-                Some(store) => {
-                    let address = format!("unix:path={}", saved.path.join("kwallet_bus").display());
-                    Some(secret_service::SecretService::start(&address, store).await?)
-                }
-                None => None,
-            };
-            if saved.lease_fd.is_some() {
-                service.workdir.inherit_lease(&saved.path, saved.lease_fd)?;
-            }
-            *service.session.write().await = Some(Session {
-                host_write_paths: saved.host_write_paths,
-                scope,
-                kwin_conn,
-                _proxy_conn: proxy_conn,
-                _proxy_socket: proxy_socket,
-                kwin_unique_name: saved.kwin_unique,
-                service_bus_address: saved.service_bus,
-                atspi_bus_address: saved.atspi_bus,
-                eis,
-                sandbox_child: SessionProcess {
-                    pid: saved.sandbox_pid,
-                    status: None,
-                },
-                sandbox_stdin: adopt_descriptor(saved.stdin_fd)?,
-                host_xdg_dir: saved.path,
-                _uinput_mouse: adopt_descriptor(saved.mouse_fd)?,
-                _uinput_keyboard: adopt_descriptor(saved.keyboard_fd)?,
-                mouse_sysname: saved.mouse_sysname,
-                kbd_sysname: saved.kbd_sysname,
-                // The browser keeps its port; the next CDP call connects again (#957).
-                cdp: Arc::new(CdpSlot::new(saved.cdp_port)),
-                cdp_forward_port: saved.cdp_port,
-                service_proxy_children: saved
-                    .proxies
-                    .into_iter()
-                    .map(|pid| SessionProcess { pid, status: None })
-                    .collect(),
-                viewer_child: saved.viewer.map(|pid| SessionProcess { pid, status: None }),
-                viewer_unavailable: None,
-                overlay_work_paths: saved.overlay_work_paths,
-                cookie_roots: saved.cookie_roots,
-                cookie_errors: saved.cookie_errors,
-                oversized_read_only_files: saved.oversized_files,
-                _socket_links: SocketLinks(saved.socket_links),
-                screen_width: saved.width,
-                screen_height: saved.height,
-                last_activity: std::time::Instant::now()
-                    .checked_sub(Duration::from_millis(saved.idle_millis))
-                    .unwrap_or_else(std::time::Instant::now),
-                last_input: saved.input_millis.and_then(|millis| {
-                    std::time::Instant::now().checked_sub(Duration::from_millis(millis))
-                }),
-                wallet,
-                secrets,
-                wallet_note: saved.wallet_note,
-                host_browser_profile: saved.host_browser_profile,
-                fuse_enabled: saved.fuse_enabled,
-            });
+            let id = saved.id.clone();
+            let (service, task) = KwinMcp::begin_reattach(self, saved)?;
             self.sessions
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session map lock poisoned"))?
-                .insert(saved.id, service);
+                .insert(id, service.clone());
+            waiting.push((service, task));
+        }
+        let limit = tokio::time::Instant::now() + REATTACH_LIMIT;
+        let mut unreached = 0;
+        for (service, task) in waiting {
+            // The task goes on when the limit ends the wait for it.
+            let _ = tokio::time::timeout_at(limit, task).await;
+            if service.death_record().is_none() {
+                service.note_unreached(
+                    &format!("did not answer within {} s", REATTACH_LIMIT.as_secs()),
+                    UNREACHED_GUIDANCE,
+                );
+            }
+            unreached += usize::from(service.unreached().is_some());
         }
         for (id, path, lease) in state.cleanup {
             let mut service = KwinMcp::new(self.display);
@@ -32163,7 +32611,7 @@ impl SessionRouter {
         }
         eprintln!(
             "reload: reattached {} sessions in PID {}",
-            self.entries()?.len(),
+            self.entries()?.len() - unreached,
             std::process::id()
         );
         Ok(state.input)
@@ -32188,8 +32636,17 @@ impl SessionRouter {
         let mut cleanup = Vec::new();
         let mut deaths = Vec::new();
         let mut gates = Vec::new();
+        let mut calls = Vec::new();
         for (id, service) in self.entries()? {
             gates.push(service.start_gate.clone().lock_owned().await);
+            // The next image talks to each compositor, and a frozen one does not answer.
+            // As during a tool call, the memory saver freezes none while these are held.
+            calls.push(service.saver.call());
+            service.wake("a re-execution").await;
+            if let Some(desktop) = service.unreached().as_ref() {
+                saved.push(desktop.save(&service.workdir, &mut retained)?);
+                continue;
+            }
             if let Some(death) = service.death_record() {
                 deaths.push((id.clone(), death));
             }
@@ -35271,6 +35728,21 @@ mod startup_report_tests {
             text.contains("several windows") && text.contains("caption"),
             "{text}"
         );
+        // With CDP the same button is listed from the page DOM too (#1084). Only
+        // one that accessibility lacks is known from there alone.
+        let (cause, text) = explain(None, false, &[dom.clone(), twin.clone()], &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(!text.contains("page DOM"), "{text}");
+        let only_dom = element(
+            "button",
+            "Wallet settings",
+            serde_json::json!({"backend":"cdp"}),
+        );
+        let (_, text) = explain(None, false, &[dom, twin, only_dom], &[], &[]);
+        assert!(
+            text.contains("button 'Wallet settings': known only from the page DOM"),
+            "{text}"
+        );
         // A search cut short is said, not reported as no match.
         let cut = ["AT-SPI search reached its 5-second limit".to_owned()];
         let (cause, text) = explain(None, false, &[], &[], &cut);
@@ -36998,10 +37470,14 @@ mod browser_substitute_tests {
 
         /// Runs `name` through the wrapper as launch_app does.
         fn run(&self, name: &str) -> std::io::Result<Ran> {
+            self.run_with(name, &["about:blank"])
+        }
+
+        fn run_with(&self, name: &str, arguments: &[&str]) -> std::io::Result<Ran> {
             let marker = self.root.join("browser-launch-0");
             let mut command = std::process::Command::new(self.bin.join(name));
             command
-                .arg("about:blank")
+                .args(arguments)
                 .env(
                     "PATH",
                     format!("{}:{}", self.bin.display(), self.stubs.display()),
@@ -37030,6 +37506,33 @@ mod browser_substitute_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// #1085: the notice of an old Chrome takes the keyboard. Chrome reads the last
+    /// --disable-features alone, so the caller's has to switch it off as well.
+    #[test]
+    fn the_update_notice_stays_off_beside_the_callers_own_features() -> std::io::Result<()> {
+        let machine = Machine::with("notice", &["google-chrome-stable"])?;
+        let last = |ran: &Ran| {
+            ran.argv
+                .iter()
+                .rev()
+                .find_map(|argument| argument.strip_prefix("--disable-features="))
+                .map(|features| features.split(',').map(str::to_owned).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let ours = last(&machine.run("google-chrome-stable")?);
+        assert!(
+            ours.contains(&"OutdatedBuildDetector".to_owned()),
+            "{ours:?}"
+        );
+        let ran = machine.run_with(
+            "google-chrome-stable",
+            &["--disable-features=Translate,Vulkan", "about:blank"],
+        )?;
+        assert_eq!(last(&ran), ["Translate", "Vulkan", "OutdatedBuildDetector"]);
+        assert!(ran.has("about:blank"));
+        Ok(())
     }
 
     /// The --listen host of the issue: Chromium alone, for a caller whose
