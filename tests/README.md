@@ -594,6 +594,10 @@ running the old build.
   counters keeps up with `frames`, counted as `presented_unshown`), return to
   the compositor's redraws when it is shown again, and close when its stream
   ends while it is minimized.
+- `a_window_that_waited_for_its_first_picture_is_drawn_when_the_compositor_asks`:
+  the frame sender is stopped until the window has waited 300 ms for its first
+  picture. The viewer must not take that time for a compositor that asks for
+  nothing: `presented_unshown` stays 0, for five viewers one after another.
 - `the_local_viewer_keeps_showing_a_changing_session`: the local viewer, which
   shares the window code, shows different pictures over time.
 - `the_remote_viewer_bridges_the_callers_clipboard_and_gives_the_agent_its_selection_back`
