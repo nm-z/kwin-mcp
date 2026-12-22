@@ -1675,7 +1675,8 @@ not a count of unique physical widgets.
 
 Use a match's `bounds` with `mouse_click` only when `mouse_coordinates_usable` is
 true. Native coordinates are normalized against the accessibility provider's own
-frame origin once the frame is paired with a KWin window of matching dimensions.
+frame origin once the frame is paired with a KWin window of matching dimensions,
+with or without the shadow that Chrome draws around a window that is not maximized.
 This also handles Qt/Wayland providers that report a local origin for AT-SPI Screen
 extents. A frame is paired with the one window whose caption is its name. A frame
 named unlike its window (Chrome's profile picker is "Who's using Chrome?" in a
