@@ -29,3 +29,14 @@ programs:
 check:
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets
+
+# The case that counts paste dialogs (#1111), and nothing else.
+.PHONY: count
+count:
+	cargo test --locked --no-run --test paste_dialog_count_e2e --message-format=json-render-diagnostics > /build/built.json
+	mkdir -p $(to)/tests $(to)/target/debug $(to)/target/tmp $(to)/source
+	jq -r 'select(.reason == "compiler-artifact" and .executable != null) | [.executable, (if .target.kind == ["test"] then "tests/" else "target/debug/" end) + .target.name] | @tsv' /build/built.json \
+		| while read -r program name; do cp "$$program" "$(to)/$$name"; done
+	git archive HEAD | tar -x -C $(to)/source
+	$(to)/tests/paste_dialog_count_e2e --list --format terse --include-ignored | sed -n 's/^\(.*\): test$$/paste_dialog_count_e2e::\1/p' > /build/cases
+	cat /build/cases
