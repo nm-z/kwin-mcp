@@ -86,6 +86,39 @@ fn role_names(role: &str) -> impl Iterator<Item = &str> {
     }))
 }
 
+/// More names for one control, in the same order. They pair what both sources found, and
+/// do not widen a caller's `role` filter. The page calls an input of any other type a
+/// textbox. The pairs are those that Chrome 152 gave for a page with every common role.
+const KIND_PAIRS: [(&str, &str); 16] = [
+    ("button", "button"),
+    ("link", "link"),
+    ("slider", "slider"),
+    ("toggle button", "switch"),
+    ("page tab", "tab"),
+    ("check menu item", "menuitemcheckbox"),
+    ("radio menu item", "menuitemradio"),
+    ("spin button", "spinbutton"),
+    ("entry", "searchbox"),
+    ("list box", "combobox"),
+    ("list box", "listbox"),
+    ("button", "textbox"),
+    ("spin button", "textbox"),
+    ("date editor", "textbox"),
+    ("slider", "textbox"),
+    ("section", "textbox"),
+];
+
+/// Whether an element that the page calls `page` and accessibility calls `native` can be
+/// one and the same. Of a control both sources name the kind; what is none in the one,
+/// such as a `div` around a button, is none in the other.
+pub fn same_kind(page: &str, native: &str) -> bool {
+    let (page, native) = (text_key(page), text_key(native));
+    let pairs = || ROLE_PAIRS.iter().chain(&KIND_PAIRS);
+    pairs().any(|pair| *pair == (native.as_str(), page.as_str()))
+        || pairs().all(|(_, control)| *control != page)
+            && pairs().all(|(control, _)| *control == "section" || *control != native)
+}
+
 /// Roles of words shown on the screen. A caller asks for them as `text` (#882);
 /// AT-SPI's own `text` role is an editable area.
 const SHOWN_TEXT_ROLES: [&str; 5] = ["static", "label", "paragraph", "heading", "caption"];
@@ -167,7 +200,7 @@ impl SeenNames {
 
 #[cfg(test)]
 mod tests {
-    use super::{NAME_MEMORY, SeenNames, query_matches, role_matches, text_key};
+    use super::{NAME_MEMORY, SeenNames, query_matches, role_matches, same_kind, text_key};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -199,6 +232,41 @@ mod tests {
         assert!(role_matches(Some("checkbox"), "check box"));
         assert!(!role_matches(Some("push button"), "toggle button"));
         assert!(!role_matches(Some("link"), "entry"));
+    }
+
+    #[test]
+    fn one_control_has_one_kind_in_both_vocabularies() {
+        for (page, native) in [
+            ("button", "button"),
+            ("button", "push button"),
+            ("link", "link"),
+            ("checkbox", "check box"),
+            ("switch", "toggle button"),
+            ("tab", "page tab"),
+            ("textbox", "entry"),
+            ("textbox", "password text"),
+            ("textbox", "date editor"),
+            ("combobox", "combo box"),
+            ("listbox", "list box"),
+            // Neither is a control.
+            ("group", "panel"),
+            ("div", "section"),
+            ("option", "section"),
+            ("heading", "heading"),
+        ] {
+            assert!(same_kind(page, native), "{page} is {native}");
+        }
+        for (page, native) in [
+            // Around a button of the same size.
+            ("div", "button"),
+            ("group", "push button"),
+            ("link", "button"),
+            ("button", "section"),
+            ("button", "static"),
+            ("checkbox", "radio button"),
+        ] {
+            assert!(!same_kind(page, native), "{page} is not {native}");
+        }
     }
 
     #[test]

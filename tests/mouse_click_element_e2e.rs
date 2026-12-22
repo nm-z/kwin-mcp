@@ -23,6 +23,8 @@
 //!   an_entry_of_chromes_menu_is_clicked_by_name   (#1131) refused as covered by the menu
 //!   a_button_of_a_window_on_half_the_screen_is_clicked_by_name   (#1132) Chrome counts
 //!       the shadow of a window that is not maximized
+//!   each_control_of_a_page_is_listed_once_and_clicked_at_its_bounds   (#NUMBER) the page's
+//!       own search and accessibility both find it
 //!
 //! Run an ignored case with `systemd-run --user --wait --pipe --collect env
 //! KWIN_MCP_E2E_SERVER=<binary> <test exe> --ignored --test-threads=1 NAME`; without
@@ -661,6 +663,97 @@ fn a_button_of_a_window_on_half_the_screen_is_clicked_by_name() {
     assert!(menu["error"].is_null(), "{menu}");
     assert!(entry["error"].is_null(), "{entry}");
     assert!(second.is_some(), "no second window after {entry}");
+}
+
+/// With CDP the page's own search and accessibility both find each control. Two equal
+/// buttons, a link and a button far down stand once each, at 150 % zoom and scrolled, and
+/// the page says what a click at the center of their bounds has hit.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn each_control_of_a_page_is_listed_once_and_clicked_at_its_bounds() {
+    let mut desk = Desk::start("once", |_| {});
+    let page = desk.page(
+        "once.html",
+        "<html><head><title>once-start</title></head><body style=\"margin:20px;height:2500px\">\
+         <button onclick=\"document.title='hit-left'\">Item delete</button>\
+         <button onclick=\"document.title='hit-right'\">Item delete</button> \
+         <a href=\"#\" onclick=\"document.title='hit-link';return false\">Item more</a>\
+         <button style=\"position:absolute;left:40px;top:2400px\" \
+         onclick=\"document.title='hit-below'\">Item below</button></body></html>",
+    );
+    desk.launch(&format!("google-chrome-stable {page}"));
+    let items = |desk: &mut Desk| {
+        desk.tool(
+            "find_ui_elements",
+            json!({"query":"Item", "timeout_seconds":20}),
+        )["result"]["structuredContent"]
+            .clone()
+    };
+    // Only the page's own search knows the page's address.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let found = items(&mut desk);
+        let asked = found["surfaces"]
+            .as_array()
+            .is_some_and(|surfaces| surfaces.iter().any(|surface| surface["url"].is_string()));
+        if asked {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no answer of the page: {found}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    for _ in 0..3 {
+        desk.tool("keyboard_key", json!({"key":"ctrl+equal"}));
+    }
+    let middle = |bounds: &Value, start: &str, length: &str| -> i64 {
+        let center = bounds[start].as_f64().unwrap_or_default()
+            + bounds[length].as_f64().unwrap_or_default() / 2.0;
+        format!("{center:.0}").parse().unwrap_or_default()
+    };
+    for (scrolled, hits) in [
+        (false, ["hit-left", "hit-right", "hit-link"].as_slice()),
+        (true, ["hit-below"].as_slice()),
+    ] {
+        if scrolled {
+            desk.tool("keyboard_key", json!({"key":"End"}));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        desk.evidence(if scrolled {
+            "once-scrolled"
+        } else {
+            "once-zoomed"
+        });
+        let found = items(&mut desk);
+        let elements = found["elements"].as_array().cloned().unwrap_or_default();
+        let names: Vec<&str> = elements
+            .iter()
+            .filter_map(|element| element["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Item delete", "Item delete", "Item more", "Item below"],
+            "{found}"
+        );
+        assert_eq!(found["matches"], 4, "{found}");
+        let shown: Vec<&Value> = elements
+            .iter()
+            .filter(|element| element["visible"] != json!(false))
+            .collect();
+        assert_eq!(shown.len(), hits.len(), "{found}");
+        for (element, hit) in shown.into_iter().zip(hits) {
+            assert_eq!(element["mouse_coordinates_usable"], true, "{element}");
+            let bounds = &element["bounds"];
+            desk.tool(
+                "mouse_click",
+                json!({"x":middle(bounds, "x", "w"), "y":middle(bounds, "y", "h")}),
+            );
+            assert!(
+                desk.window_titled(hit, 5).is_some(),
+                "a click on {element} did not give {hit}, but {}",
+                desk.title()
+            );
+        }
+    }
 }
 
 /// A page that asks for a sign-in and the provider it asks (FedCM), on one port of the

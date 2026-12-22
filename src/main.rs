@@ -16870,6 +16870,97 @@ const FIND_UI_MAX_MATCHES: usize = 200;
 const FIND_UI_MAX_NODES: usize = 100_000;
 const FIND_UI_MAX_PAGES: usize = 10;
 
+/// A web page as accessibility has it: the frame it is in, by its bus name and path, its
+/// title and the bounds of what is shown of it.
+struct ShownPage {
+    bus: String,
+    frame: String,
+    title: String,
+    bounds: drawn_frame::Bounds,
+}
+
+impl ShownPage {
+    /// Whether `native`, a match from accessibility, is the control of this page that the
+    /// page's own search found as `copy`: of the same kind and name, at the same place.
+    /// The page measures in CSS pixels from its own corner. In Chrome 152 the two places
+    /// differed by 1.52 pixels at most, also in a scrolled page and at 150 % zoom. The
+    /// page's name can be the start of the other: `find_ui_dom.js` cuts a long one, and
+    /// accessibility adds "No file chosen" to that of a file input.
+    fn has_both(&self, copy: &serde_json::Value, native: &serde_json::Value) -> bool {
+        let number = |value: &serde_json::Value| value.as_f64().unwrap_or(f64::NAN);
+        let scale = number(&copy["surface"]["viewport"]["device_pixel_ratio"]);
+        let near = |key: &str, start: i32| {
+            let expected = f64::from(start) + number(&copy["bounds"][key]) * scale;
+            (number(&native["raw_atspi_bounds"][key]) - expected).abs() <= 2.0
+        };
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+        let start = find_ui_search_text(&text(&copy["name"]));
+        native["surface"]["bus"] == self.bus.as_str()
+            && native["surface"]["frame_path"] == self.frame.as_str()
+            && find_ui_search_text(&text(&copy["surface"]["title"])) == self.title
+            && ui_names::same_kind(&text(&copy["role"]), &text(&native["role"]))
+            && near("x", self.bounds.0)
+            && near("y", self.bounds.1)
+            && near("w", 0)
+            && near("h", 0)
+            && find_ui_search_text(&text(&native["name"])).starts_with(&start)
+    }
+}
+
+/// One entry for each control. A control of a shown page is found by the page's own
+/// search and by accessibility, and one entry is paired with one. The entry from
+/// accessibility stays, whose bounds can be clicked, and takes what only the page knew.
+/// What one of the two alone reports, such as the controls of a page behind another tab,
+/// keeps its entry.
+fn one_entry_each(
+    copies: Vec<serde_json::Value>,
+    mut natives: Vec<serde_json::Value>,
+    pages: &[ShownPage],
+) -> Vec<serde_json::Value> {
+    let mut entries = Vec::new();
+    let mut paired = vec![false; natives.len()];
+    for copy in copies {
+        let same = natives
+            .iter_mut()
+            .zip(&mut paired)
+            .find(|(native, paired)| {
+                !**paired && pages.iter().any(|page| page.has_both(&copy, native))
+            });
+        if let Some((native, paired)) = same {
+            *paired = true;
+            add_page_knowledge(native, &copy);
+        } else {
+            entries.push(copy);
+        }
+    }
+    entries.append(&mut natives);
+    entries
+}
+
+/// Adds to a control's entry from accessibility what the page's own `copy` of it says
+/// beyond that: the address of the page, a link's target, that the control is disabled or
+/// that nothing of it is seen, whether a click at its center reaches it, and else what
+/// lies over it.
+fn add_page_knowledge(native: &mut serde_json::Value, copy: &serde_json::Value) {
+    native["surface"]["url"] = copy["surface"]["url"].clone();
+    if native["href"].is_null() && !copy["href"].is_null() {
+        native["href"] = copy["href"].clone();
+    }
+    if copy["enabled"] == false {
+        native["enabled"] = serde_json::json!(false);
+    }
+    // Not `visible`: a check box can be transparent over its drawn one, and is clicked.
+    if copy["visible"] == false && native["visible"] != false {
+        native["visible_in_page"] = serde_json::json!(false);
+    }
+    if copy["occluded"] == true {
+        native["covered_in_page"] = copy["center_hit_target"].clone();
+    }
+    if copy["clickable"] == true && native["clickable"].is_null() {
+        native["clickable"] = serde_json::json!(true);
+    }
+}
+
 fn find_ui_search_text(text: &str) -> String {
     ui_names::text_key(text)
 }
@@ -17340,6 +17431,18 @@ fn find_elements_text(elements: &[serde_json::Value], surfaces: &[serde_json::Va
                 line.push('\t');
                 line.push_str(note);
             }
+        }
+        if let Some(over) = element["covered_in_page"].as_object() {
+            let part = |key: &str| {
+                over.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+            };
+            line.push_str(&format!(
+                "\tcovered in the page by {} '{}'",
+                part("role"),
+                tree_field(part("name"))
+            ));
         }
         if let Some(index) = element["surface"].as_u64() {
             line.push_str(&format!("\tsurface={index}"));
@@ -21968,7 +22071,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "find_ui_elements",
-        description = "Find widgets by case-insensitive name/role text with whitespace collapsed. role filters semantic roles (button includes push button); visible_only removes reported hidden/offscreen matches. Returns at most limit (default 50) elements; matches counts all and more says how many were left out. Each element has backend, role, name, bounds, a link's absolute URL as href, the text of an entry or spin button as value (never a password), and the index of its surface (application/frame or page, listed once in surfaces); window_id, states, and visible/enabled/occluded appear only when they differ from the usual case. compact=true returns role, name, bounds and mouse_coordinates_usable only; exact=true matches the whole name or role, whole_word=true whole words only ('Start' skips 'StartFraction'); with a role, either also matches a control by a label inside it (matched_label). A non-control match inside an already matched element is counted in that element's children_matched instead of listed again; controls are always listed. visible_only is off by default so matches far down a long page are still found. Only bounds with mouse_coordinates_usable=true use the active-window pixel frame accepted by mouse_click. CDP bounds are CSS viewport pixels, not browser-window pixels. Names compare with typographic punctuation folded ('…' is '...'); a role matches in its AT-SPI or page spelling (entry is textbox) and may lead the query as accessibility_tree prints it ('entry Ask anything'). An element the page renamed after a tree or search reported it is still matched by that name, and carries it as earlier_name beside its current name. A visible match may not be clickable: native visibility and KWin geometry do not exclude an in-app overlay. Re-query after scrolling, navigation or switching windows; inspect screenshot for unknown or obscured matches.",
+        description = "Find widgets by case-insensitive name/role text with whitespace collapsed. role filters semantic roles (button includes push button); visible_only removes reported hidden/offscreen matches. Returns at most limit (default 50) elements; matches counts all and more says how many were left out. Each element has backend, role, name, bounds, a link's absolute URL as href, the text of an entry or spin button as value (never a password), and the index of its surface (application/frame or page, listed once in surfaces); window_id, states, and visible/enabled/occluded appear only when they differ from the usual case. compact=true returns role, name, bounds and mouse_coordinates_usable only; exact=true matches the whole name or role, whole_word=true whole words only ('Start' skips 'StartFraction'); with a role, either also matches a control by a label inside it (matched_label). A non-control match inside an already matched element is counted in that element's children_matched instead of listed again; controls are always listed. visible_only is off by default so matches far down a long page are still found. Only bounds with mouse_coordinates_usable=true use the active-window pixel frame accepted by mouse_click. A page's control is listed once; covered_in_page names what lies over it. Bounds of backend cdp, known from the page alone, are CSS viewport pixels. Names compare with typographic punctuation folded ('…' is '...'); a role matches in its AT-SPI or page spelling (entry is textbox) and may lead the query as accessibility_tree prints it ('entry Ask anything'). An element the page renamed after a tree or search reported it is still matched by that name, and carries it as earlier_name beside its current name. A visible match may not be clickable: native visibility and KWin geometry do not exclude an in-app overlay. Re-query after scrolling, navigation or switching windows; inspect screenshot for unknown or obscured matches.",
         annotations(read_only_hint = true)
     )]
     async fn find_ui_elements(
@@ -21999,7 +22102,9 @@ impl KwinMcp {
         let query = find_ui_search_text(&params.query);
         let visible_only = params.visible_only.unwrap_or(false);
         let match_mode = FindMatch::from_params(params.exact, params.whole_word);
+        let mut copies: Vec<serde_json::Value> = Vec::new();
         let mut elements: Vec<serde_json::Value> = Vec::new();
+        let mut shown_pages: Vec<ShownPage> = Vec::new();
         let mut errors = Vec::new();
         let windows = match window_snapshots(
             &self.kwin_conn().await?,
@@ -22041,7 +22146,7 @@ impl KwinMcp {
                     let snapshot: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
                     if snapshot["truncated"] == true { errors.push(format!("CDP DOM element limit reached on {url}")); }
                     for element in snapshot["elements"].as_array().into_iter().flatten() {
-                        if elements.len() >= FIND_UI_MAX_MATCHES { return Err("match limit reached".to_owned()); }
+                        if copies.len() >= FIND_UI_MAX_MATCHES { return Err("match limit reached".to_owned()); }
                         let name = element["name"].as_str().unwrap_or_default();
                         let role = element["role"].as_str().unwrap_or_default();
                         if !ui_names::query_matches(&|text: &str| match_mode.matches(text, &query), name, role)
@@ -22056,7 +22161,7 @@ impl KwinMcp {
                         matched["mouse_coordinates_usable"] = serde_json::json!(false);
                         matched["window"] = serde_json::Value::Null;
                         matched["window_association"] = serde_json::json!("unverified_cdp_target");
-                        elements.push(matched);
+                        copies.push(matched);
                     }
                 }
                 if pages.len() > FIND_UI_MAX_PAGES { return Err("page limit reached".to_owned()); }
@@ -22224,6 +22329,14 @@ impl KwinMcp {
                         }
                         let Ok(acc) = obj.as_accessible_proxy(&bus).await else { continue; };
                         let Ok(node) = atspi_node(&acc).await else { continue; };
+                        if node.role == "document web" {
+                            shown_pages.push(ShownPage {
+                                bus: bus_name.clone(),
+                                frame: frame_path.clone(),
+                                title: find_ui_search_text(&node.name),
+                                bounds: node.bounds,
+                            });
+                        }
                         let mut descendant_of = matched_ancestor;
                         let mut owned_by = owner;
                         let object = format!("{}{}", acc.inner().destination(), acc.inner().path());
@@ -22307,6 +22420,7 @@ impl KwinMcp {
             Ok(Err(error)) => errors.push(format!("AT-SPI search incomplete: {error}")),
             Err(_) => errors.push(format!("AT-SPI search reached its {}-second limit; already collected matches are retained; pass timeout_seconds (up to {ACCESSIBILITY_TREE_TIMEOUT_MAX_SECONDS}) for a larger page", search_timeout.as_secs())),
         }
+        let mut elements = one_entry_each(copies, elements, &shown_pages);
         let found = elements.len();
         let limit = params
             .limit
@@ -34960,9 +35074,9 @@ mod ssh_config_tests {
 #[cfg(test)]
 mod ui_match_context_tests {
     use super::{
-        AtspiNode, FrameFacts, StackedWindow, WindowSnapshot, drawn_frame, find_ui_frame_window,
-        find_ui_native_match, find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
-        popup_surface, window_in_frame, windows_above,
+        AtspiNode, FrameFacts, ShownPage, StackedWindow, WindowSnapshot, drawn_frame,
+        find_ui_frame_window, find_ui_native_match, find_ui_role_matches, find_ui_search_text,
+        one_entry_each, pair_frames_with_windows, popup_surface, window_in_frame, windows_above,
     };
     use drawn_frame::{Bounds, DrawnFrame, Leaf, Look, Place};
 
@@ -35271,6 +35385,142 @@ mod ui_match_context_tests {
         let below = entry((700, 300, 100, 32), &stack[1]);
         assert_eq!(below["occluded"], true, "{below}");
         assert!(entry((541, 300, 342, 32), &stack[2])["occluded"].is_null());
+    }
+
+    /// A control that both the page's search and accessibility found is one entry. The
+    /// numbers are those of Chrome 152 at 150 % zoom, and of a page behind another tab.
+    #[test]
+    fn a_control_that_both_searches_found_is_one_entry() {
+        let copy = |title: &str, name: &str, bounds: [f64; 4], occluded: bool| {
+            let [x, y, w, h] = bounds;
+            serde_json::json!({"backend":"cdp","role":"button","name":name,
+                "bounds":{"x":x,"y":y,"w":w,"h":h},"occluded":occluded,
+                "center_hit_target":{"role":"div","name":"Notice"},
+                "surface":{"title":title,"viewport":{"device_pixel_ratio":1.5}}})
+        };
+        let native = |name: &str, bounds: [i32; 4]| {
+            let [x, y, w, h] = bounds;
+            serde_json::json!({"backend":"atspi","role":"button","name":name,
+                "raw_atspi_bounds":{"x":x,"y":y,"w":w,"h":h},
+                "surface":{"bus":":1.3","frame_path":"/frame/1"}})
+        };
+        let page = |title: &str| ShownPage {
+            bus: ":1.3".to_owned(),
+            frame: "/frame/1".to_owned(),
+            title: title.to_owned(),
+            bounds: (0, 87, 1280, 633),
+        };
+        let listed = |copies: &[serde_json::Value], natives: &[serde_json::Value]| -> Vec<String> {
+            one_entry_each(copies.to_vec(), natives.to_vec(), &[page("shop")])
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{} {}{}",
+                        entry["backend"].as_str().unwrap_or_default(),
+                        entry["name"].as_str().unwrap_or_default(),
+                        entry["covered_in_page"]["name"]
+                            .as_str()
+                            .map(|over| format!(" under {over}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect()
+        };
+        let buy = [112.421_875, 8.0, 72.312_5, 21.0];
+        let bought = [168, 99, 109, 32];
+        assert_eq!(
+            listed(
+                &[copy("Shop", "Buy\u{a0}now", buy, false)],
+                &[native("Buy now", bought)]
+            ),
+            ["atspi Buy now"]
+        );
+        assert_eq!(
+            listed(
+                &[copy("Shop", "Buy now", buy, true)],
+                &[native("Buy now", bought)]
+            ),
+            ["atspi Buy now under Notice"]
+        );
+        // The same button in a page behind another tab, whose title differs.
+        assert_eq!(
+            listed(
+                &[
+                    copy("Mail", "Buy now", buy, false),
+                    copy("Shop", "Buy now", buy, false)
+                ],
+                &[native("Buy now", bought)]
+            ),
+            ["cdp Buy now", "atspi Buy now"]
+        );
+        // Two buttons of one name side by side stay two, and so does one that only
+        // accessibility has.
+        let beside = [230.5, 8.0, 72.312_5, 21.0];
+        let bought_beside = [345, 99, 109, 32];
+        assert_eq!(
+            listed(
+                &[
+                    copy("Shop", "Delete", buy, false),
+                    copy("Shop", "Delete", beside, true)
+                ],
+                &[
+                    native("Delete", bought),
+                    native("Delete", bought_beside),
+                    native("Delete", [500, 99, 109, 32])
+                ]
+            ),
+            ["atspi Delete", "atspi Delete under Notice", "atspi Delete"]
+        );
+        // One entry is paired with one: a second copy at that place stays.
+        assert_eq!(
+            listed(
+                &[
+                    copy("Shop", "Buy now", buy, false),
+                    copy("Shop", "Buy now", buy, false)
+                ],
+                &[native("Buy now", bought)]
+            ),
+            ["cdp Buy now", "atspi Buy now"]
+        );
+        // The clickable box around a button is another element than the button.
+        let mut box_around = copy("Shop", "Buy now", buy, false);
+        box_around["role"] = serde_json::json!("div");
+        assert_eq!(
+            listed(&[box_around], &[native("Buy now", bought)]),
+            ["cdp Buy now", "atspi Buy now"]
+        );
+        // Another name at that place.
+        assert_eq!(
+            listed(
+                &[copy("Shop", "Cancel", buy, false)],
+                &[native("Buy now", bought)]
+            )
+            .len(),
+            2
+        );
+        // What only the page knew is in the one entry.
+        let mut link = copy("Shop", "Buy now", buy, false);
+        link["href"] = serde_json::json!("https://shop.example/buy");
+        link["surface"]["url"] = serde_json::json!("https://shop.example/");
+        link["enabled"] = serde_json::json!(false);
+        link["clickable"] = serde_json::json!(true);
+        let entries = one_entry_each(vec![link], vec![native("Buy now", bought)], &[page("shop")]);
+        assert_eq!(entries[0]["href"], "https://shop.example/buy");
+        assert_eq!(entries[0]["surface"]["url"], "https://shop.example/");
+        assert_eq!(entries[0]["enabled"], false);
+        assert_eq!(entries[0]["clickable"], true);
+        assert!(entries[0].get("visible_in_page").is_none());
+        // The page's search cuts a long name.
+        let long = "Buy ".repeat(60);
+        let cut: String = long.chars().take(120).collect();
+        assert_eq!(
+            listed(
+                &[copy("Shop", &cut, buy, false)],
+                &[native(long.trim(), bought)]
+            )
+            .len(),
+            1
+        );
     }
 
     /// #1132: Chrome's accessible frame of a window on the right half of the screen, with
