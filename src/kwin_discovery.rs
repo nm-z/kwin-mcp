@@ -178,8 +178,9 @@ impl Process {
     }
 }
 
-/// The compositor's processes below a sandbox root, oldest first: a wrapper
-/// script of the same name comes before the KWin it started.
+/// The compositor's live processes below a sandbox root, oldest first: a wrapper
+/// script of the same name comes before the KWin it started. A child that KWin
+/// forked and has not reaped keeps the name after it ended, so it is left out.
 fn compositor_processes(root: &Path) -> std::io::Result<Vec<Process>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root.join("proc"))?.flatten() {
@@ -196,7 +197,7 @@ fn compositor_processes(root: &Path) -> std::io::Result<Vec<Process>> {
         else {
             continue;
         };
-        if name != COMPOSITOR {
+        if name != COMPOSITOR || matches!(state, 'Z' | 'X') {
             continue;
         }
         let wait_channel = std::fs::read_to_string(entry.path().join("wchan"))
@@ -216,7 +217,7 @@ fn compositor_processes(root: &Path) -> std::io::Result<Vec<Process>> {
 /// What is known about KWin when the search ends without it.
 struct Facts {
     waited: Duration,
-    /// None when the sandbox's process table could not be read.
+    /// Live ones only. None when the sandbox's process table could not be read.
     compositors: Option<Vec<Process>>,
     connections: Vec<Asked>,
     /// The plugins KWin says it has loaded, when it answers that question.
@@ -494,7 +495,7 @@ impl Search<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, Facts, Finding, Probe, Process, exit_report};
+    use super::{Answer, Facts, Finding, Probe, Process, compositor_processes, exit_report};
     use std::time::{Duration, Instant};
 
     fn facts(
@@ -595,6 +596,23 @@ mod tests {
             text.contains("the sandbox's processes could not be read"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_child_that_ended_is_not_taken_for_the_compositor() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        for (pid, state) in [(31, 'T'), (32, 'Z')] {
+            let process = root.path().join(format!("proc/{pid}"));
+            std::fs::create_dir_all(&process)?;
+            std::fs::write(
+                process.join("stat"),
+                format!("{pid} (kwin_wayland) {state} 30 30 30 0 -1 0"),
+            )?;
+        }
+        let found = compositor_processes(root.path())?;
+        let pids: Vec<u32> = found.iter().map(|process| process.pid).collect();
+        assert_eq!(pids, [31]);
+        Ok(())
     }
 
     #[test]
