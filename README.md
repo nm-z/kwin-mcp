@@ -708,10 +708,15 @@ call fails, the recording is kept, and another `destination` can be given.
 
 The result has the paths, the sizes, `entry_count`, `response_bodies_saved`,
 the requests still `pending`, and `missing`: each part Chrome did not provide,
-with its error and the entries it concerns. Known limits:
+with its error and the entries it concerns. In the HAR file `_missing` of such an
+entry says the same, and `comment` of its content why a body is absent. Known
+limits:
 
 - Chrome discards the body of a redirect and has none for a preflight.
 - Of a request that began before the recording, only the later events are kept.
+- Chrome reports no raw headers for requests of a shared worker, and no response
+  for the main script of a new service worker. `missing` names both.
+- The pages of the browser's own user interface are not recorded.
 - A response that ends before its body can be streamed is read from Chrome's
   buffer; when Chrome has already removed it, `missing` names it.
 - `_initiator` has the stack Chrome sends, without the parents of asynchronous

@@ -48,7 +48,7 @@ const steps = {
 	data: () => bytes('data:text/plain,from-data'),
 	blob: () => bytes(URL.createObjectURL(new Blob(['from-blob']))),
 	preflight: () => bytes(`${other}/cors`, {headers: {'X-Fixture': '1'}}),
-	refused: () => bytes('http://127.0.0.1:1/refused').catch(() => {}),
+	refused: () => bytes('http://127.0.0.1:CLOSED_PORT/refused').catch(() => {}),
 	broken: () => bytes('/broken').catch(() => {}),
 	aborted: async () => { const stop = new AbortController(); const got = bytes('/slow', {signal: stop.signal}).catch(() => {}); setTimeout(() => stop.abort(), 500); await got; },
 	frame: () => { const heard = message(window); const frame = document.createElement('iframe'); frame.src = `${other}/frame`; document.body.append(frame); return heard; },
@@ -118,13 +118,17 @@ fn big() -> Vec<u8> {
 fn serve() -> (u16, Arc<Log>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
     let port = listener.local_addr().expect("fixture address").port();
+    // Nobody listens on this one once it is dropped.
+    let closed = TcpListener::bind("127.0.0.1:0").expect("closed port");
+    let closed = closed.local_addr().expect("closed address").port();
+    let page = Arc::new(PAGE.replace("CLOSED_PORT", &closed.to_string()));
     let log = Arc::new(Log::default());
     let shared = log.clone();
     let blob = Arc::new(big());
     thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
-            let (log, blob) = (shared.clone(), blob.clone());
-            thread::spawn(move || answer(stream, &log, &blob));
+            let (log, blob, page) = (shared.clone(), blob.clone(), page.clone());
+            thread::spawn(move || answer(stream, &log, &blob, &page));
         }
     });
     (port, log)
@@ -151,7 +155,7 @@ fn echo(stream: TcpStream, log: &Log) {
     }
 }
 
-fn answer(mut stream: TcpStream, log: &Log, blob: &[u8]) {
+fn answer(mut stream: TcpStream, log: &Log, blob: &[u8], page: &str) {
     let mut peeked = [0; 11];
     if stream.peek(&mut peeked).is_ok() && &peeked == b"GET /socket" {
         return echo(stream, log);
@@ -187,7 +191,7 @@ fn answer(mut stream: TcpStream, log: &Log, blob: &[u8]) {
             &format!(
                 "{html}\r\nSet-Cookie: kept=made-up; Path=/; HttpOnly; Max-Age=3600\r\nSet-Cookie: refused=x; Secure; Domain=elsewhere.example\r\nContent-Security-Policy: img-src 'self'"
             ),
-            PAGE,
+            page,
         ),
         "/second" => text(html, SECOND),
         "/popup" => text(html, "<title>popup</title><script>fetch('/from-popup').then(() => opener.postMessage(1))</script>"),
@@ -428,8 +432,15 @@ fn request_body(entry: &Value) -> Vec<u8> {
     }
 }
 
-/// Each request of the server's log against its entry; the differences.
-fn compare(seen: &[Seen], entries: &[Value], port: u16) -> Vec<String> {
+/// Each request of the server's log against its entry; the differences, apart
+/// from those that the result names as missing.
+fn compare(seen: &[Seen], entries: &[Value], missing: &Value, port: u16) -> Vec<String> {
+    let named = |index: usize, part: &str| {
+        missing.as_array().into_iter().flatten().any(|gap| {
+            let of = gap["of"].as_array().into_iter().flatten();
+            gap["part"] == part && of.into_iter().any(|request| request["entry"] == index)
+        })
+    };
     let mut wrong = Vec::new();
     let mut used = vec![false; entries.len()];
     for request in seen {
@@ -442,7 +453,11 @@ fn compare(seen: &[Seen], entries: &[Value], port: u16) -> Vec<String> {
                     .iter()
                     .any(|host| url == format!("http://{host}:{port}{}", request.path))
                 && entry["request"]["method"] == request.method.as_str()
-                && (request.status == 0 || *status == request.status)
+                && (request.status == 0
+                    || *status == request.status
+                    || named(index, "response status and headers"))
+                // The page's side of a request that the service worker answered.
+                && entry["response"]["_fetchedViaServiceWorker"] != true
         });
         let Some(index) = found else {
             wrong.push(format!("{name}: no entry"));
@@ -463,9 +478,11 @@ fn compare(seen: &[Seen], entries: &[Value], port: u16) -> Vec<String> {
             .filter(|line| !line.is_empty())
         {
             let (known, value) = line.split_once(": ").unwrap_or((line, ""));
-            if !header(&entry["request"], known)
-                .iter()
-                .any(|got| got == value)
+            if !named(index, "raw headers and sent cookies")
+                && !named(index, "response status and headers")
+                && !header(&entry["request"], known)
+                    .iter()
+                    .any(|got| got == value)
             {
                 wrong.push(format!("{name}: no request header {line}"));
             }
@@ -564,7 +581,7 @@ fn every_request_of_the_browser_is_in_the_capture() {
     }
     let entries = read_har(&har_path);
     let seen = log.seen.lock().expect("log").clone();
-    let mut wrong = compare(&seen, &entries, port);
+    let mut wrong = compare(&seen, &entries, &result["missing"], port);
     let mut check = |holds: bool, what: &str| {
         if !holds {
             wrong.push(what.to_owned());
@@ -675,6 +692,10 @@ fn every_request_of_the_browser_is_in_the_capture() {
         "the redirect's body is not named as missing",
     );
     check(!missing.contains("?"), "a query is in the result");
+    check(
+        one("/redirect/1")["response"]["content"]["comment"].is_string(),
+        "the redirect's entry does not say why it has no body",
+    );
 
     let frames: Vec<(String, u64, String)> = one("/socket")["_webSocketMessages"]
         .as_array()

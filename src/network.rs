@@ -13,19 +13,24 @@
 //! that ends before the stream is granted is read whole with
 //! `Network.getResponseBody` as soon as it ends. Whatever Chrome does not give
 //! becomes a [`Gap`], which the result of `network_stop` names.
+//!
+//! `Network.configureDurableMessages` is left alone on purpose: it turns off the
+//! renderer's own buffer, which has the beginning of each stream and the only
+//! copy of a body that comes from a `data:` or `blob:` URL or a service worker.
 use async_tungstenite::tungstenite::{Message, Utf8Bytes, protocol::WebSocketConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 mod har;
 
@@ -38,8 +43,10 @@ const POST_BUFFER: i32 = i32::MAX;
 /// owes is given up and named.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(200);
-/// Messages waiting for the disk. A full queue holds the socket back.
+/// Messages waiting for the disk, and their size in KiB. A full queue holds the
+/// socket back.
 const QUEUE: usize = 64;
+const QUEUE_KIB: u32 = 16 * 1024;
 /// Releases a target Chrome holds, and does nothing to any other. A session
 /// answers it in the order of its events, so its answer marks the stop.
 const RELEASE: &str = "Runtime.runIfWaitingForDebugger";
@@ -207,7 +214,8 @@ struct Capture {
 type Reply = oneshot::Sender<Result<(), String>>;
 
 enum Input {
-    Message(Utf8Bytes),
+    /// With its share of the queue's size.
+    Message(Utf8Bytes, OwnedSemaphorePermit),
     Ended(String),
     /// Answered once every target that exists is being recorded.
     Started(Reply),
@@ -239,21 +247,29 @@ struct ProtocolError {
 /// A body as `getResponseBody` and `getRequestPostData` return it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Text {
-    #[serde(alias = "postData")]
-    body: String,
+struct Text<'a> {
+    #[serde(borrow, alias = "postData")]
+    body: Cow<'a, str>,
     #[serde(default)]
     base64_encoded: bool,
 }
 
-impl Text {
-    fn bytes(self) -> anyhow::Result<Vec<u8>> {
-        Ok(if self.base64_encoded {
-            STANDARD.decode(self.body)?
+impl Text<'_> {
+    /// Appends the body to a file and returns its length.
+    fn save(&self, path: &Path) -> std::io::Result<u64> {
+        let mut file = private_file(path)?;
+        if self.base64_encoded {
+            save_base64(&self.body, &mut file)
         } else {
-            self.body.into_bytes()
-        })
+            std::io::copy(&mut self.body.as_bytes(), &mut file)
+        }
     }
+}
+
+/// Decodes piece by piece: a body can be as long as the message it came in.
+fn save_base64(text: &str, file: &mut File) -> std::io::Result<u64> {
+    let mut decoder = base64::read::DecoderReader::new(text.as_bytes(), &STANDARD);
+    std::io::copy(&mut decoder, file)
 }
 
 fn content<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> anyhow::Result<T> {
@@ -262,8 +278,19 @@ fn content<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> anyhow::Result<
 }
 
 /// Lengths as JavaScript holds them.
-fn float(length: usize) -> f64 {
-    f64::from(u32::try_from(length).unwrap_or(u32::MAX))
+fn float(length: impl TryInto<u32>) -> f64 {
+    f64::from(length.try_into().unwrap_or(u32::MAX))
+}
+
+/// Every kind of target but the browser itself, its tabs, whose pages are
+/// targets of their own, and the pages of its user interface.
+fn targets() -> Value {
+    json!([
+        {"type": "browser", "exclude": true},
+        {"type": "tab", "exclude": true},
+        {"type": "browser_ui", "exclude": true},
+        {}
+    ])
 }
 
 fn private_file(path: &Path) -> std::io::Result<File> {
@@ -342,7 +369,7 @@ impl Recorder {
         recorder.ask(
             "",
             "Target.setDiscoverTargets",
-            json!({"discover": true}),
+            json!({"discover": true, "filter": targets()}),
             browser(),
         );
         Ok(recorder)
@@ -367,7 +394,8 @@ impl Recorder {
         self.ask(
             session,
             "Target.setAutoAttach",
-            json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+            json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
+                "filter": targets()}),
             asked,
         );
     }
@@ -375,7 +403,7 @@ impl Recorder {
     fn run(mut self, mut inputs: mpsc::Receiver<Input>) {
         while let Some(input) = inputs.blocking_recv() {
             match input {
-                Input::Message(text) => {
+                Input::Message(text, _share) => {
                     if self.over.is_none()
                         && let Err(error) = self.message(text.as_str())
                     {
@@ -614,7 +642,7 @@ impl Recorder {
             }
             "Target.targetCreated" => {
                 let Created { target_info: info } = content(raw)?;
-                let automatic = ["page", "iframe", "worker", "tab", "browser"];
+                let automatic = ["page", "iframe", "worker"];
                 let known = self
                     .sessions
                     .values()
@@ -684,13 +712,6 @@ impl Recorder {
             Asked::Setup {
                 subject: subject.clone(),
             },
-        );
-        // Keeps a body that ended before its renderer did.
-        self.ask(
-            session,
-            "Network.configureDurableMessages",
-            json!({"maxTotalBufferSize": BODY_BUFFER, "maxResourceBufferSize": BODY_BUFFER}),
-            Asked::Extra,
         );
         self.ask(session, "Page.enable", json!({}), Asked::Extra);
         self.hold_new_targets(session, Asked::Setup { subject });
@@ -839,6 +860,13 @@ impl Recorder {
             }
             "loadingFinished" | "loadingFailed" | "webSocketClosed" | "webTransportClosed" => {
                 hop.end = Some(offset);
+                let unanswered = event == "loadingFinished" && hop.response.is_none();
+                if unanswered && chain.kind == Kind::Http && chain.body == Body::None {
+                    // As with the main script of a service worker.
+                    chain.body = Body::Refused(String::new());
+                    let error = "Chrome reported the end of the request and no response";
+                    self.gap(index, "response status and headers", error.to_owned());
+                }
                 self.ended(index);
             }
             _ => {
@@ -1052,6 +1080,10 @@ impl Recorder {
         struct Response {
             url: String,
             security_details: Option<Value>,
+            #[serde(default)]
+            from_disk_cache: bool,
+            #[serde(default)]
+            from_service_worker: bool,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1065,12 +1097,17 @@ impl Recorder {
         let Some(chain) = self.chains.get_mut(index) else {
             return Ok(());
         };
+        let mut from_memory = false;
         if let Some(hop) = chain.hops.last_mut() {
             hop.response = Some(offset);
+            from_memory = hop.from_memory;
         }
         if chain.has_extra.len() < chain.hops.len() {
             chain.answered(arrived.has_extra_info);
         }
+        let response = &arrived.response;
+        let local = from_memory || response.from_disk_cache || response.from_service_worker;
+        let bare = !local && !arrived.has_extra_info && response.url.starts_with("http");
         if arrived.r#type != "Preflight" && chain.body == Body::None {
             chain.body = Body::Asked;
             let request = json!({"requestId": chain.id});
@@ -1080,6 +1117,10 @@ impl Recorder {
                 request,
                 Asked::Stream(index),
             );
+        }
+        if bare {
+            let error = "Chrome reported none; the entry has the headers the page set and saw";
+            self.gap(index, "raw headers and sent cookies", error.to_owned());
         }
         if arrived.response.security_details.is_some()
             && let Some(origin) = har::origin(&arrived.response.url)
@@ -1098,10 +1139,10 @@ impl Recorder {
 
     /// Adds a base64 piece to a response body's file.
     fn append(&mut self, index: usize, data: &str) -> anyhow::Result<()> {
-        let bytes = STANDARD.decode(data)?;
-        private_file(&response_path(self.dir.path(), index))?.write_all(&bytes)?;
+        let mut file = private_file(&response_path(self.dir.path(), index))?;
+        let length = save_base64(data, &mut file)?;
         if let Some(chain) = self.chains.get_mut(index) {
-            chain.written += float(bytes.len());
+            chain.written += float(length);
         }
         Ok(())
     }
@@ -1140,8 +1181,9 @@ impl Recorder {
     fn answer(&mut self, id: u64, message: &Received) -> anyhow::Result<()> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Buffered {
-            buffered_data: String,
+        struct Buffered<'a> {
+            #[serde(borrow)]
+            buffered_data: Cow<'a, str>,
         }
         if self.reload.as_ref().is_some_and(|(asked, _)| *asked == id)
             && let Some((_, reply)) = self.reload.take()
@@ -1183,12 +1225,12 @@ impl Recorder {
             }
             Asked::Body(index) => {
                 let text: Text = content(message.result)?;
-                self.read_whole(index, &text.bytes()?)?;
+                self.read_whole(index, &text)?;
             }
             Asked::Post(index, position) => {
                 let text: Text = content(message.result)?;
                 let path = request_path(self.dir.path(), index, position);
-                private_file(&path)?.write_all(&text.bytes()?)?;
+                text.save(&path)?;
                 let chain = self.chains.get_mut(index);
                 if let Some(hop) = chain.and_then(|chain| chain.hops.get_mut(position)) {
                     hop.posted = true;
@@ -1203,11 +1245,10 @@ impl Recorder {
     }
 
     /// Keeps a body Chrome returned in one piece, in place of a partial one.
-    fn read_whole(&mut self, index: usize, bytes: &[u8]) -> anyhow::Result<()> {
+    fn read_whole(&mut self, index: usize, body: &Text) -> anyhow::Result<()> {
         let path = response_path(self.dir.path(), index);
         private_file(&path)?.set_len(0)?;
-        private_file(&path)?.write_all(bytes)?;
-        let length = float(bytes.len());
+        let length = float(body.save(&path)?);
         let Some(chain) = self.chains.get_mut(index) else {
             return Ok(());
         };
@@ -1305,6 +1346,7 @@ async fn pump(
     mut outgoing: mpsc::UnboundedReceiver<String>,
     inputs: mpsc::Sender<Input>,
 ) {
+    let room = std::sync::Arc::new(Semaphore::new(QUEUE_KIB.try_into().unwrap_or(QUEUE)));
     let reason = loop {
         tokio::select! {
             command = outgoing.recv() => {
@@ -1315,10 +1357,13 @@ async fn pump(
             }
             message = socket.next() => match message {
                 Some(Ok(message)) => {
-                    if let Message::Text(text) = message
-                        && inputs.send(Input::Message(text)).await.is_err()
-                    {
-                        return;
+                    if let Message::Text(text) = message {
+                        let size = u32::try_from(text.len() / 1024).unwrap_or(u32::MAX);
+                        let share = room.clone().acquire_many_owned(size.min(QUEUE_KIB)).await;
+                        let Ok(share) = share else { return };
+                        if inputs.send(Input::Message(text, share)).await.is_err() {
+                            return;
+                        }
                     }
                 }
                 Some(Err(error)) => break error.to_string(),

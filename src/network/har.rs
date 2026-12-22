@@ -944,6 +944,12 @@ impl Capture {
         };
         let last = at.1 + 1 == chain.hops.len();
         let mut entry = head(chain, hop, model);
+        let gaps = self.gaps.iter().filter(|gap| gap.request == Some(at));
+        let missing: Vec<Value> = gaps
+            .clone()
+            .map(|gap| json!({"part": gap.part, "error": gap.error}))
+            .collect();
+        insert(&mut entry, "_missing", &json!(missing));
         if let Some(offset) = chain.early_hints.filter(|_| last) {
             #[derive(Deserialize)]
             struct Hints {
@@ -958,6 +964,9 @@ impl Capture {
         write_open(&entry, out)?;
 
         let (response, mut content) = response(hop, model);
+        for gap in gaps.filter(|gap| gap.part == "response body") {
+            content.insert("comment".to_owned(), json!(gap.error));
+        }
         out.write_all(b",\"response\":")?;
         write_open(&response, out)?;
         out.write_all(b",\"content\":")?;
