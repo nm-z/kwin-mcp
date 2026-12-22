@@ -236,6 +236,21 @@ Then pass `host` to `session_start` on the local server: a hostname or IP addres
 
 Without `host`, or with `host: "local"`, the session runs on this machine.
 
+**The machine with the most room.** With a list of machines, a `session_start` without `host` goes to the one with the most room ([#1075](https://github.com/nm-z/kwin-mcp/issues/1075)). The list is `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/session-hosts.json`, and every machine can have the same one:
+
+```json
+{"daemon": "placement.sock",
+ "hosts": {"desk": "desk.lan", "rack": "rack.lan:47913"}}
+```
+
+`daemon` is the Unix socket of a daemon that knows the room of every machine, below `$XDG_RUNTIME_DIR` when the path is relative. `hosts` has the daemon's name of each machine and its address for `host`. kwin-mcp ranks nothing itself. It sends the daemon one line of JSON and reads one line. An answer has `"ok":true`, or `"ok":false` with `error`, one word, and `text`, one line for a person:
+
+- `{"v":1,"id":1,"op":"place","for":"kwin-mcp desktop","needs":{"memory_mib":1152,"cores":1}}` takes room for one desktop. `"target"` is added for one machine (`local` for this one), and `"not"` with the machines that did not answer. The answer names the machine, says whether it is this one, and has a lease and the numbers of all machines.
+- `{"v":1,"id":1,"op":"bind","lease":ID,"pid":PID}` ties the lease to the desktop, so its room is free again when the desktop ends. The kwin-mcp that runs the desktop says it to the daemon on its own machine, so a listener needs the list too.
+- `{"v":1,"id":1,"op":"end","lease":ID,"target":NAME}` gives back a lease that no desktop was started with.
+
+The result has `placement`: the machine, its numbers, and `why`. A session stays on this machine when it needs something of it (`host_browser_profile`, `host_secrets`, `host_write_paths`, `writable_paths`, `security_keys`), when `launch_app` starts it, or when the daemon gives no answer within 10 seconds. When no machine has room, nothing is started and the error has the numbers. A machine that `host` names is used even when it has no room.
+
 **Shared secret.** Both sides read `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/remote-secret`: one line of printable ASCII, in a regular file owned by the user with mode 0600. Copy the same file to every machine. The listener refuses to start when the file is missing, empty, or readable by group or others; it accepts only peers whose WebSocket handshake presents the secret (`Authorization: Bearer`, compared in constant time) and answers others with 401. The secret is never logged. The connection is plain `ws://`, so the secret and all session traffic cross the network unencrypted: bind a LAN address and do not expose the port beyond a trusted network.
 
 **Host needs.** A machine that hosts sessions needs `kwin`, `passt` and `bubblewrap`, read/write access to `/dev/uinput` for the listener's user, and a DRM device under `/dev/dri`. On a compute-only GPU host with no DRM driver loaded (NVIDIA without `nvidia-drm`), KWin before 6.8 composites with QPainter and screen capture is cancelled; `session_start` then returns `graphics_warning`. KWin 6.8 does not draw there at all, and `session_start` fails. Load the software device: `echo vgem | sudo tee /etc/modules-load.d/vgem.conf`, a udev rule `SUBSYSTEM=="drm", DRIVERS=="vgem", MODE="0666"`, then `sudo modprobe vgem`.

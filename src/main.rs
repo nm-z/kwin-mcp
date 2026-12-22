@@ -28474,10 +28474,6 @@ impl RemoteViewer {
 #[derive(Clone, Copy)]
 struct StartsHere;
 
-fn only(name: Option<&str>) -> std::collections::BTreeSet<String> {
-    name.map(str::to_owned).into_iter().collect()
-}
-
 /// A session_start result that also says where the session runs and why there.
 fn placed(
     started: Result<CallToolResult, McpError>,
@@ -29284,23 +29280,28 @@ impl SessionRouter {
             .or_else(|| {
                 stays.map(|why| format!("{why}, and its command can use this machine's files"))
             });
-        let (mut among, why) = match (&named, needs) {
-            (Some(host), _) => (only(config.name_of(host)), "named by the caller".to_owned()),
-            (None, Some(needs)) => (only(config.name_of(placement::LOCAL)), needs),
-            (None, None) => (config.names(), "the most room".to_owned()),
+        let (only, why) = match (&named, needs) {
+            (Some(host), _) => {
+                let why = "named by the caller".to_owned();
+                let Some(name) = config.name_of(host) else {
+                    // The list does not have it, so the daemon does not know it.
+                    let started = self.start_on(host, request, context).await;
+                    return placed(started, serde_json::json!({"host": host, "why": why}));
+                };
+                (Some(name), why)
+            }
+            (None, Some(needs)) => (Some(placement::LOCAL), needs),
+            (None, None) => (None, "the most room".to_owned()),
         };
-        // This machine or the named one has no entry in the list.
-        if among.is_empty() {
-            let started = self.start_on(host_or_here, request, context).await;
-            return placed(
-                started,
-                serde_json::json!({"host": host_or_here, "why": why}),
-            );
-        }
         let mut passed_over: Vec<serde_json::Value> = Vec::new();
+        let mut not = std::collections::BTreeSet::new();
         loop {
-            let (machine, place) = match config.take(&among).await {
-                Ok(placement::Answer::Taken { machine, place }) => (machine, place),
+            let wanted = only.map_or(
+                placement::Wanted::MostRoom { not: &not },
+                placement::Wanted::Only,
+            );
+            let place = match config.place(wanted).await {
+                Ok(placement::Answer::Taken(place)) => place,
                 // The caller's own word wins over a full machine.
                 Ok(placement::Answer::Full(machines)) if named.is_some() => {
                     let started = self.start_on(host_or_here, request, context).await;
@@ -29325,33 +29326,74 @@ impl SessionRouter {
                     );
                 }
             };
-            let host = config.host(&machine.name).unwrap_or(placement::LOCAL);
-            let started = self.start_on(host, request.clone(), context.clone()).await;
-            config.free(place);
+            let name = place.machine.name.clone();
+            let host = if place.here {
+                Some(placement::LOCAL)
+            } else {
+                config.host(&name)
+            };
+            let started = match host {
+                Some(host) => {
+                    let mut request = request.clone();
+                    request.arguments.get_or_insert_default().insert(
+                        placement::LEASE_ARGUMENT.to_owned(),
+                        place.lease.clone().into(),
+                    );
+                    self.start_on(host, request, context.clone()).await
+                }
+                None => Err(remote_error(
+                    "remote_host_unreachable",
+                    &name,
+                    "this server's list of machines does not have it".to_owned(),
+                )),
+            };
             // Nothing was started on a machine whose listener does not answer.
-            if named.is_none()
-                && let Err(error) = &started
+            if let Err(error) = &started
                 && error
                     .data
                     .as_ref()
                     .is_some_and(|data| data["reason"] == "remote_host_unreachable")
             {
-                passed_over.push(serde_json::json!({
-                    "host": machine.name, "reason": error.message,
-                }));
-                among.remove(&machine.name);
-                if among.is_empty() {
-                    return Err(no_room(&[], &passed_over, &why));
+                config.end(&place.lease, &name);
+                if named.is_none() {
+                    passed_over.push(serde_json::json!({
+                        "host": name, "reason": error.message,
+                    }));
+                    not.insert(name);
+                    continue;
                 }
-                continue;
             }
-            let mut report = machine.report();
+            let mut report = place.machine.report();
             report["why"] = why.into();
             if !passed_over.is_empty() {
                 report["passed_over"] = passed_over.into();
             }
             return placed(started, report);
         }
+    }
+
+    /// Ties the lease on this machine's room to the desktop that was started, or
+    /// gives it back when none was.
+    async fn keep_room(&self, lease: &str, started: &Result<CallToolResult, McpError>) {
+        let config = match placement::Config::load() {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                return eprintln!("placement: no list of machines here; lease {lease} ends unused");
+            }
+            Err(error) => return eprintln!("placement: lease {lease} ends unused: {error}"),
+        };
+        match self.desktop_pid(started).await {
+            Some(pid) => config.bind(lease, pid),
+            None => config.end(lease, placement::LOCAL),
+        }
+    }
+
+    /// The process that lives as long as the desktop of a session_start result.
+    async fn desktop_pid(&self, started: &Result<CallToolResult, McpError>) -> Option<u32> {
+        let id = started.as_ref().ok()?.structured_content.as_ref()?["session_id"].as_str()?;
+        let service = self.entries().ok()?.remove(id)?;
+        let session = service.session.read().await;
+        Some(session.as_ref()?.sandbox_child.id())
     }
 
     /// session_start on `host`, where [`placement::LOCAL`] is this machine.
@@ -29368,15 +29410,22 @@ impl SessionRouter {
         }
     }
 
-    /// session_start on this machine. Boxed, because the start goes through
-    /// `route_tool` again.
+    /// session_start on this machine, with the lease on its room when the request
+    /// has one. Boxed, because the start goes through `route_tool` again.
     fn start_here(
         &self,
-        request: rmcp::model::CallToolRequestParams,
+        mut request: rmcp::model::CallToolRequestParams,
         mut context: ToolContext,
     ) -> futures::future::BoxFuture<'_, Result<CallToolResult, McpError>> {
         context.extensions.insert(StartsHere);
-        Box::pin(self.start_past_unusable_cards(request, context))
+        let lease = placement::take_lease(request.arguments.as_mut());
+        Box::pin(async move {
+            let started = self.start_past_unusable_cards(request, context).await;
+            if let Some(lease) = lease {
+                self.keep_room(&lease, &started).await;
+            }
+            started
+        })
     }
 
     /// A start whose KWin cannot use a graphics card is made once more on another
