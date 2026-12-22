@@ -4,7 +4,7 @@ name: desktop tests
 on:
   pull_request:
   push:
-    branches: [master]
+    branches: [master, "batch-*"]
 permissions:
   contents: read
 concurrency:
