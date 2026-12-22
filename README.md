@@ -6,7 +6,7 @@ MCP server for KWin Wayland GUI automation. Single-binary Rust using `rmcp` + `r
 
 | Tool | Description |
 |---|---|
-| `session_start` | Start an isolated KDE Wayland session without opening a host viewer. Must be called first. Browsers start on empty profiles; `host_browser_profile: true` gives them copies of the host's (see [Browser profiles](#browser-profiles)). Returns `host_shared_dir`, the one `/tmp` directory shared with the host. |
+| `session_start` | Start an isolated KDE Wayland session without opening a host viewer. Must be called first. Browsers start on empty profiles; `host_browser_profile: true` gives them copies of the host's (see [Browser profiles](#browser-profiles)). The user's keys and command line sign-ins are absent; `host_keys_for` names those it gets (see [Keys and command line sign-ins](#keys-and-command-line-sign-ins)). Returns `host_shared_dir`, the one `/tmp` directory shared with the host. |
 | `session_stop` | Tear down the session and all container processes. |
 | `viewer_open` | Open the live host viewer for the current session, after a screenshot the agent has looked at (reports ready, starting, not_opened, or unavailable with the reason). |
 | `viewer_close` | Close the host viewer without stopping the isolated session. |
@@ -398,6 +398,35 @@ A copy is taken only when `kwalletd6` and `ksecretd` already run and the wallet 
 ### Secret Service
 
 Applications that keep credentials in the desktop keyring through `org.freedesktop.secrets` (libsecret and keytar clients such as GitHub Copilot CLI, `gh`, Python `keyring`) get a session-local Secret Service on the same private bus. It starts empty: such a program is signed out until it signs in there, and `session_start` does not contact the host's Secret Service. With `host_secrets: true`, `session_start` takes one read-only copy of the unlocked collections of the host's Secret Service, whichever daemon owns `org.freedesktop.secrets` (gnome-keyring, or `ksecretd` on a KDE-only host), under the wallet's rules. Either way the result reports `secrets` (`mode`, `items`, `reason`). The copy sends only `OpenSession("plain")`, property reads, `GetSecrets` and `Session.Close`, one after the other on one connection, never starts the service, and never calls `Unlock` or a prompt: a locked collection or item is left out and named in `reason`. A connection whose request was not answered is kept open until the server exits, because gnome-keyring exits when a client disappears mid-request ([#156](https://github.com/nm-z/kwin-mcp/issues/156)). Everything after the copy is answered from memory: items a session stores, changes or deletes stay in the session and end with it, so a sign-in made in a session goes to a keyring instead of a plain text file, and nothing a session does reaches the host's keyring. The `default` alias always resolves (to a session-only collection when the host's default collection was not copied), and only the `plain` session algorithm is offered; clients that ask for the Diffie-Hellman one fall back to it. When the host collection is locked, as after a keyring daemon restart, it is not copied: unlock the keyring on the host and start a new session with `host_secrets: true` to carry the host's sign-ins over.
+
+### Keys and command line sign-ins
+
+A session starts without the user's keys ([#1147](https://github.com/nm-z/kwin-mcp/issues/1147)). `session_start` gives it those that `host_keys_for` names, for example `host_keys_for: ["ssh"]`. The default is an empty list, and any other name is refused. The result's `host_keys` says in one line which keys of this host the session does not have, so a `git push` that fails there has its reason.
+
+| Name | Directories, files and agents | Variables |
+|------|-------------------------------|-----------|
+| `ssh` | `~/.ssh`; the agent that `SSH_AUTH_SOCK` or an `IdentityAgent` of `~/.ssh/config` names; the sockets of OpenSSH, GNOME, gpg-agent, 1Password and Bitwarden | `SSH_AUTH_SOCK`, `SSH_AGENT_PID` |
+| `gpg` | `~/.gnupg`, `GNUPGHOME`, and `gnupg` in the user's runtime directory | `GPG_AGENT_INFO` |
+| `gh` | `~/.config/gh`, `GH_CONFIG_DIR` | `GH_TOKEN`, `GITHUB_TOKEN`, and the two for GitHub Enterprise |
+| `aws` | `~/.aws`, and the files that `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` name | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and the token variables |
+| `gcloud` | `~/.config/gcloud`, `CLOUDSDK_CONFIG`, and the files that `GOOGLE_APPLICATION_CREDENTIALS` and the `CLOUDSDK_AUTH_*_FILE` variables name | `CLOUDSDK_AUTH_ACCESS_TOKEN`, `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| `docker` | `~/.docker/config.json` and that of `DOCKER_CONFIG`; Podman's `containers/auth.json` in `~/.config` and in the runtime directory, and `REGISTRY_AUTH_FILE` | `DOCKER_AUTH_CONFIG` |
+| `netrc` | `~/.netrc`, `NETRC`, `~/.git-credentials`, `~/.config/git/credentials` | |
+
+Links are followed to where a key is. A directory is an empty one in the session, a file is absent, a socket has no name there, and a variable is unset. A program can sign in anew: what it writes stays in the session and ends with it.
+
+`~/.ssh/config`, the files it names with `Include`, and `~/.ssh/known_hosts` hold no key, so every session has copies of them. An included file with a private key in it is left out. Without them SSH reports an unknown host name or `Host key verification failed`; with them it reports `Permission denied (publickey)`, which is the reason.
+
+With `ssh`, `SSH_AUTH_SOCK` names the agent as the session reaches it. An agent whose directory other users can write to, such as `/tmp` itself, is not given to a session. A session with `host_keys_for` stays on the machine it was asked for on.
+
+Two things no session has, whatever it asks for, because a program can start another one with them that has all keys:
+
+- the user's service manager and container engines: `systemd`, `podman`, `docker`, `containerd` and `buildkit` in the runtime directory, and `~/.docker/run`, `~/.docker/desktop` and `docker`, `containers` and `containerd` in `~/.local/share`. A container engine in a session starts with empty storage;
+- kwin-mcp's own `remote-secret`, with which a program starts sessions on other machines. A kwin-mcp in a session therefore reaches no other machine.
+
+Names are hidden when the session starts. An agent whose socket appears in the runtime directory later is seen in a session that has this directory, which is one that was given another socket at its top.
+
+A key that lies anywhere else, such as an `.env` file of a project, is an ordinary file of HOME, and a session can read it.
 
 ## Session Architecture
 
@@ -847,7 +876,7 @@ A key plugged in or switched on while the session runs works in it at once, also
 
 ### Host socket exposure
 
-At `session_start`, active pathname sockets beneath `$HOME` and non-graphical user-runtime sockets are exposed automatically. Sockets owned by processes attached to the host display, desktop application scopes, input devices, or the desktop session slice remain isolated. Beneath `$HOME` such a socket is absent in the session, not replaced by a placeholder: a whiteout in the overlay's upper layer hides the name, so an application that looks for its single-instance socket (Zed's `zed-stable.sock`) sees no running instance, starts its own, and creates its own socket in the overlay ([#869](https://github.com/nm-z/kwin-mcp/issues/869)). Only where there is no overlay to hide it in (a `host_write_paths` directory, a read-only bind) is the name masked with `/dev/null`. The host's Avahi socket (`/run/avahi-daemon/socket`) is bound read-only when it exists, so `.local` names resolve in a session as on the host; it answers lookups only. Parent directories are mounted read-only, which prevents host file writes but does not restrict operations offered by each exposed socket protocol. Hidden parent mounts also expose sibling files through their internal `/run/kwin-mcp-host-sockets` paths, except the host session D-Bus socket and the `keyring` and `p11-kit` entries of the user runtime directory, which are masked and never exposed. Socket replacements at discovered names remain live; new socket names require a new session. A folder or a masked socket that its program removes while the session starts is left out, and the session starts without it.
+At `session_start`, active pathname sockets beneath `$HOME` and non-graphical user-runtime sockets are exposed automatically. Sockets owned by processes attached to the host display, desktop application scopes, input devices, or the desktop session slice remain isolated. Beneath `$HOME` such a socket is absent in the session, not replaced by a placeholder: a whiteout in the overlay's upper layer hides the name, so an application that looks for its single-instance socket (Zed's `zed-stable.sock`) sees no running instance, starts its own, and creates its own socket in the overlay ([#869](https://github.com/nm-z/kwin-mcp/issues/869)). Only where there is no overlay to hide it in (a `host_write_paths` directory, a read-only bind) is the name masked with `/dev/null`. The agents of the user's keys are left out in the same way (see [Keys and command line sign-ins](#keys-and-command-line-sign-ins)). The host's Avahi socket (`/run/avahi-daemon/socket`) is bound read-only when it exists, so `.local` names resolve in a session as on the host; it answers lookups only. Parent directories are mounted read-only, which prevents host file writes but does not restrict operations offered by each exposed socket protocol. Hidden parent mounts also expose sibling files through their internal `/run/kwin-mcp-host-sockets` paths, except the host session D-Bus socket and the `keyring`, `p11-kit`, `systemd` and container engine entries of the user runtime directory, which are masked and never exposed. Socket replacements at discovered names remain live; new socket names require a new session. A folder or a masked socket that its program removes while the session starts is left out, and the session starts without it.
 
 ### Host visibility
 

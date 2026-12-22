@@ -303,6 +303,7 @@ mod fuse_bridge {
 mod graphics_cards;
 mod host_environment;
 mod host_folders;
+mod host_keys;
 mod input_bridge;
 mod kwin_discovery;
 mod loopback_forward;
@@ -4458,12 +4459,27 @@ const STAGING_COPY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// large clutter sorted before one must not make it read-only.
 const STAGING_BUDGET_EXEMPT_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Entries of the host user runtime directory that a session must never reach:
-/// the host session D-Bus (and with it the Secret Service and KWallet),
-/// gnome-keyring's control and PKCS#11 sockets, and p11-kit's. Sockets from
-/// them are never exposed, and the parent bind that carries sibling sockets
-/// masks them.
-const HOST_SECRET_ENTRIES: &[&str] = &["bus", "keyring", "p11-kit"];
+/// Entries of the host user runtime directory that a session must never reach.
+/// Three hold secrets: the host session D-Bus (and with it the Secret Service and
+/// KWallet), gnome-keyring's control and PKCS#11 sockets, and p11-kit's. Through the
+/// others a program starts another one outside the session, with all of the user's
+/// files: systemd's user manager and container engines, whose folders below HOME
+/// are in `host_keys`. Sockets from them are never exposed, and the parent bind that
+/// carries sibling sockets masks them.
+const HOST_SECRET_ENTRIES: &[&str] = &[
+    "bus",
+    "keyring",
+    "p11-kit",
+    "systemd",
+    "podman",
+    "docker",
+    "docker.sock",
+    "dockerd-rootless",
+    "containerd",
+    "containerd-rootless",
+    "buildkit",
+    "buildkit-default",
+];
 
 /// Entries of the host user runtime directory that belong to the host's media
 /// services: its PipeWire daemon and its PulseAudio server. A session runs its
@@ -4766,6 +4782,7 @@ fn compact_session_result(payload: &mut serde_json::Value) {
             "serial_warning",
             "security_keys",
             "security_key_warning",
+            "host_keys",
         ],
     );
 }
@@ -4859,9 +4876,10 @@ struct OverlayPlan {
     overlays: Vec<OverlayMount>,
     read_only_binds: Vec<PathBuf>,
     socket_binds: Vec<PathBuf>,
-    /// Known graphical socket names must stay hidden through aliases and HOME paths.
+    /// Names that must stay hidden through aliases and HOME paths: the sockets of
+    /// the host's desktop, and the user's key files and agents (`host_keys`).
     graphical_socket_paths: Vec<PathBuf>,
-    /// Graphical socket names the session sees as absent (see `hide_host_socket`).
+    /// Those of them that the session sees as absent (see `hide_host_socket`).
     absent_socket_paths: Vec<PathBuf>,
     /// Directory binds preserve SQLite sidecar name lookup across WAL rotation.
     sqlite_binds: Vec<PathBuf>,
@@ -4877,6 +4895,10 @@ struct OverlayPlan {
     /// path get instead of a tmpfs: a browser can fill its profile with more
     /// than belongs in memory.
     disk_dirs: Vec<OverlayMount>,
+    /// Key files outside HOME, which no layer of the session covers.
+    masked_files: Vec<PathBuf>,
+    /// The SSH agent as the session reaches it, where `host_keys` lends it.
+    ssh_agent: Option<PathBuf>,
     oversized_read_only_files: Vec<PathBuf>,
 }
 
@@ -5096,6 +5118,9 @@ impl OverlayPlan {
         }) {
             command.arg("--ro-bind-try").arg("/dev/null").arg(path);
         }
+        for path in &self.masked_files {
+            command.arg("--ro-bind-try").arg("/dev/null").arg(path);
+        }
     }
 
     /// Make the host's graphical socket at `path` absent in the session instead
@@ -5188,6 +5213,7 @@ impl OverlayPlan {
         host_runtime: &Path,
         isolated_runtime: &Path,
         inventory: &HostProcessInventory,
+        keys: &host_keys::Hidden,
         service: &KwinMcp,
     ) -> anyhow::Result<()> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -5202,7 +5228,7 @@ impl OverlayPlan {
             .filter_map(|entry| entry.path.as_ref())
             // Other servers' control sockets reject peers from another PID
             // namespace, so they need no mask.
-            .filter(|path| !is_session_control_socket(path))
+            .filter(|path| !is_session_control_socket(path) && !keys.lends(path))
             .flat_map(|path| {
                 let mut names = vec![path.clone()];
                 if let Ok(canonical) = std::fs::canonicalize(path) {
@@ -5252,7 +5278,9 @@ impl OverlayPlan {
                 let metadata = std::fs::metadata(&path).ok()?;
                 if metadata.uid() != current_uid
                     || !metadata.file_type().is_socket()
-                    || inventory.graphical(entry.inode)
+                    || keys.covers(&path)
+                    || keys.covers(&parent)
+                    || (inventory.graphical(entry.inode) && !keys.lends(&path))
                 {
                     return None;
                 }
@@ -5269,6 +5297,8 @@ impl OverlayPlan {
                         parent,
                         isolated_runtime.join(path.strip_prefix(host_runtime).ok()?),
                     ))
+                } else if keys.lends(&path) {
+                    Some((path, parent, isolated_runtime.join(host_keys::AGENT_LINK)))
                 } else {
                     None
                 }
@@ -5297,6 +5327,9 @@ impl OverlayPlan {
                     self.socket_binds.push(parent);
                     index
                 });
+            if keys.lends(&path) {
+                self.ssh_agent = Some(destination.clone());
+            }
             let link = if path.starts_with(target) {
                 let mount = self
                     .overlays
@@ -5509,6 +5542,8 @@ struct SplitOverlayContext<'a> {
     writable_paths: &'a [PathBuf],
     host_write_paths: &'a [PathBuf],
     live_databases: &'a [PathBuf],
+    /// Key files, which are not copied into the staging root.
+    hidden_files: &'a [PathBuf],
     /// Bytes copied so far, against STAGING_COPY_BUDGET_BYTES.
     copied_bytes: std::cell::Cell<u64>,
 }
@@ -5617,6 +5652,9 @@ fn prepare_split_overlay_directory(
                 }
             }
         } else if file_type.is_file() {
+            if context.hidden_files.contains(&source) {
+                continue;
+            }
             if context.live_databases.iter().any(|database| {
                 !browser_cookie_database(context.target, database)
                     && (source == *database
@@ -5697,6 +5735,7 @@ fn prepare_overlay_plan(
     writable_paths: &[PathBuf],
     host_write_paths: &[PathBuf],
     live_databases: &[PathBuf],
+    hidden_files: &[PathBuf],
 ) -> anyhow::Result<OverlayPlan> {
     let excluded_mounts = mount_descendants(mounts, target);
     let view = home_view_path();
@@ -5731,6 +5770,8 @@ fn prepare_overlay_plan(
             host_runtime: None,
             empty_dirs: Vec::new(),
             disk_dirs: Vec::new(),
+            masked_files: Vec::new(),
+            ssh_agent: None,
             oversized_read_only_files: Vec::new(),
         });
     }
@@ -5753,6 +5794,7 @@ fn prepare_overlay_plan(
         writable_paths,
         host_write_paths,
         live_databases,
+        hidden_files,
         copied_bytes: std::cell::Cell::new(0),
     };
     let mut overlays = Vec::new();
@@ -5791,6 +5833,8 @@ fn prepare_overlay_plan(
         host_runtime: None,
         empty_dirs: Vec::new(),
         disk_dirs: Vec::new(),
+        masked_files: Vec::new(),
+        ssh_agent: None,
         oversized_read_only_files,
     })
 }
@@ -6615,6 +6659,7 @@ fn prepare_service_worker_stores(
 
 /// Host state session_start reads before it spawns the sandbox.
 struct HostView {
+    keys: host_keys::Hidden,
     overlay_plan: OverlayPlan,
     kdeglobals: String,
     cookie_roots: Vec<kwin_mcp::browser_cookies::CookieRoot>,
@@ -6630,6 +6675,7 @@ fn validate_host_write_paths(
     writable_paths: &[PathBuf],
     paths: &[PathBuf],
     hidden_browsers: &[HostBrowserDir],
+    keys: &host_keys::Hidden,
 ) -> anyhow::Result<Vec<PathBuf>> {
     if paths.is_empty() {
         return Ok(Vec::new());
@@ -6668,10 +6714,11 @@ fn validate_host_write_paths(
             || private_dirs
                 .iter()
                 .chain(hidden_browsers.iter().map(|directory| &directory.path))
+                .chain(keys.directories())
                 .any(|private| path.starts_with(private) || private.starts_with(path))
         {
             anyhow::bail!(
-                "host_write_paths requires existing directories strictly under HOME, without symlinks, '.', '..', browser profiles/cache, saved browser cookies, session storage, wallet or keyring files, or host runtime (including their ancestors and descendants): {}",
+                "host_write_paths requires existing directories strictly under HOME, without symlinks, '.', '..', browser profiles/cache, saved browser cookies, session storage, wallet or keyring files, keys that host_keys_for does not name, container engine folders, or host runtime (including their ancestors and descendants): {}",
                 path.display()
             );
         }
@@ -6699,12 +6746,13 @@ fn validate_host_write_paths(
 /// Blocking host scan for session_start: mount inventory, HOME overlay plan,
 /// host socket exposure, and the host kdeglobals.
 /// session_start choices that shape the host view.
-#[derive(Clone, Copy)]
 struct HostViewOptions {
     /// Bytes the disk-backed HOME overlay needs free before startup.
     disk_min_free: u64,
     /// Whether the session gets copies of the host's browser profiles.
     host_browser_profile: bool,
+    /// The keys of the user that the session asked for.
+    host_keys_for: Vec<host_keys::Keys>,
 }
 
 fn prepare_host_view(
@@ -6719,6 +6767,7 @@ fn prepare_host_view(
     let HostViewOptions {
         disk_min_free,
         host_browser_profile,
+        host_keys_for,
     } = options;
     let hidden_browsers = if host_browser_profile {
         Vec::new()
@@ -6726,6 +6775,14 @@ fn prepare_host_view(
         service.host_step("finding the host's browser directories")?;
         host_browser_dirs(target)
     };
+    service.host_step("finding the user's keys")?;
+    let keys = host_keys::Hidden::find(&host_keys_for, target, host_runtime);
+    if let Some(path) = writable_paths.iter().find(|path| keys.covers(path)) {
+        anyhow::bail!(
+            "writable_paths names a key of the user or a folder of a container engine, which this session does not get; host_keys_for gives keys: {}",
+            path.display()
+        );
+    }
     if let Some(path) = writable_paths.iter().find(|path| {
         hidden_browsers
             .iter()
@@ -6743,6 +6800,7 @@ fn prepare_host_view(
         writable_paths,
         host_write_paths,
         &hidden_browsers,
+        &keys,
     )?;
     service.host_step("reading the host mount table (/proc/self/mountinfo)")?;
     test_block_host_scan();
@@ -6795,6 +6853,7 @@ fn prepare_host_view(
         writable_paths,
         &host_write_paths,
         &inventory.live_databases,
+        keys.files(),
     )
     .map_err(|e| anyhow::anyhow!("prepare overlays: {e:#}"))?;
     // Inside the overlay the layers' own path would loop (ELOOP); the session
@@ -6812,10 +6871,20 @@ fn prepare_host_view(
         Vec::new()
     };
     overlay_plan.empty_dirs.extend(host_secret_stores(target));
+    service.host_step("taking the user's keys out of the session")?;
+    keys.hide_directories(&mut overlay_plan, target, &disk)?;
     service.host_step("reading host unix sockets (/proc/net/unix)")?;
     overlay_plan
-        .expose_sockets(target, host_runtime, host_xdg_dir, &inventory, service)
+        .expose_sockets(
+            target,
+            host_runtime,
+            host_xdg_dir,
+            &inventory,
+            &keys,
+            service,
+        )
         .map_err(|e| anyhow::anyhow!("expose host sockets: {e:#}"))?;
+    keys.hide_files(&mut overlay_plan, target);
     service.host_step("preparing live SQLite access modes")?;
     bind_live_sqlite(
         &mut overlay_plan,
@@ -6870,6 +6939,7 @@ fn prepare_host_view(
     service.host_step("reading desktop settings")?;
     let kdeglobals = std::fs::read_to_string(target.join(".config/kdeglobals")).unwrap_or_default();
     Ok(HostView {
+        keys,
         overlay_plan,
         kdeglobals,
         cookie_roots,
@@ -17517,6 +17587,11 @@ struct SessionStartParams {
     /// copy was used there, so leave it false for work that needs no sign-in.
     #[serde(default)]
     host_browser_profile: bool,
+    /// Keys and command line sign-ins of the user that the session gets: files,
+    /// agents and variables. Default []: none, so a git push over SSH fails. Name
+    /// only what the task needs, such as ["ssh"].
+    #[serde(default)]
+    host_keys_for: Vec<host_keys::Keys>,
     /// maximized (default) maximizes every new window when it maps. native
     /// leaves windows at the size their app requests, so a relaunched app
     /// reopens at its own size. Both modes disable window decorations.
@@ -18549,7 +18624,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The user's keyring and keys stay out: host_secrets=true copies the keyring, host_keys_for=[\"ssh\"] gives keys (git push). Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: host-facing sockets and output go there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
     )]
     async fn session_start(
         &self,
@@ -18799,6 +18874,7 @@ impl KwinMcp {
         cleanup_stale_session_files(&host_xdg_dir);
         std::fs::create_dir_all(host_xdg_dir.join("tmp")).map_err(|e| ver_err(e.to_string()))?;
         let host_browser_profile = params.host_browser_profile;
+        let host_keys_for = params.host_keys_for.clone();
         create_browser_wrappers(&host_xdg_dir, host_browser_profile)
             .map_err(|e| ver_err(format!("browser wrappers: {e}")))?;
         eprintln!(
@@ -18914,6 +18990,7 @@ impl KwinMcp {
                         HostViewOptions {
                             disk_min_free,
                             host_browser_profile,
+                            host_keys_for,
                         },
                     )
                 },
@@ -18923,6 +19000,7 @@ impl KwinMcp {
             .map_err(|error| ver_err(format!("{error:#}")))?;
         self.set_start_stage("writing the session's desktop settings");
         let HostView {
+            keys: hidden_keys,
             mut overlay_plan,
             kdeglobals: mut kdeglobals_content,
             cookie_roots,
@@ -19636,6 +19714,7 @@ impl KwinMcp {
             }
         };
         cmd.args(["--", "bash", "-c", &sandbox_command]);
+        hidden_keys.set_environment(overlay_plan.ssh_agent.as_deref(), &mut cmd);
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::null());
         // Applications can write arbitrary bytes (including crash diagnostics).
@@ -20172,6 +20251,7 @@ impl KwinMcp {
             "height": screen_h,
             "viewer": viewer,
             "browser_profile": browser_profile_label(host_browser_profile),
+            "host_keys": hidden_keys.note(),
             "home_overlays": overlay_plan.home_layout(&overlay_target),
             "chrome_profiles": chrome_profiles,
             "cookie_errors": cookie_errors,
@@ -36985,14 +37065,14 @@ mod session_reach_tests {
         for entry in 0..20 {
             std::fs::create_dir_all(home.join(format!("entry-{entry}/below")))?;
         }
-        let whole = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[])?;
+        let whole = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[], &[])?;
         assert_eq!(whole.overlays.len(), 1);
         assert_eq!(whole.home_layout(&home), "one overlay");
         let mount = procfs::process::MountInfo::from_line(&format!(
             "40 30 0:50 / {} rw,relatime - tmpfs none rw",
             home.join("entry-7/below").display()
         ))?;
-        let split = prepare_overlay_plan(&home, &twin, &[mount], &[], &[], &[])?;
+        let split = prepare_overlay_plan(&home, &twin, &[mount], &[], &[], &[], &[])?;
         assert_eq!(split.overlays.len(), 19, "one for each other entry");
         assert!(split.home_layout(&home).starts_with("19 overlays"));
         // Only the overlay over HOME has to be over HOME itself: the others may
@@ -37047,7 +37127,7 @@ mod session_reach_tests {
         // A file stands in for the host's socket: hiding it does not depend on
         // its type, and a build directory can be too long for a socket address.
         std::fs::write(&socket, b"")?;
-        let mut plan = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[])?;
+        let mut plan = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[], &[])?;
         plan.graphical_socket_paths = vec![socket.clone()];
         let mask = |plan: &super::OverlayPlan| {
             let mut command = std::process::Command::new("bwrap");
@@ -37190,16 +37270,21 @@ mod viewer_and_scope_exit_tests {
     use std::path::Path;
     use std::time::Duration;
 
-    // #897, #895: the host's PipeWire and PulseAudio sockets never reach a
-    // session, whoever holds them.
+    // #897, #895, #1147: the host's PipeWire and PulseAudio sockets, its user manager and
+    // its container engines never reach a session, whoever holds them.
     #[test]
-    fn the_hosts_media_sockets_are_hidden_from_a_session_by_name() {
+    fn the_hosts_services_are_hidden_from_a_session_by_name() {
         for hidden in [
             "pipewire-0",
             "pipewire-0-manager",
             "pulse/native",
             "bus",
             "keyring/control",
+            "systemd/private",
+            "systemd/notify",
+            "podman/podman.sock",
+            "docker.sock",
+            "containerd/containerd.sock",
         ] {
             assert!(hidden_host_runtime_entry(Path::new(hidden)), "{hidden}");
         }
