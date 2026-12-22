@@ -147,9 +147,38 @@ pub struct Open {
     pub owner: Option<u32>,
 }
 
+impl Open {
+    /// Whether the viewer has shown its first picture, as its own status says.
+    pub fn shown(&self) -> bool {
+        !matches!(
+            status(&self.files, self.pid)["state"].as_str(),
+            None | Some("starting")
+        )
+    }
+
+    /// Waits for that picture; false when the viewer ends without one.
+    pub async fn first_picture(&self) -> bool {
+        let shown = async {
+            while status(&self.files, self.pid)["state"] != "ready" {
+                tokio::time::sleep(crate::VIEWER_READY_POLL).await;
+            }
+        };
+        tokio::select! {
+            () = shown => true,
+            _ = exited(self.pid) => false,
+        }
+    }
+}
+
 impl State {
     pub fn line(&self) -> String {
         match self {
+            Self::Open(open) if !open.shown() => {
+                format!(
+                    "viewer: starting since {}, no picture yet",
+                    clock(open.since)
+                )
+            }
             Self::Open(open) => format!("viewer: open since {}", clock(open.since)),
             Self::Ended { end, .. } => end.line(),
         }
@@ -158,7 +187,8 @@ impl State {
     pub fn report(&self) -> serde_json::Value {
         match self {
             Self::Open(open) => {
-                serde_json::json!({"state": "open", "since": clock(open.since)})
+                let state = if open.shown() { "open" } else { "starting" };
+                serde_json::json!({"state": state, "since": clock(open.since)})
             }
             Self::Ended { end, .. } => end.report(),
         }
@@ -476,14 +506,19 @@ pub fn pidfd(pid: i32) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
 }
 
-/// The end of viewer `pid` that this server did not plan, as the viewer's own
-/// last status in `files` and its exit tell it.
-pub fn unplanned(files: &Path, pid: u32, exit: Exit) -> End {
-    let status = std::fs::read_to_string(files.join(crate::VIEWER_STATUS_FILE))
+/// What viewer `pid` last wrote about itself in `files`; null before that.
+fn status(files: &Path, pid: u32) -> serde_json::Value {
+    std::fs::read_to_string(files.join(crate::VIEWER_STATUS_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .filter(|status| status["pid"] == pid)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// The end of viewer `pid` that this server did not plan, as the viewer's own
+/// last status in `files` and its exit tell it.
+pub fn unplanned(files: &Path, pid: u32, exit: Exit) -> End {
+    let status = status(files, pid);
     // A clean end has no detail beyond its cause.
     let failure = status["detail"]
         .as_str()
@@ -723,6 +758,38 @@ mod tests {
         assert_eq!(exit.status.as_deref(), Some("signal SIGKILL"));
         child.wait().map_err(|error| error.to_string())?;
         assert!(watched().get(&pid).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_viewer_is_starting_until_its_own_status_says_ready() -> Result<(), String> {
+        let files = tempfile::tempdir().map_err(|error| error.to_string())?;
+        // No process has this PID, so nothing but the status decides.
+        let pid = u32::MAX >> 1;
+        let write = |state: &str, pid: u32| {
+            std::fs::write(
+                files.path().join(crate::VIEWER_STATUS_FILE),
+                serde_json::json!({"state": state, "pid": pid}).to_string(),
+            )
+            .map_err(|error| error.to_string())
+        };
+        let open = Open {
+            since: crate::unix_now(),
+            pid,
+            files: files.path().to_owned(),
+            owner: None,
+        };
+        let state = State::Open(open.clone());
+        assert!(state.line().starts_with("viewer: starting since "));
+        // The status of the viewer before it does not count.
+        write("ready", 6)?;
+        assert_eq!(state.report()["state"], "starting");
+        write("starting", pid)?;
+        assert_eq!(state.report()["state"], "starting");
+        assert!(!open.first_picture().await);
+        write("ready", pid)?;
+        assert!(state.line().starts_with("viewer: open since "));
+        assert_eq!(state.report()["state"], "open");
         Ok(())
     }
 

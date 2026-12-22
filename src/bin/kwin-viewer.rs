@@ -100,22 +100,194 @@ const UNSHOWN_DRAW_POLL: Duration = Duration::from_millis(50);
 fn draws_unshown(ready: bool, waiting: bool, since_last_draw: Duration) -> bool {
     ready && waiting && since_last_draw >= UNSHOWN_DRAW_AFTER
 }
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 const VIEWER_STATUS_HEARTBEAT: Duration = Duration::from_secs(1);
 // The window's application ID: how a desktop, and keyboard_type in one, knows it.
 const APPLICATION_ID: &str = "kwin-viewer";
 const INITIAL_VIEWER_WIDTH: f64 = 1920.0;
 const INITIAL_VIEWER_HEIGHT: f64 = 1080.0;
 
-fn frame_timeout_reason(session: Option<&std::path::Path>) -> String {
-    let state = session
-        .and_then(|path| std::fs::read_to_string(path.join("viewer-pipewire.json")).ok())
-        .unwrap_or_else(|| "not connected".to_owned());
-    format!(
-        "viewer did not submit a frame within {} seconds; last PipeWire state: {}",
-        FIRST_FRAME_TIMEOUT.as_secs(),
-        state.trim()
-    )
+// How long a starting viewer waits for one step of its start before it ends
+// with that step as the reason.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(20);
+// How long a viewer that has to end before its first picture may take to leave
+// by itself. Shorter than the grace kwin-mcp gives a viewer it terminates.
+const START_LEAVE_GRACE: Duration = Duration::from_secs(1);
+
+// The steps of a start: what a viewer waits for that is not its own work.
+const DESKTOP_ANSWER: &str = "an answer from the desktop its window opens on";
+const SESSION_ANSWER: &str = "an answer from the session";
+const MACHINE_ANSWER: &str = "an answer from the session's machine";
+const WINDOW_SIZE: &str = "a size for its window from the desktop";
+const FIRST_PICTURE: &str = "a picture from the session";
+const FIRST_DRAW: &str = "the first picture to be drawn";
+// What a frame sender says once its own start is done.
+const SENT_PICTURE: &str = "waiting for the viewer's window to show the first picture";
+
+// How far the start is, and what is known of why the viewer has to end.
+#[derive(Default)]
+struct Progress {
+    // What the viewer waits for, and for how long. None once the first picture
+    // is here, or the main thread says itself how the viewer ended.
+    waits: Option<(&'static str, Duration)>,
+    // The step that never came.
+    missed: Option<&'static str>,
+    // Why the capture ended, when PipeWire ended it.
+    failure: Option<String>,
+    // How long the main thread has had to leave since the reason is known.
+    leaving: Duration,
+}
+
+impl Progress {
+    // One turn of the limit's thread, true when that thread has to end the
+    // viewer. The turns are counted and not the clock: a viewer that gets no
+    // CPU, or that is frozen, gets no turns either, so a slow machine has more
+    // time for the same step (#1112).
+    fn turn(&mut self, cause: Option<Cause>) -> bool {
+        let Some((step, waited)) = self.waits.as_mut() else {
+            return false;
+        };
+        *waited += DISPATCH_POLL_INTERVAL;
+        if *waited >= FIRST_FRAME_TIMEOUT && self.failure.is_none() {
+            self.missed.get_or_insert(*step);
+        }
+        // Without one of these the reason is the main thread's to say: an
+        // error it leaves with is known to nobody else yet.
+        if self.missed.is_some() || self.failure.is_some() || cause == Some(Cause::Signal) {
+            self.leaving += DISPATCH_POLL_INTERVAL;
+        }
+        self.leaving >= START_LEAVE_GRACE
+    }
+}
+
+// The start of a viewer or of a frame sender, up to its first picture, and the
+// one place that says why it ended. A thread of its own ends a start whose step
+// never comes, because the main thread may be held by that step: a compositor
+// that does not answer keeps it in a round trip, and a window without a size
+// never draws.
+#[derive(Clone)]
+struct Start {
+    dir: Option<PathBuf>,
+    shutdown: Shutdown,
+    progress: Arc<Mutex<Progress>>,
+}
+
+impl Start {
+    fn new(
+        dir: Option<&std::path::Path>,
+        shutdown: &Shutdown,
+        first: &'static str,
+    ) -> std::io::Result<Self> {
+        let start = Self::untimed(dir, shutdown, first);
+        start.waits_for(first);
+        let limited = start.clone();
+        std::thread::Builder::new()
+            .name("start-limit".to_owned())
+            .spawn(move || limited.limit())?;
+        Ok(start)
+    }
+
+    fn untimed(dir: Option<&std::path::Path>, shutdown: &Shutdown, first: &'static str) -> Self {
+        let progress = Progress {
+            waits: Some((first, Duration::ZERO)),
+            ..Progress::default()
+        };
+        Self {
+            dir: dir.map(std::path::Path::to_owned),
+            shutdown: shutdown.clone(),
+            progress: Arc::new(Mutex::new(progress)),
+        }
+    }
+
+    fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // The step before this one came, and this one has the full limit.
+    fn waits_for(&self, next: &'static str) {
+        let mut progress = self.progress();
+        if progress.waits.is_none() || progress.missed.is_some() || progress.failure.is_some() {
+            return;
+        }
+        progress.waits = Some((next, Duration::ZERO));
+        eprintln!("kwin-viewer: waiting for {next}");
+        if let Some(dir) = &self.dir {
+            write_status(dir, "starting", &format!("waiting for {next}"));
+        }
+    }
+
+    // The first picture is here. True once, for the call that says so first.
+    fn done(&self) -> bool {
+        let mut progress = self.progress();
+        progress.waits.take().is_some() && progress.missed.is_none()
+    }
+
+    // PipeWire ended the capture, before or after the first picture.
+    fn capture_failed(&self, reason: String) {
+        self.progress().failure.get_or_insert(reason);
+        self.shutdown.because(Cause::ConnectionLost);
+    }
+
+    // How the viewer ended, for a main thread that leaves with `result`.
+    fn result(&self, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        let mut progress = self.progress();
+        progress.waits = None;
+        self.end(&progress, result)
+    }
+
+    // After a missed step whatever the viewer says of its end is only the
+    // consequence. The window and the senders leave quietly once the capture
+    // requests shutdown, so its failure stands in for a result without one.
+    fn end(&self, progress: &Progress, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        if let Some(step) = progress.missed {
+            let pipewire = self
+                .dir
+                .as_ref()
+                .and_then(|dir| std::fs::read_to_string(dir.join("viewer-pipewire.json")).ok())
+                .map(|state| format!("; last PipeWire state: {}", state.trim()))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "no first picture: {} seconds passed without {step}{pipewire}",
+                FIRST_FRAME_TIMEOUT.as_secs()
+            );
+        }
+        match (result, &progress.failure) {
+            (Ok(()), Some(reason)) => Err(anyhow::anyhow!(reason.clone())),
+            (result, _) => result,
+        }
+    }
+
+    fn limit(&self) {
+        loop {
+            std::thread::sleep(DISPATCH_POLL_INTERVAL);
+            let mut progress = self.progress();
+            if progress.waits.is_none() {
+                return;
+            }
+            let held = progress.turn(self.shutdown.cause());
+            if progress.missed.is_some() {
+                self.shutdown.request();
+            }
+            if !held {
+                continue;
+            }
+            // The main thread is still held, so the end is written here, under
+            // the lock it needs to say one of its own. No key is down: input
+            // needs a window that has drawn.
+            let result = self.end(&progress, Ok(()));
+            if let Err(error) = &result {
+                eprintln!("Error: {error:#}");
+            }
+            if let Some(dir) = &self.dir {
+                write_end(dir, &self.shutdown, &result);
+            }
+            // SAFETY: _exit takes an integer and does not return. exit would
+            // run the graphics driver's handlers, which may wait for the held
+            // thread.
+            unsafe { libc::_exit(i32::from(result.is_err())) }
+        }
+    }
 }
 
 /// Status file kwin-mcp reads to report the viewer outcome; the name is shared
@@ -365,11 +537,8 @@ fn take_frame(mailbox: &FrameMailbox) -> Option<Frame> {
     latest.lock().ok().and_then(|mut latest| latest.take())
 }
 
-fn wait_for_first_frame(
-    mailbox: &FrameMailbox,
-    shutdown: &Shutdown,
-    deadline: Instant,
-) -> Option<Frame> {
+// None when the viewer has to end; `Start` ends it when no frame comes.
+fn wait_for_first_frame(mailbox: &FrameMailbox, shutdown: &Shutdown) -> Option<Frame> {
     let (latest, ready) = &**mailbox;
     let mut latest = latest.lock().ok()?;
     loop {
@@ -379,14 +548,9 @@ fn wait_for_first_frame(
         if shutdown.requested() {
             return None;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
         // Shutdown is an atomic flag rather than a condition-variable event;
         // bounded waits make teardown responsive without spinning the UI thread.
-        let wait = remaining.min(DISPATCH_POLL_INTERVAL);
-        let (next, _) = ready.wait_timeout(latest, wait).ok()?;
+        let (next, _) = ready.wait_timeout(latest, DISPATCH_POLL_INTERVAL).ok()?;
         latest = next;
     }
 }
@@ -1115,9 +1279,9 @@ fn main() -> anyhow::Result<()> {
         _ => {
             let session_dir = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
             let session_path = std::path::PathBuf::from(&session_dir);
-            write_status(&session_path, "starting", "");
             let shutdown = Shutdown::default();
-            let result = run(session_dir, argv, shutdown.clone());
+            let start = Start::new(Some(&session_path), &shutdown, DESKTOP_ANSWER)?;
+            let result = start.result(run(session_dir, argv, shutdown.clone(), &start));
             write_end(&session_path, &shutdown, &result);
             result
         }
@@ -1153,17 +1317,6 @@ struct SessionLink {
     _wl_dispatch: DispatchThread,
     pw_quit: pipewire::channel::Sender<()>,
     pw_thread: JoinHandle<()>,
-    // Why the capture ended, when PipeWire ended it.
-    capture_failure: Arc<Mutex<Option<String>>>,
-}
-
-// The capture's own failure in place of a result that does not name one: the
-// window and the senders leave quietly once the capture requests shutdown.
-fn with_capture_failure(result: anyhow::Result<()>, failure: Option<String>) -> anyhow::Result<()> {
-    match (result, failure) {
-        (Ok(()), Some(reason)) => Err(anyhow::anyhow!(reason)),
-        (result, _) => result,
-    }
 }
 
 // The media class PipeWire gives the compositor's screencast stream.
@@ -1196,10 +1349,11 @@ impl SessionLink {
     fn connect(
         session_path: &std::path::Path,
         virt: (u32, u32),
-        shutdown: &Shutdown,
+        start: &Start,
         mailbox: &FrameMailbox,
         layout: CaptureLayout,
     ) -> anyhow::Result<Self> {
+        let shutdown = &start.shutdown;
         anyhow::ensure!(
             session_path.join("wayland-0").exists(),
             "wayland-0 socket missing in {} — is the session running?",
@@ -1255,21 +1409,14 @@ impl SessionLink {
             }
         };
         eprintln!("kwin-viewer: connected to pipewire node {node_id}");
-        write_status(
-            session_path,
-            "starting",
-            &format!("waiting for a frame from pipewire node {node_id}"),
-        );
 
         // The pipewire loop runs on its own thread and is stopped through this
         // channel, so main can join it instead of leaving it behind on exit.
         let pipewire_sock = session_path.join("pipewire-0");
         let (pw_quit, pw_quit_rx) = pipewire::channel::channel::<()>();
-        let capture_failure = Arc::new(Mutex::new(None));
         let pw_thread = {
             let mailbox = Arc::clone(mailbox);
-            let shutdown = shutdown.clone();
-            let capture_failure = Arc::clone(&capture_failure);
+            let start = start.clone();
             std::thread::Builder::new()
                 .name("pipewire".to_owned())
                 .spawn(move || {
@@ -1277,15 +1424,11 @@ impl SessionLink {
                         run_pipewire(pipewire_sock, node_id, mailbox, virt, pw_quit_rx, layout)
                     {
                         eprintln!("kwin-viewer: pipewire loop exited: {e}");
-                        *capture_failure
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(format!("{e:#}"));
-                        shutdown.because(Cause::ConnectionLost);
+                        start.capture_failed(format!("{e:#}"));
                     }
                     // Losing the video feed ends the viewer the same way a dead
                     // wayland connection does.
-                    shutdown.request();
+                    start.shutdown.request();
                 })?
         };
 
@@ -1303,23 +1446,18 @@ impl SessionLink {
             _wl_dispatch: wl_dispatch,
             pw_quit,
             pw_thread,
-            capture_failure,
         })
     }
 
     // Stop the PipeWire loop and wait for it. The caller has already requested
-    // shutdown. Returns why the capture ended, when PipeWire ended it.
-    fn close(self) -> Option<String> {
+    // shutdown. `Start` knows then why the capture ended, if PipeWire ended it.
+    fn close(self) {
         if self.pw_quit.send(()).is_err() {
             eprintln!("kwin-viewer: pipewire loop already gone");
         }
         if self.pw_thread.join().is_err() {
             eprintln!("kwin-viewer: pipewire thread panicked");
         }
-        self.capture_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
     }
 }
 
@@ -1354,6 +1492,7 @@ fn run(
     session_dir: String,
     argv: impl Iterator<Item = String>,
     shutdown: Shutdown,
+    start: &Start,
 ) -> anyhow::Result<()> {
     let (virt, frameless) = viewer_options(argv)?;
     let session_path = std::path::PathBuf::from(&session_dir);
@@ -1386,6 +1525,8 @@ fn run(
     }
 
     let host_numlock = NumLockWatcher::spawn(Connection::connect_to_env()?, "host", &shutdown)?;
+    let host_clipboard = Clipboard::spawn(Connection::connect_to_env()?, "host", &shutdown)?;
+    start.waits_for(SESSION_ANSWER);
     let isolated_numlock_sock = UnixStream::connect(session_path.join("wayland-0"))?;
     let isolated_numlock = NumLockWatcher::spawn(
         Connection::from_socket(isolated_numlock_sock)
@@ -1400,22 +1541,12 @@ fn run(
     };
 
     let clipboard = ClipboardBridge {
-        host: Arc::new(Clipboard::spawn(
-            Connection::connect_to_env()?,
-            "host",
-            &shutdown,
-        )?),
+        host: Arc::new(host_clipboard),
         session: SessionClipboard::connect(&session_path, &shutdown)?,
     };
 
     let mailbox: FrameMailbox = Arc::new((Mutex::new(None), Condvar::new()));
-    let link = SessionLink::connect(
-        &session_path,
-        virt,
-        &shutdown,
-        &mailbox,
-        CaptureLayout::Rgba,
-    )?;
+    let link = SessionLink::connect(&session_path, virt, start, &mailbox, CaptureLayout::Rgba)?;
     numlock.apply(&link.fake_input, &link.conn)?;
 
     let mut input_state = InputState {
@@ -1434,7 +1565,7 @@ fn run(
 
     let run_result = window_loop(
         ViewerTitle::Local(&session_path),
-        Some(&session_path),
+        start,
         &mailbox,
         &shutdown,
         virt,
@@ -1456,13 +1587,14 @@ fn run(
     // joined here, and dropping the link and numlock joins the remaining
     // threads and closes their sockets.
     shutdown.request();
-    with_capture_failure(run_result, link.close())
+    link.close();
+    run_result
 }
 
 // The viewer window: shows the latest frame from the mailbox and forwards the
-// window's input through `input_state`. `status_dir` is where a viewer that
-// kwin-mcp started reports readiness; `--remote` has none. `stream` collects
-// what a `--stream` viewer presented.
+// window's input through `input_state`. `start` has the directory where a viewer
+// that kwin-mcp started reports readiness; `--remote` has none. `stream`
+// collects what a `--stream` viewer presented.
 enum ViewerTitle<'a> {
     Local(&'a std::path::Path),
     Remote(&'a Mutex<String>, &'a str),
@@ -1527,7 +1659,7 @@ fn surface_text(surface: vk::SurfaceFormatKHR) -> String {
 #[allow(clippy::too_many_arguments)]
 fn window_loop(
     title: ViewerTitle<'_>,
-    status_dir: Option<&std::path::Path>,
+    start: &Start,
     mailbox: &FrameMailbox,
     shutdown: &Shutdown,
     virt: (u32, u32),
@@ -1536,6 +1668,8 @@ fn window_loop(
     stream: Option<&StreamStats>,
     frameless: bool,
 ) -> anyhow::Result<()> {
+    let status_dir = start.dir.as_deref();
+    start.waits_for(WINDOW_SIZE);
     let initial_title = title.text();
     let initial_scale = (INITIAL_VIEWER_WIDTH / f64::from(virt.0))
         .min(INITIAL_VIEWER_HEIGHT / f64::from(virt.1))
@@ -1578,9 +1712,7 @@ fn window_loop(
     let first_frame_queued = Cell::new(false);
     let mut first_host_redraw = false;
     let mut first_frame_consumed = false;
-    let mut startup_error = None;
-    let started = Instant::now();
-    let last_status_heartbeat = Cell::new(started);
+    let last_status_heartbeat = Cell::new(Instant::now());
     let window_closed = Cell::new(false);
     let mut shown_title = initial_title;
     let mut next_title_check = Instant::now();
@@ -1617,8 +1749,10 @@ fn window_loop(
     let staged_capture = Cell::new(None::<(u64, bool)>);
     // The swapchain format the stream's counters already name.
     let noted_surface = Cell::new(None::<vk::SurfaceFormatKHR>);
-    // When the window last drew, and whether the draw now running is one the
-    // idle callback asked for because the compositor asks for none.
+    // When the window last handed a picture over, and whether the draw now
+    // running is one the idle callback asked for because the compositor asks for
+    // none. A draw can take long, the first one waits for the session's first
+    // picture, and that time is no silence of the compositor (#1134).
     let last_draw = Cell::new(Instant::now());
     let unshown_draw = Cell::new(false);
     let mut draw_frame = |mut frame: FrameContext<'_>| {
@@ -1628,24 +1762,13 @@ fn window_loop(
             frame.exit();
             return;
         }
-        last_draw.set(Instant::now());
         let unshown = unshown_draw.take();
         report_size(frame.window.inner_size());
 
         if !first_host_redraw {
             first_host_redraw = true;
             eprintln!("kwin-viewer: first host window redraw");
-        }
-
-        if !ready_reported.get() && started.elapsed() >= FIRST_FRAME_TIMEOUT {
-            let reason = frame_timeout_reason(status_dir);
-            if let Some(dir) = status_dir {
-                write_status(dir, "failed", &reason);
-            }
-            startup_error = Some(reason);
-            shutdown.request();
-            frame.exit();
-            return;
+            start.waits_for(FIRST_PICTURE);
         }
         if let Some((size, at)) = resized.get()
             && at.elapsed() >= RESIZE_SETTLE
@@ -1668,29 +1791,18 @@ fn window_loop(
         let latest = if first_frame_queued.get() {
             take_frame(mailbox)
         } else {
-            match wait_for_first_frame(mailbox, shutdown, started + FIRST_FRAME_TIMEOUT) {
-                Some(frame) => Some(frame),
-                None if shutdown.requested() => {
-                    frame.exit();
-                    return;
-                }
-                None => {
-                    let reason = frame_timeout_reason(status_dir);
-                    if let Some(dir) = status_dir {
-                        write_status(dir, "failed", &reason);
-                    }
-                    startup_error = Some(reason);
-                    shutdown.request();
-                    frame.exit();
-                    return;
-                }
-            }
+            let Some(first) = wait_for_first_frame(mailbox, shutdown) else {
+                frame.exit();
+                return;
+            };
+            Some(first)
         };
         let mut session_frame_queued = false;
         if let Some(f) = latest {
             if !first_frame_consumed {
                 first_frame_consumed = true;
                 eprintln!("kwin-viewer: first PipeWire frame consumed by host window");
+                start.waits_for(FIRST_DRAW);
             }
             if src_dims != (f.width, f.height) {
                 let info = ImageInfo::image_2d(
@@ -1768,6 +1880,7 @@ fn window_loop(
     window.run_with_submission_idle_and_event_callbacks(
         &mut draw_frame,
         || {
+            last_draw.set(Instant::now());
             if let Some((captured, unshown)) = staged_capture.take()
                 && let Some(stream) = stream
             {
@@ -1775,6 +1888,7 @@ fn window_loop(
             }
             if !ready_reported.get() && first_frame_queued.get() {
                 ready_reported.set(true);
+                start.done();
                 eprintln!("kwin-viewer: first frame submitted for presentation");
                 if let Some(dir) = status_dir {
                     write_status(
@@ -1810,14 +1924,11 @@ fn window_loop(
             }
             // The compositor asks for no redraw while it does not show the
             // window. A frame that has waited this long is drawn without one.
-            // The same draw is where the window leaves when the session or
-            // the stream has ended.
+            // The same draw is where the window leaves when the viewer has to
+            // end, also a window that has not drawn yet.
             let waiting = mailbox.0.lock().is_ok_and(|frame| frame.is_some());
-            let draw = draws_unshown(
-                first_frame_queued.get(),
-                waiting || shutdown.requested(),
-                last_draw.get().elapsed(),
-            );
+            let draw = shutdown.requested()
+                || draws_unshown(first_frame_queued.get(), waiting, last_draw.get().elapsed());
             unshown_draw.set(draw);
             draw
         },
@@ -1840,9 +1951,6 @@ fn window_loop(
             true
         },
     )?;
-    if let Some(error) = startup_error {
-        anyhow::bail!(error);
-    }
     Ok(())
 }
 
@@ -1992,17 +2100,11 @@ fn serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let session_dir = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
     let virt = parse_size(&mut argv)?;
     let session_path = std::path::PathBuf::from(&session_dir);
-    write_status(&session_path, "starting", "remote viewer");
     pipewire::init();
     let shutdown = Shutdown::default();
+    let start = Start::new(Some(&session_path), &shutdown, SESSION_ANSWER)?;
     let mailbox: FrameMailbox = Arc::new((Mutex::new(None), Condvar::new()));
-    let link = SessionLink::connect(
-        &session_path,
-        virt,
-        &shutdown,
-        &mailbox,
-        CaptureLayout::Rgba,
-    )?;
+    let link = SessionLink::connect(&session_path, virt, &start, &mailbox, CaptureLayout::Rgba)?;
     let input = InputOut::Local {
         fake_input: link.fake_input.clone(),
         conn: link.conn.clone(),
@@ -2010,12 +2112,10 @@ fn serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         audit: KeyAudit::new(&session_path),
     };
 
-    let submitted = Arc::new(AtomicBool::new(false));
     // Input records come in until the client's ssh pipe closes. The thread
     // blocks in read, so it is left to end with the process.
     {
         let (input, shutdown) = (input, shutdown.clone());
-        let submitted = submitted.clone();
         let session_path = session_path.clone();
         std::thread::Builder::new()
             .name("remote-input".to_owned())
@@ -2023,7 +2123,6 @@ fn serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 let mut stdin = std::io::stdin().lock();
                 while let Ok(Some(op)) = Op::decode(&mut stdin) {
                     if matches!(op, Op::Presented) {
-                        submitted.store(true, Ordering::Release);
                         write_status(
                             &session_path,
                             "ready",
@@ -2040,21 +2139,11 @@ fn serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
             })?;
     }
 
-    write_status(
-        &session_path,
-        "starting",
-        "waiting for remote first-frame submission",
-    );
-    let started = Instant::now();
+    start.waits_for(FIRST_PICTURE);
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     let mut result = Ok(());
     let mut sent_title = String::new();
     while !shutdown.requested() {
-        if !submitted.load(Ordering::Acquire) && started.elapsed() >= FIRST_FRAME_TIMEOUT {
-            result = Err(anyhow::anyhow!(frame_timeout_reason(Some(&session_path))));
-            shutdown.request();
-            break;
-        }
         let title = session_title(&session_path);
         if title != sent_title {
             if let Err(error) = write_title(&mut stdout, &title) {
@@ -2066,6 +2155,9 @@ fn serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         let latest = take_frame(&mailbox);
         match latest {
             Some(frame) => {
+                if start.done() {
+                    write_status(&session_path, "starting", SENT_PICTURE);
+                }
                 if let Err(error) = write_frame(&mut stdout, &frame) {
                     result = Err(error);
                     break;
@@ -2076,7 +2168,8 @@ fn serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         }
     }
     shutdown.request();
-    let result = with_capture_failure(result, link.close());
+    link.close();
+    let result = start.result(result);
     match &result {
         Ok(()) => write_status(&session_path, "closed", "remote viewer disconnected"),
         Err(error) => write_status(&session_path, "failed", &error.to_string()),
@@ -2246,9 +2339,10 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         held_keys: HashSet::new(),
         clipboard: None,
     };
-    let result = window_loop(
+    let start = Start::new(None, &shutdown, WINDOW_SIZE)?;
+    let result = start.result(window_loop(
         ViewerTitle::Remote(&title, &host),
-        None,
+        &start,
         &mailbox,
         &shutdown,
         virt,
@@ -2256,7 +2350,7 @@ fn run_remote(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
         None,
         None,
         frameless,
-    );
+    ));
     shutdown.request();
     // Closing the pipe ends `--serve` on the far side; ssh then exits.
     drop(input_state);
@@ -3084,8 +3178,9 @@ fn send_notice(
 fn stream_serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let session_dir = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
     let session_path = PathBuf::from(&session_dir);
-    write_status(&session_path, "starting", "remote viewer stream");
-    let result = stream_sender(&session_path, argv);
+    let shutdown = Shutdown::default();
+    let start = Start::new(Some(&session_path), &shutdown, SESSION_ANSWER)?;
+    let result = start.result(stream_sender(&session_path, argv, &shutdown, &start));
     match &result {
         Ok(()) => write_status(&session_path, "closed", "remote viewer disconnected"),
         Err(error) => write_status(&session_path, "failed", &format!("{error:#}")),
@@ -3093,9 +3188,13 @@ fn stream_serve(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     result
 }
 
+// `start` ends a sender that gets no picture from the session. The window that
+// shows them has a limit of its own, and its end closes the frame socket.
 fn stream_sender(
     session_path: &std::path::Path,
     mut argv: impl Iterator<Item = String>,
+    shutdown: &Shutdown,
+    start: &Start,
 ) -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
     use std::os::fd::AsFd;
@@ -3137,16 +3236,16 @@ fn stream_sender(
     );
 
     pipewire::init();
-    let shutdown = Shutdown::default();
     let mailbox: FrameMailbox = Arc::new((Mutex::new(None), Condvar::new()));
     let pool: BufferPool = Arc::default();
     let link = SessionLink::connect(
         session_path,
         virt,
-        &shutdown,
+        start,
         &mailbox,
         CaptureLayout::Bgrx(Arc::clone(&pool)),
     )?;
+    start.waits_for(FIRST_PICTURE);
     let input = InputOut::Local {
         fake_input: link.fake_input.clone(),
         conn: link.conn.clone(),
@@ -3156,7 +3255,7 @@ fn stream_sender(
     // This session's clipboard, and no other: the frame socket was paired
     // with this session by its ticket. Without it the stream runs unbridged.
     let clipboard_answer: Arc<Mutex<Option<Notice>>> = Arc::default();
-    let mut clipboard = match SessionClipboard::connect(session_path, &shutdown) {
+    let mut clipboard = match SessionClipboard::connect(session_path, shutdown) {
         Ok(session) => Some(SenderClipboard {
             session,
             outbox: Arc::clone(&clipboard_answer),
@@ -3251,7 +3350,6 @@ fn stream_sender(
         },
     )?;
     let mut sender = PictureSender::new(&budget, share, probe, shutdown.clone());
-    let started = Instant::now();
     let mut heartbeat = Instant::now();
     // The newest capture, whether it still has to go out, and the size the
     // last picture went out at.
@@ -3263,12 +3361,6 @@ fn stream_sender(
             break Ok(());
         }
         let presented = viewer.presented.load(Ordering::Acquire);
-        if !presented && started.elapsed() >= FIRST_FRAME_TIMEOUT {
-            break Err(anyhow::anyhow!(
-                "remote {}",
-                frame_timeout_reason(Some(session_path))
-            ));
-        }
         if presented && heartbeat.elapsed() >= VIEWER_STATUS_HEARTBEAT {
             write_status(
                 session_path,
@@ -3312,7 +3404,7 @@ fn stream_sender(
                         &runtime,
                         &mut sink,
                         &sender.probe,
-                        &shutdown,
+                        shutdown,
                         Message::text(text),
                         None,
                     )
@@ -3350,6 +3442,9 @@ fn stream_sender(
         };
         let mut captured_micros = None;
         if let Some(frame) = fresh {
+            if start.done() && !presented {
+                write_status(session_path, "starting", SENT_PICTURE);
+            }
             sender.captured(&frame);
             // PipeWire delivers on damage; a delivery with the same pixels is
             // still not a change and is never sent.
@@ -3392,7 +3487,8 @@ fn stream_sender(
     shutdown.request();
     let _ =
         runtime.block_on(async { tokio::time::timeout(STREAM_CLOSE_TIMEOUT, sink.close()).await });
-    with_capture_failure(result, link.close())
+    link.close();
+    result
 }
 
 // What a `--stream` viewer received and presented.
@@ -3738,9 +3834,13 @@ fn run_stream(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let authority = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
     let status_dir = PathBuf::from(argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?);
     let frameless = argv.next().as_deref() == Some("--frameless");
-    write_status(&status_dir, "starting", "connecting to the session's host");
     let shutdown = Shutdown::default();
-    let result = stream_viewer(&authority, &status_dir, frameless, shutdown.clone());
+    // It sets environment variables, so it comes before the first thread.
+    let display = ensure_host_display();
+    let start = Start::new(Some(&status_dir), &shutdown, MACHINE_ANSWER)?;
+    let result = start.result(display.and_then(|()| {
+        stream_viewer(&authority, &status_dir, frameless, shutdown.clone(), &start)
+    }));
     write_end(&status_dir, &shutdown, &result);
     result
 }
@@ -4136,9 +4236,9 @@ fn stream_viewer(
     status_dir: &std::path::Path,
     frameless: bool,
     shutdown: Shutdown,
+    start: &Start,
 ) -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
-    ensure_host_display()?;
     let ticket = std::env::var(remote::TICKET_ENV).map_err(|_| {
         anyhow::anyhow!(
             "{} is not set; kwin-mcp viewer_open starts this viewer",
@@ -4491,7 +4591,7 @@ fn stream_viewer(
     };
     let result = window_loop(
         ViewerTitle::Remote(&title, authority),
-        Some(status_dir),
+        start,
         &mailbox,
         &shutdown,
         virt,
@@ -5451,6 +5551,126 @@ mod display_discovery_tests {
         assert_eq!(find_wayland_socket(&runtime), None);
         assert_eq!(find_wayland_socket(&runtime.join("missing")), None);
         let _ = std::fs::remove_dir_all(&runtime);
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    // A start whose limit has no thread: the tests take its turns.
+    fn start(dir: Option<&std::path::Path>) -> Start {
+        Start::untimed(dir, &Shutdown::default(), DESKTOP_ANSWER)
+    }
+
+    // Takes all turns of `time`, and says whether the limit's thread would have
+    // ended the viewer in one of them.
+    fn turns(start: &Start, time: Duration) -> bool {
+        let mut ends = false;
+        for _ in 0..time.as_millis() / DISPATCH_POLL_INTERVAL.as_millis() {
+            ends |= start.progress().turn(start.shutdown.cause());
+        }
+        ends
+    }
+
+    const ONE_TURN: Duration = DISPATCH_POLL_INTERVAL;
+
+    fn why(result: anyhow::Result<()>) -> String {
+        result.map_or_else(|error| error.to_string(), |()| "no reason".to_owned())
+    }
+
+    #[test]
+    fn every_step_of_a_start_has_the_full_limit() {
+        let start = start(None);
+        for step in [SESSION_ANSWER, WINDOW_SIZE, FIRST_PICTURE, FIRST_DRAW] {
+            assert!(!turns(&start, FIRST_FRAME_TIMEOUT - ONE_TURN));
+            assert!(start.progress().missed.is_none(), "{step}");
+            start.waits_for(step);
+        }
+        assert!(!turns(&start, FIRST_FRAME_TIMEOUT));
+        // Nothing that comes afterwards takes the end back.
+        start.waits_for(FIRST_PICTURE);
+        assert!(turns(&start, START_LEAVE_GRACE));
+        assert!(!start.done());
+        let reason = why(start.result(Ok(())));
+        assert!(reason.contains(FIRST_DRAW), "{reason}");
+    }
+
+    #[test]
+    fn a_viewer_with_a_picture_has_no_limit_and_keeps_its_own_end() {
+        let start = start(None);
+        assert!(start.done());
+        assert!(!start.done());
+        assert!(!turns(&start, 2 * FIRST_FRAME_TIMEOUT));
+        assert_eq!(why(start.result(Ok(()))), "no reason");
+        let ended = start.result(Err(anyhow::anyhow!("the stream broke")));
+        assert_eq!(why(ended), "the stream broke");
+    }
+
+    #[test]
+    fn a_missed_step_is_named_with_the_stage_of_the_stream() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("kwin-viewer-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let start = start(Some(&dir));
+        start.waits_for(FIRST_PICTURE);
+        let status = std::fs::read_to_string(dir.join(VIEWER_STATUS_FILE))?;
+        assert!(
+            status.contains("starting") && status.contains(FIRST_PICTURE),
+            "{status}"
+        );
+        write_pipewire_state(&dir.join("viewer-pipewire.json"), 40, "Connecting");
+        assert!(turns(&start, FIRST_FRAME_TIMEOUT + START_LEAVE_GRACE));
+        // What the viewer itself says of its end is only the consequence.
+        let reason = why(start.result(Err(anyhow::anyhow!("the window left"))));
+        std::fs::remove_dir_all(&dir)?;
+        assert!(
+            reason.contains(FIRST_PICTURE) && reason.contains("Connecting"),
+            "{reason}"
+        );
+        Ok(())
+    }
+
+    // The capture can fail while the main thread still makes its window.
+    #[test]
+    fn a_start_whose_capture_failed_ends_with_that_reason() {
+        let start = start(None);
+        start.capture_failed("another daemon".to_owned());
+        start.capture_failed("a later one".to_owned());
+        assert_eq!(start.shutdown.cause(), Some(Cause::ConnectionLost));
+        assert!(!turns(&start, START_LEAVE_GRACE - ONE_TURN));
+        assert!(turns(&start, ONE_TURN));
+        assert_eq!(why(start.end(&start.progress(), Ok(()))), "another daemon");
+        // Nor does the limit put its own reason in that place.
+        turns(&start, FIRST_FRAME_TIMEOUT);
+        assert_eq!(why(start.result(Ok(()))), "another daemon");
+
+        // A picture was there before it failed.
+        let start = self::start(None);
+        assert!(start.done());
+        start.capture_failed("the stream broke".to_owned());
+        assert!(!turns(&start, FIRST_FRAME_TIMEOUT));
+        assert_eq!(why(start.result(Ok(()))), "the stream broke");
+    }
+
+    // The threads a failing main thread drops request the shutdown before its
+    // error is known, so nobody else may write the end then.
+    #[test]
+    fn a_main_thread_that_leaves_says_itself_why() {
+        let start = start(None);
+        start.shutdown.request();
+        assert!(!turns(&start, FIRST_FRAME_TIMEOUT - ONE_TURN));
+        let ended = start.result(Err(anyhow::anyhow!("no such output")));
+        assert_eq!(why(ended), "no such output");
+        assert!(!turns(&start, 2 * FIRST_FRAME_TIMEOUT));
+
+        // One that never leaves still ends, and after a signal at once.
+        let start = self::start(None);
+        start.shutdown.request();
+        assert!(turns(&start, FIRST_FRAME_TIMEOUT + START_LEAVE_GRACE));
+        let start = self::start(None);
+        start.shutdown.because(Cause::Signal);
+        assert!(turns(&start, START_LEAVE_GRACE));
+        assert_eq!(why(start.result(Ok(()))), "no reason");
     }
 }
 

@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod viewer;
+
 /// Length of the header before each frame's pixels.
 fn header_bytes() -> u64 {
     u64::try_from(kwin_mcp::viewer_stream::HEADER_BYTES).expect("header length")
@@ -232,9 +234,14 @@ impl Server {
 
     /// Calls a tool and returns its structured content.
     fn tool(&mut self, name: &str, arguments: Value) -> Value {
-        let reply = self.request("tools/call", json!({"name":name, "arguments":arguments}));
+        let reply = viewer::shown(name, || self.once(name, arguments.clone()));
         assert!(reply["error"].is_null(), "{name} failed: {reply}");
         reply["result"]["structuredContent"].clone()
+    }
+
+    /// The whole reply to one call, after which a viewer may still be starting.
+    fn once(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name":name, "arguments":arguments}))
     }
 
     /// viewer_open as an agent calls it that has looked at a screenshot (#1063).
@@ -1190,6 +1197,84 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
         },
     );
     drop(sweeper);
+    std::fs::remove_dir_all(home).expect("remove the test HOME");
+}
+
+// #1112: the window on this machine gets no CPU time while it starts. Neither
+// this server nor the session's machine ends it, and the next viewer_open
+// finds the same window.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Konsole, Vulkan, and input devices"]
+fn a_remote_viewer_that_starts_slowly_is_left_to_start() {
+    let home = home_with_secret("slow", "shared-secret-0123456789");
+    let desk = Desk::start(&home, 1600, 1000);
+    let listener = Listener::start(&home, &[]);
+    let host = listener.address.clone();
+    let mut server = Server::start(&home, "server", Some(&desk.display()), None);
+    let (session, workdir) = server.start_session(json!({"host":host, "width":1280, "height":720}));
+    server.tool(
+        "launch_app",
+        json!({"session_id":session, "command":scrolling_text(3600, 1), "window_timeout_seconds":40}),
+    );
+    // Held between its frame socket and its first picture.
+    let holding = std::thread::spawn({
+        let home = home.clone();
+        move || {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while Instant::now() < deadline {
+                for (pid, command) in viewers_under(&home) {
+                    let log = command
+                        .split_once(" --stream ")
+                        .and_then(|(_, rest)| rest.split(' ').nth(1))
+                        .and_then(|dir| {
+                            std::fs::read_to_string(Path::new(dir).join("viewer.log")).ok()
+                        });
+                    if log.is_some_and(|log| log.contains("waiting for a size for its window")) {
+                        signal(pid, "STOP");
+                        return pid;
+                    }
+                }
+            }
+            panic!("no viewer waited for its window");
+        }
+    });
+    server.tool("screenshot", json!({"session_id":session}));
+    std::thread::sleep(Duration::from_millis(1200));
+    let open = |server: &mut Server| {
+        let reply = server.once("viewer_open", json!({"session_id":session}));
+        reply["result"]["structuredContent"].clone()
+    };
+    let shown = open(&mut server);
+    let held = holding.join().expect("the viewer's process");
+    for shown in [shown, open(&mut server)] {
+        assert_eq!(shown["status"], "starting", "{shown}");
+        assert_eq!(shown["viewer"]["state"], "starting", "{shown}");
+        assert_eq!(shown["viewer"]["pid"], held, "{shown}");
+        assert_eq!(shown["host"], host, "{shown}");
+    }
+
+    signal(held, "CONT");
+    let mut again = Value::Null;
+    for _ in 0..5 {
+        again = open(&mut server);
+        if again["status"] != "starting" {
+            break;
+        }
+    }
+    let viewer = Viewer::opened(&again, "already_open", &host);
+    assert_eq!(viewer.pid, held, "another window took its place: {again}");
+    let sender = sender_pid(&workdir);
+    wait_for("frames, presented", Duration::from_secs(10), || {
+        (viewer.frames() > 0 && viewer.count("presented") > 0).then_some(())
+    });
+    let closed = server.tool("viewer_close", json!({"session_id":session}));
+    assert_eq!(closed["status"], "closed", "{closed}");
+    stopped("the viewer to exit after viewer_close", viewer.pid);
+    stopped("the sender to stop after viewer_close", sender);
+    server.tool("session_stop", json!({"session_id":session}));
+    desk.stop();
+    drop(server);
+    drop(listener);
     std::fs::remove_dir_all(home).expect("remove the test HOME");
 }
 
@@ -2513,6 +2598,102 @@ fn presenting(viewer: &Viewer, what: &str) -> Value {
         viewer.log_text()
     );
     counters
+}
+
+/// Opens the viewer of `session` and holds its frame sender back until the
+/// window has waited 300 ms for the first picture, longer than a waiting picture
+/// waits for a frame callback. The pictures then come one right after another.
+fn open_viewer_with_a_late_first_picture(server: &mut Server, home: &Path, session: &str) -> Value {
+    let running = |mode: &str| {
+        viewers_under(home)
+            .into_iter()
+            .find(|(_, command)| command.split_whitespace().any(|word| word == mode))
+    };
+    std::thread::scope(|scope| {
+        let holding = scope.spawn(|| {
+            let (_, command) = wait_for("the viewer", Duration::from_secs(20), || {
+                running("--stream")
+            });
+            let log = command
+                .split_whitespace()
+                .next_back()
+                .map(|dir| Path::new(dir).join("viewer.log"))
+                .expect("viewer directory");
+            let logged =
+                |line: &str| std::fs::read_to_string(&log).is_ok_and(|text| text.contains(line));
+            // The viewer's first word on the clipboard follows the sender's
+            // introduction, and the window is made after it.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut sender = None;
+            let sender = loop {
+                sender = sender.or_else(|| running("--stream-serve"));
+                if let Some((sender, _)) = sender.as_ref().filter(|_| logged("clipboard")) {
+                    break *sender;
+                }
+                assert!(Instant::now() < deadline, "the viewer has no sender");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            signal(sender, "STOP");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !logged("first host window redraw") && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            signal(sender, "CONT");
+            assert!(
+                text.contains("first host window redraw")
+                    && !text.contains("first PipeWire frame consumed"),
+                "the window did not wait for its first picture:\n{text}"
+            );
+        });
+        let opened = server.open_viewer(json!({"session_id":session}));
+        holding.join().expect("hold the frame sender back");
+        opened
+    })
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Konsole, Vulkan, and input devices"]
+fn a_window_that_waited_for_its_first_picture_is_drawn_when_the_compositor_asks() {
+    let home = home_with_secret("late", "shared-secret-0123456789");
+    let desk = Desk::start(&home, 1600, 1000);
+    let listener = Listener::start(&home, &[]);
+    let host = listener.address.clone();
+    let mut server = Server::start(&home, "server", Some(&desk.display()), None);
+    let (session, workdir) = server.start_session(json!({"host":host, "width":1280, "height":720}));
+    server.tool(
+        "launch_app",
+        json!({"session_id":session, "command":scrolling_text(3600, 1), "window_timeout_seconds":40}),
+    );
+    // The time a window waits for its first picture is not time in which the
+    // compositor asked for nothing (#1134). Whether the second picture is there
+    // when the first has been drawn is up to the machine, so there are five.
+    let drawn: Vec<(u64, u64)> = (0..5)
+        .map(|_| {
+            let opened = open_viewer_with_a_late_first_picture(&mut server, &home, &session);
+            let viewer = Viewer::opened(&opened, "opened", &host);
+            let sender = sender_pid(&workdir);
+            let counters = presenting(&viewer, "opened");
+            let closed = server.tool("viewer_close", json!({"session_id":session}));
+            assert_eq!(closed["status"], "closed", "{closed}");
+            stopped("the viewer to exit after viewer_close", viewer.pid);
+            stopped("the sender to stop after viewer_close", sender);
+            let count = |name: &str| counters[name].as_u64().expect("viewer counter");
+            (count("presented"), count("presented_unshown"))
+        })
+        .collect();
+    eprintln!("pictures drawn, and drawn without a frame callback: {drawn:?}");
+    assert!(
+        drawn.iter().all(|(_, unasked)| *unasked == 0),
+        "a window that waited for its first picture drew without frame callbacks: {drawn:?}"
+    );
+    server.tool("session_stop", json!({"session_id":session}));
+    assert_eq!(viewers_under(&home), [], "viewers or senders still run");
+    desk.stop();
+    drop(server);
+    drop(listener);
+    std::fs::remove_dir_all(home).expect("remove the test HOME");
 }
 
 #[test]
