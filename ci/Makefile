@@ -65,9 +65,9 @@ disk:
 	sudo umount root
 	truncate -s 4G swap
 	mkswap swap
-	sudo chmod 666 /dev/kvm
+	sudo modprobe vgem && sudo chmod 666 /dev/kvm /dev/dri/renderD* && ls -la /dev/dri
 	sudo apt-get update --quiet --quiet
-	sudo apt-get install --quiet --quiet --yes --no-install-recommends qemu-system-x86 > /dev/null
+	sudo apt-get install --quiet --quiet --yes --no-install-recommends qemu-system-x86 qemu-system-modules-opengl libgl1-mesa-dri libegl-mesa0 libgbm1 > /dev/null
 
 # A case is ran/FILE+NAME here: make has a meaning of its own for colons. A unit program
 # is unit/NAME, and all of its tests are one case.
@@ -91,6 +91,7 @@ RAM = 6G
 # needs sync objects. vgem has none.
 GRAPHICS := -device virtio-gpu-pci -device virtio-gpu-pci
 MODULES := uinput,fuse
+DISPLAY_ := none
 ran/unit/kwin_mcp: LIMIT = 1200
 $(filter ran/memory_pressure_e2e+%,$(mine)): LIMIT = 600
 $(filter ran/memory_pressure_e2e+%,$(mine)): RAM = 2432M
@@ -99,7 +100,7 @@ run: $(mine)
 $(mine):
 	@mkdir -p $@
 	@printf 'LIMIT=$(LIMIT)\n$(start)\n' > $@/case
-	@timeout --kill-after=10 $$(($(LIMIT) + 120)) qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m $(RAM) -nographic -vga none -no-reboot \
+	@timeout --kill-after=10 $$(($(LIMIT) + 120)) qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m $(RAM) -display $(DISPLAY_) -serial stdio -monitor none -vga none -no-reboot \
 		-kernel machine/kernel -initrd machine/initramfs \
 		-append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=false mitigations=off panic=-1 modules_load=$(MODULES)' \
 		-drive file=disk,if=virtio,format=raw,snapshot=on \

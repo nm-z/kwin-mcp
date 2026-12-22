@@ -1,0 +1,81 @@
+# Runs cases several times with the programs that a run of `desktop tests` has built, each
+# time in a job and a virtual machine of its own. The summary says how often each passed.
+#
+#	gh workflow run repeat.yml -f run=RUN -f cases=PATTERN -f times=7
+#
+# PATTERN is a regular expression for the names in the summary of that run.
+name: trial
+on:
+  push:
+    branches: [runner-trial]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      cases: ${{ steps.plan.outputs.cases }}
+      times: ${{ steps.plan.outputs.times }}
+      numbers: ${{ steps.plan.outputs.numbers }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - id: plan
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        run: >
+          (if [ "$INPUTS" = null ] || [ "$INPUTS" = '{}' ]; then cat source/ci/repeat.json; else echo "$INPUTS"; fi)
+          | jq -r '"run=\(.run|tonumber)", "cases=\(.cases|gsub("[\n\r]"; ""))", "times=\(.times|tonumber)", "numbers=\([range(1; (.times|tonumber) + 1)]|tojson)"'
+          | tee -a "$GITHUB_OUTPUT"
+      - id: kept
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: machine
+          key: machine-${{ hashFiles('source/ci/Dockerfile', 'source/ci/guest/**') }}
+          lookup-only: true
+      - if: steps.kept.outputs.cache-hit != 'true'
+        run: make -f source/ci/Makefile machine
+
+  cases:
+    name: time ${{ matrix.number }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {number: one, args: "GRAPHICS='-device virtio-gpu-gl-pci' DISPLAY_=egl-headless,rendernode=/dev/dri/renderD128"}
+          - {number: two, args: "GRAPHICS='-device virtio-gpu-gl-pci -device virtio-gpu-gl-pci' DISPLAY_=egl-headless,rendernode=/dev/dri/renderD128"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: machine
+          key: machine-${{ hashFiles('source/ci/Dockerfile', 'source/ci/guest/**') }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs
+          run-id: ${{ needs.plan.outputs.run }}
+          github-token: ${{ github.token }}
+      - run: make -f source/ci/Makefile disk
+      - env:
+          CASES: ${{ needs.plan.outputs.cases }}
+        run: make -f source/ci/Makefile --jobs=2 --keep-going run SHARD=1 SHARDS=1 ${{ matrix.args }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-${{ matrix.number }}
+          path: |
+            results-*.tsv
+            failed
+            ran/**/log
+            ran/**/console
+          retention-days: 14
+          overwrite: true
+
