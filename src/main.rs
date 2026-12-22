@@ -28589,7 +28589,7 @@ impl RemoteSessions {
         if hold.leaving {
             match &still {
                 Some((_, hosts, _)) => self.leave(hosts).await,
-                None => self.leave(&self.hosts.lock().await).await,
+                None => self.leave(&*self.hosts.lock().await).await,
             }
         }
         let sessions = self.sessions().clone();
