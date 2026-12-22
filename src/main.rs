@@ -28340,9 +28340,16 @@ struct SessionRouter {
     viewers: Arc<viewer_end::Viewers>,
     /// Graphics cards a KWin of this server could not use, for later sessions.
     unusable_cards: graphics_cards::Unusable,
-    /// For a connection to a `--listen` server: whether the caller ends with it,
-    /// as it said with [`remote::GOODBYE`].
-    goodbye: Arc<tokio::sync::watch::Sender<bool>>,
+    /// What the caller of a `--listen` server said on the connection this router
+    /// serves.
+    goodbye: Arc<tokio::sync::watch::Sender<Goodbye>>,
+}
+
+/// The latest [`remote::GOODBYE`] of a connection.
+#[derive(Clone, Copy, Default)]
+struct Goodbye {
+    number: u64,
+    ends: bool,
 }
 
 /// The least time left of a start's budget that is worth a second attempt.
@@ -28390,23 +28397,6 @@ impl RemoteHost {
     /// cancelled, so the peer's own channel is asked too (#960).
     fn open(&self) -> bool {
         !self.service.is_closed() && !self.service.peer().is_transport_closed()
-    }
-}
-
-/// Tells a listener whether this server ends with its connection to it
-/// ([`remote::GOODBYE`]).
-async fn say_goodbye(listener: &rmcp::Peer<rmcp::RoleClient>, ends: bool) {
-    let goodbye = rmcp::model::CustomNotification::new(
-        remote::GOODBYE,
-        Some(serde_json::json!({"ends": ends})),
-    );
-    let goodbye = rmcp::model::ClientNotification::CustomNotification(goodbye);
-    // A broken network does not hold it up: the socket takes it all the same.
-    if tokio::time::timeout(GOODBYE_WAIT, listener.send_notification(goodbye))
-        .await
-        .is_err()
-    {
-        eprintln!("remote: a listener could not be told whether this server ends");
     }
 }
 
@@ -28490,8 +28480,9 @@ struct RemoteSessions {
     /// session_id → the port on this machine's loopback that carries CDP
     /// connections to the session's CDP port on its machine (#961).
     cdp_forwards: std::sync::Mutex<std::collections::BTreeMap<String, CdpForward>>,
-    /// The serial of the next connection.
-    next_serial: std::sync::atomic::AtomicU64,
+    /// The latest serial of a connection, a loss or a goodbye. It goes on in the
+    /// next process image, for the listeners compare the numbers of the goodbyes.
+    last_serial: std::sync::atomic::AtomicU64,
     /// session_id → the viewer window on this machine. Held across a whole
     /// viewer_open or viewer_close, so they run one at a time.
     viewers: tokio::sync::Mutex<std::collections::BTreeMap<String, RemoteViewer>>,
@@ -28531,6 +28522,8 @@ struct RemoteRestore {
     /// Listeners that may have a session nobody has the ID of.
     #[serde(default)]
     unanswered: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    last_serial: u64,
     /// session_id → the CDP forward to keep, on the same local port.
     #[serde(default)]
     cdp_forwards: std::collections::BTreeMap<String, CdpForwardRestore>,
@@ -29153,11 +29146,12 @@ impl RemoteSessions {
         let mut hosts = self.hosts.lock().await;
         // Not before it is entered: one that breaks off until then was lost, and
         // `stay` takes the goodbye back on those that are entered.
-        if self.leaving.load(Ordering::Relaxed) {
-            say_goodbye(&peer, true).await;
+        let closing = self.closing.load(Ordering::Relaxed);
+        if closing || self.leaving.load(Ordering::Relaxed) {
+            self.say_goodbye(&peer, true).await;
         }
-        // `close` has emptied the map and does not see this connection.
-        if self.closing.load(Ordering::Relaxed) {
+        // `close` does not see this connection any more. It ends here.
+        if closing {
             return Err(unreachable("this server is ending".to_owned()));
         }
         hosts.insert(host.to_owned(), link);
@@ -29168,7 +29162,23 @@ impl RemoteSessions {
     }
     fn serial(&self) -> u64 {
         use std::sync::atomic::Ordering;
-        self.next_serial.fetch_add(1, Ordering::Relaxed)
+        self.last_serial.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    /// Tells a listener whether this server ends with its connection to it
+    /// ([`remote::GOODBYE`]).
+    async fn say_goodbye(&self, listener: &rmcp::Peer<rmcp::RoleClient>, ends: bool) {
+        let goodbye = rmcp::model::CustomNotification::new(
+            remote::GOODBYE,
+            Some(serde_json::json!({"ends": ends, "number": self.serial()})),
+        );
+        let goodbye = rmcp::model::ClientNotification::CustomNotification(goodbye);
+        // A broken network does not hold it up: the socket takes it all the same.
+        if tokio::time::timeout(GOODBYE_WAIT, listener.send_notification(goodbye))
+            .await
+            .is_err()
+        {
+            eprintln!("remote: a listener could not be told whether this server ends");
+        }
     }
     /// After a request on connection `serial` to `host` found it ended.
     async fn retire_connection(&self, host: &str, serial: u64) {
@@ -29197,15 +29207,18 @@ impl RemoteSessions {
         self.leaving
             .store(true, std::sync::atomic::Ordering::Relaxed);
         for link in hosts.values() {
-            say_goodbye(link.service.peer(), true).await;
+            self.say_goodbye(link.service.peer(), true).await;
         }
     }
-    /// Takes [`Self::leave`] back: this server goes on.
+    /// Takes [`Self::leave`] back: this server goes on, unless it has begun to end.
     async fn stay(&self) {
-        self.leaving
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering;
+        self.leaving.store(false, Ordering::Relaxed);
         for link in self.hosts.lock().await.values() {
-            say_goodbye(link.service.peer(), false).await;
+            if self.closing.load(Ordering::Relaxed) {
+                return;
+            }
+            self.say_goodbye(link.service.peer(), false).await;
         }
     }
     /// Before this server re-executes itself into `executable`: brings every
@@ -29263,6 +29276,7 @@ impl RemoteSessions {
             lost: self.lost().clone(),
             callers: self.callers().clone(),
             unanswered: self.unanswered().clone(),
+            last_serial: self.last_serial.load(std::sync::atomic::Ordering::Relaxed),
             ..Default::default()
         };
         let then = if heir.comes_back {
@@ -29348,6 +29362,8 @@ impl RemoteSessions {
         state: RemoteRestore,
         client: Option<rmcp::model::ClientInfo>,
     ) {
+        self.last_serial
+            .store(state.last_serial, std::sync::atomic::Ordering::Relaxed);
         *self.callers() = state.callers;
         *self.unanswered() = state.unanswered.clone();
         let mut hosts = self.hosts.lock().await;
@@ -29434,19 +29450,19 @@ impl RemoteSessions {
     /// Ends every connection with a goodbye, so that each listener stops this
     /// server's sessions. One whose connection is lost gets it if it is back by now.
     async fn close(self: &Arc<Self>) {
-        use std::sync::atomic::Ordering;
-        self.leaving.store(true, Ordering::Relaxed);
+        // From here on every connection that opens yet gets its goodbye and ends.
+        self.closing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let viewers = std::mem::take(&mut *self.viewers.lock().await);
         for viewer in viewers.into_values() {
             viewer.discard().await;
         }
         drop(std::mem::take(&mut *self.cdp_forwards()));
         self.reach_lost(SESSION_CONTROL_CLOSE_TIMEOUT).await;
-        self.closing.store(true, Ordering::Relaxed);
         let hosts = std::mem::take(&mut *self.hosts.lock().await);
         for (host, link) in hosts {
             eprintln!("remote: closing the connection to {host}; its sessions stop with it");
-            say_goodbye(link.service.peer(), true).await;
+            self.say_goodbye(link.service.peer(), true).await;
             let _ =
                 tokio::time::timeout(SESSION_CONTROL_CLOSE_TIMEOUT, link.service.cancel()).await;
         }
@@ -31085,10 +31101,18 @@ impl rmcp::ServerHandler for SessionRouter {
         _: rmcp::service::NotificationContext<rmcp::RoleServer>,
     ) {
         if self.listener_peer && notification.method == remote::GOODBYE {
-            let ends = notification
-                .params
-                .is_none_or(|params| params["ends"] != false);
-            self.goodbye.send_replace(ends);
+            let note = notification.params.unwrap_or_default();
+            let (Some(number), Some(ends)) = (note["number"].as_u64(), note["ends"].as_bool())
+            else {
+                return;
+            };
+            self.goodbye.send_if_modified(|latest| {
+                let newer = number > latest.number;
+                if newer {
+                    *latest = Goodbye { number, ends };
+                }
+                newer
+            });
         }
     }
     /// Every tool call, from the client or forwarded by another server. Once
@@ -33243,7 +33267,7 @@ async fn serve_listener_peer(
     }
     let mut why = "disconnected";
     let waits =
-        returns && !*goodbye.borrow() && !*stop.borrow() && !connection.replaced.is_cancelled();
+        returns && !goodbye.borrow().ends && !*stop.borrow() && !connection.replaced.is_cancelled();
     if waits && held() > 0 {
         let keep = remote_keep();
         eprintln!(
@@ -33254,7 +33278,7 @@ async fn serve_listener_peer(
         tokio::select! {
             () = connection.replaced.cancelled() => {}
             // It can be read after the end of the connection it came on.
-            _ = goodbye.wait_for(|ends| *ends) => {}
+            _ = goodbye.wait_for(|latest| latest.ends) => {}
             () = tokio::time::sleep(keep) => why = "did not come back",
             _ = stop.changed() => {}
         }

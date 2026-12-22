@@ -78,8 +78,9 @@ them. `KWIN_MCP_TEST_REMOTE_KEEP_SECONDS` shortens the 10 minutes in a debug bui
 `a_stop_under_way_is_finished_when_its_caller_comes_back_or_leaves` has a caller come
 back and leave, and a local server end, while a desktop of theirs expires. In `a_gap_that_ends_no_connection_is_noticed_and_outlived` the server's only
 way is a `pasta` that is stopped, so nothing but the keepalive tells of the gap.
-Five more are about a server that is replaced or gives up:
+Six more are about a server that is replaced or gives up:
 `a_reload_that_fails_keeps_the_sessions`,
+`a_goodbye_that_was_taken_back_stays_so_in_any_order`,
 `an_older_build_takes_no_session_that_it_could_not_come_back_for`,
 `a_client_that_leaves_during_a_reload_takes_its_sessions_along`,
 `a_session_that_was_given_up_is_stopped_at_its_listener` and
