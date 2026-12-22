@@ -91,14 +91,21 @@ impl Drop for Server {
 
 impl Server {
     fn start(fixture: &Fixture, name: &str, binary: &Path) -> Self {
-        Self::start_with(fixture, name, binary, &[])
+        Self::start_with(fixture, name, binary, &[], &[])
     }
 
-    fn start_with(fixture: &Fixture, name: &str, binary: &Path, env: &[(&str, &str)]) -> Self {
+    fn start_with(
+        fixture: &Fixture,
+        name: &str,
+        binary: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Self {
         let home = fixture.home();
         let stderr = fixture.0.join(format!("{name}.stderr"));
         let mut child = Command::new(binary)
             .args(["--autoclean", "--no-viewer"])
+            .args(args)
             .envs(env.iter().copied())
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", home.join(".cache"))
@@ -554,6 +561,11 @@ fn freeze(scope: &Path) {
     });
 }
 
+/// A server that neither freezes a desktop by itself nor resumes one that the test froze.
+fn start_without_memory_saver(fixture: &Fixture, binary: &Path) -> Server {
+    Server::start_with(fixture, "server", binary, &["--idle-reclaim", "0"], &[])
+}
+
 fn listed_session(server: &mut Server, session: &str) -> Value {
     let listed = server.tool("session_list", json!({}));
     listed["result"]["structuredContent"]["sessions"]
@@ -574,7 +586,7 @@ fn a_frozen_desktop_is_resumed_before_its_server_re_executes() {
     let fixture = Fixture::new("reexec-frozen");
     let binary = server_binary();
     let copy = installed_copy(&fixture, &binary);
-    let mut server = Server::start(&fixture, "server", &copy);
+    let mut server = start_without_memory_saver(&fixture, &copy);
     let (session, sandbox) = server.start_session();
     freeze(&scope_directory(sandbox));
 
@@ -594,7 +606,7 @@ fn a_new_image_resumes_a_desktop_it_finds_frozen() {
     let fixture = Fixture::new("reexec-finds-frozen");
     let binary = server_binary();
     let copy = installed_copy(&fixture, &binary);
-    let mut server = Server::start(&fixture, "server", &copy);
+    let mut server = start_without_memory_saver(&fixture, &copy);
     let (session, sandbox) = server.start_session();
 
     // Runs after the last act of the old image and before the first of the new one.
@@ -640,10 +652,16 @@ fn a_compositor_that_does_not_answer_holds_up_no_other_desktop() {
     let compositors = scope_processes(sandbox, "kwin_wayland");
     assert_eq!(compositors.len(), 1, "{compositors:?}");
     signal(compositors[0], nix::libc::SIGSTOP);
+    let mut other = Server::start(&fixture, "other", &binary);
 
     // The second time, the image that hands the desktop on never reached it either.
     for times in 1..=2 {
         install(&binary, &copy);
+        // Forwarded while the new image still waits for the silent compositor.
+        wait_until("the server re-executes", Duration::from_secs(40), || {
+            server.stderr().matches("reload: re-executing PID").count() == times
+        });
+        assert_serves(&mut other, &running);
         wait_for_reattachment(&server, times, 1);
         assert_serves(&mut server, &running);
         let entry = listed_session(&mut server, &silent);
@@ -859,6 +877,7 @@ fn session_stop_reports_a_cleanup_that_outlasts_its_limit() {
         &fixture,
         "server",
         &server_binary(),
+        &[],
         &[("KWIN_MCP_TEST_STOP_STORAGE_DELAY_MS", "40000")],
     );
     let (session, sandbox) = server.start_session();
