@@ -427,7 +427,7 @@ fn a_compositor_hung_on_a_graphics_card_is_started_again_without_it() {
     let warning = started["graphics_warning"].as_str().unwrap_or_default();
     assert!(
         warning.contains("KWin hung in its driver at an earlier start")
-            && warning.contains("draws in software"),
+            && warning.contains("KWin composites without OpenGL"),
         "{first}"
     );
     // The desktop is a working one: a program opens its window in it.

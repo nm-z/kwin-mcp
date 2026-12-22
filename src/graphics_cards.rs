@@ -69,9 +69,9 @@ impl Hidden {
             .collect::<Vec<_>>()
             .join("; ");
         let rest = if nodes.iter().any(|node| is_render_node(node)) {
-            "Another graphics card draws this session."
+            "Another graphics card draws this session.".to_owned()
         } else {
-            "No other card is left, so KWin draws in software without OpenGL: screenshot and the viewer do not work. A software DRM device (sudo modprobe vgem) makes them work in a new session."
+            format!("No other card is left, so {}", super::SOFTWARE_DRAWING)
         };
         Some(format!(
             "graphics card hidden from this session: {cards}. {rest}"
@@ -146,16 +146,24 @@ fn off_bus(device: &Path) -> bool {
         && identity == [0xff; 4]
 }
 
+/// The kernel driver of a device node's card.
+pub(super) fn driver(node: &Path) -> Option<String> {
+    device_driver(&device_of(Path::new(SYSFS_DRM), node)?)
+}
+
+fn device_driver(device: &Path) -> Option<String> {
+    std::fs::read_link(device.join("driver"))
+        .ok()?
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
 fn device_name(device: &Path) -> String {
     let address = device
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    match std::fs::read_link(device.join("driver"))
-        .ok()
-        .as_deref()
-        .and_then(Path::file_name)
-    {
-        Some(driver) => format!("{} {address}", driver.to_string_lossy()),
+    match device_driver(device) {
+        Some(driver) => format!("{driver} {address}"),
         None => address,
     }
 }
@@ -222,7 +230,7 @@ mod tests {
         let software = hidden.warning(&[]).unwrap_or_default();
         assert!(
             software.contains("0000:04:00.0: it no longer answers on the PCI bus")
-                && software.contains("draws in software")
+                && software.contains("No other card is left, so KWin composites without OpenGL")
                 && software.contains("screenshot and the viewer do not work"),
             "{software}"
         );

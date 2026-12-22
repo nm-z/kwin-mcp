@@ -198,14 +198,6 @@ impl Process {
     }
 }
 
-/// The kernel function a process or thread sleeps in, from its /proc directory.
-fn wait_channel(process: &Path) -> Option<String> {
-    std::fs::read_to_string(process.join("wchan"))
-        .ok()
-        .map(|symbol| symbol.trim().chars().take(48).collect::<String>())
-        .filter(|symbol| !symbol.is_empty() && symbol != "0")
-}
-
 fn in_graphics_driver(symbol: &str) -> bool {
     GRAPHICS_WAITS
         .iter()
@@ -241,11 +233,11 @@ fn compositor_processes(root: &Path) -> std::io::Result<Vec<Process>> {
                 .flatten()
                 .map(|item| item.path())
         };
-        let wait_channel = wait_channel(&entry.path());
+        let wait_channel = super::kernel_wait(&entry.path());
         let driver_wait = wait_channel
             .clone()
             .into_iter()
-            .chain(list("task").filter_map(|thread| self::wait_channel(&thread)))
+            .chain(list("task").filter_map(|thread| super::kernel_wait(&thread)))
             .find(|symbol| in_graphics_driver(symbol));
         let cards = list("fd")
             .filter_map(|descriptor| std::fs::read_link(descriptor).ok())
@@ -371,8 +363,17 @@ impl Facts {
     }
 }
 
-/// What the shell's exit status of KWin says: above the base it is a signal.
-fn exit_report(status: &str) -> String {
+/// How KWin ended, from the file the entrypoint writes its exit status to. The
+/// shell creates that file before it writes the status, so an empty one says
+/// nothing yet.
+pub(super) fn recorded_exit(exit_file: &Path) -> Option<String> {
+    let status = std::fs::read_to_string(exit_file).ok()?;
+    let status = status.trim();
+    (!status.is_empty()).then(|| exit_words(status))
+}
+
+/// A shell's exit status in words: above the base it is a signal.
+fn exit_words(status: &str) -> String {
     let signal = status
         .parse::<i32>()
         .ok()
@@ -380,9 +381,7 @@ fn exit_report(status: &str) -> String {
         .filter(|signal| *signal > 0)
         .map(|signal| format!(", killed by {}", super::signal_label(signal)))
         .unwrap_or_default();
-    format!(
-        "KWin has ended: {COMPOSITOR} exited with status {status}{signal} after creating its Wayland socket and before offering its input interface ({EIS_METHOD})"
-    )
+    format!("exited with status {status}{signal}")
 }
 
 /// Why there is no KWin to talk to.
@@ -532,10 +531,10 @@ impl Search<'_> {
 
     /// Why no KWin can appear any more, once its process or the sandbox ended.
     fn ended(&self, sandbox: &mut std::process::Child) -> Result<Option<String>, String> {
-        // The shell creates the file before it writes the status into it.
-        let status = std::fs::read_to_string(self.exit_file).unwrap_or_default();
-        if !status.trim().is_empty() {
-            return Ok(Some(exit_report(status.trim())));
+        if let Some(exit) = recorded_exit(self.exit_file) {
+            return Ok(Some(format!(
+                "KWin has ended: {COMPOSITOR} {exit} after creating its Wayland socket and before offering its input interface ({EIS_METHOD})"
+            )));
         }
         let status = sandbox
             .try_wait()
@@ -624,8 +623,8 @@ impl Search<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, Facts, Finding, HANG, Hang, Probe, Process, compositor_processes, exit_report,
-        in_graphics_driver,
+        Answer, Facts, Finding, HANG, Hang, Probe, Process, compositor_processes,
+        in_graphics_driver, recorded_exit,
     };
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -783,19 +782,24 @@ mod tests {
     }
 
     #[test]
-    fn an_exit_status_above_128_names_the_signal() {
-        let aborted = exit_report("134");
-        assert!(
-            aborted.starts_with(
-                "KWin has ended: kwin_wayland exited with status 134, killed by SIGABRT (signal 6)"
+    fn an_exit_status_above_128_names_the_signal() -> std::io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        assert_eq!(
+            recorded_exit(file.path()),
+            None,
+            "the shell has not written"
+        );
+        for (status, words) in [
+            (
+                "134\n",
+                "exited with status 134, killed by SIGABRT (signal 6)",
             ),
-            "{aborted}"
-        );
-        let refused = exit_report("1");
-        assert!(
-            refused.starts_with("KWin has ended: kwin_wayland exited with status 1 after creating"),
-            "{refused}"
-        );
+            ("1\n", "exited with status 1"),
+        ] {
+            std::fs::write(file.path(), status)?;
+            assert_eq!(recorded_exit(file.path()).as_deref(), Some(words));
+        }
+        Ok(())
     }
 
     #[test]
