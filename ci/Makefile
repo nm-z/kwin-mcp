@@ -5,11 +5,11 @@
 #	make -f source/ci/Makefile builder	builder.tar.zst: the image that compiles
 #	make -f source/ci/Makefile programs	programs.tar.zst and the list `cases`
 #	make -f source/ci/Makefile check	clippy and fmt
-#	make -f source/ci/Makefile disk		puts the programs on the disk of the machine
+#	make -f source/ci/Makefile disk		installs qemu and puts the programs on the disk
 #	make -f source/ci/Makefile run SHARD=1 SHARDS=10	the cases of one job
 #
 # Each case has a machine of its own, which starts for it and ends with it, so a case
-# finds nothing of another one. results.tsv gets a line for each, and failed/ has the
+# finds nothing of another one. results-SHARD.tsv gets a line for each, and failed/ has the
 # files of those that did not pass.
 SHELL := /usr/bin/bash
 .SHELLFLAGS := -euo pipefail -c
@@ -53,6 +53,8 @@ disk:
 	sudo chown -R 1000:1000 root/build
 	sudo umount root
 	sudo chmod 666 /dev/kvm
+	sudo apt-get update --quiet --quiet
+	sudo apt-get install --quiet --quiet --yes --no-install-recommends qemu-system-x86 > /dev/null
 
 # A case is ran/FILE+NAME here: make has a meaning of its own for colons. A unit program
 # is unit/NAME, and all of its tests are one case.
@@ -74,5 +76,5 @@ $(mine):
 		|| echo "$(case): the machine ended with $$?"
 	@touch $@/log $@/result
 	@awk -v name='$(case)' -f source/ci/judge.awk $@/result $@/log > $@/line
-	@cat $@/line | tee -a results.tsv
+	@cat $@/line | tee -a results-$(SHARD).tsv
 	@grep -q '^ok' $@/line || { mkdir -p $(patsubst ran%,failed%,$(@D)); mv $@ $(patsubst ran%,failed%,$@); }
