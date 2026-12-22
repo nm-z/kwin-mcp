@@ -1,0 +1,19 @@
+# Lets one user show a desktop of kwin-mcp the security key at home (#1137). kwin-mcp does
+# not install it. @USER@ is the user whose desktops may have the key.
+#
+# Install, as root:
+#	sed 's/@USER@/NAME/' 72-kwin-mcp-home-key.rules > /etc/udev/rules.d/72-kwin-mcp-home-key.rules
+#	echo uhid > /etc/modules-load.d/kwin-mcp-home-key.conf
+#	udevadm control --reload && modprobe uhid && udevadm trigger --settle /dev/uhid
+# Back, as root:
+#	rm /etc/udev/rules.d/72-kwin-mcp-home-key.rules /etc/modules-load.d/kwin-mcp-home-key.conf
+#	udevadm control --reload && setfacl --remove-all /dev/uhid
+# Without its last command the user keeps /dev/uhid until the next start of the machine:
+# udev leaves the rights of a node alone when no rule names them.
+#
+# With /dev/uhid a program can make any input device, as with /dev/uinput. The right is an
+# entry in the ACL and not OWNER: systemd drops nodes that belong to the account of a person.
+KERNEL=="uhid", SUBSYSTEM=="misc", OWNER="root", GROUP="root", MODE="0600", RUN+="/usr/bin/setfacl --modify user:@USER@:rw $devnode"
+# The node of such a key is for that user alone, not for whoever sits at the screen: the
+# number of this file is after 70-uaccess and before 73-seat-late.
+SUBSYSTEM=="hidraw", KERNELS=="0006:6B77:6B79.*", OWNER="root", GROUP="root", MODE="0600", TAG-="uaccess", RUN+="/usr/bin/setfacl --modify user:@USER@:rw $devnode"
