@@ -30233,7 +30233,7 @@ impl SessionRouter {
             let Some(host) = HostMemory::read() else {
                 continue;
             };
-            let desktops: Vec<LeftDesktop> = self.desktops_by_idle_time();
+            let desktops = self.desktops_by_idle_time();
             if host.relieved() {
                 for desktop in &desktops {
                     if desktop.service.saver.wake(&desktop.directory) {
@@ -32939,6 +32939,8 @@ async fn serve_client(
                 reattached = reattached => match reattached {
                     Ok(input) => input,
                     Err(error) => {
+                        // The records of the desktops name it.
+                        begin_shutdown(format!("the server could not go on: {error}"));
                         router.stop_left(desktops).await;
                         return Err(error.into());
                     }
