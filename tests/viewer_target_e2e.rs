@@ -1,7 +1,8 @@
 #![allow(clippy::expect_used)]
 
 //! The viewer and the session it shows (#911: #894, #895, #897), and the
-//! calls after which it opens (#1063).
+//! calls after which it opens (#1063), and what the agent hears when it ends
+//! (#1081).
 //!
 //! `viewer_close` for a session whose owning server is gone needs no desktop.
 //! The other cases start real isolated desktops and are ignored by default:
@@ -48,6 +49,8 @@ struct Server {
     stdin: Option<ChildStdin>,
     stdout: BufReader<std::process::ChildStdout>,
     next: u64,
+    /// What the server sent without being asked.
+    notices: Vec<Value>,
 }
 
 impl Drop for Server {
@@ -120,6 +123,7 @@ impl Server {
             stdin,
             stdout,
             next: 1,
+            notices: Vec::new(),
         };
         let reply = server.request(
             "initialize",
@@ -147,11 +151,13 @@ impl Server {
             let mut line = String::new();
             let read = self.stdout.read_line(&mut line).expect("read reply");
             assert!(read > 0, "server closed stdout before reply {id}");
-            if let Ok(message) = serde_json::from_str::<Value>(&line)
-                && message["id"] == id
-            {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if message["id"] == id {
                 return message;
             }
+            self.notices.push(message);
         }
     }
 
@@ -235,6 +241,76 @@ fn opened(reply: &Value) {
         .unwrap_or_default();
     assert_eq!(content["status"], "opened", "{reply}\n{log}");
     assert_eq!(content["viewer"]["state"], "ready", "{reply}\n{log}");
+}
+
+/// Runs the command a viewer_open names for hearing of the viewer's end, and
+/// checks that it is still waiting.
+fn on_end(reply: &Value) -> Child {
+    let command = reply["result"]["structuredContent"]["on_end"]["run_in_background_now"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no on_end command: {reply}"));
+    let mut words = command.split(' ');
+    let mut waiting = Command::new(words.next().expect("program"))
+        .args(words)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("run the on_end command");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        matches!(waiting.try_wait(), Ok(None)),
+        "{command} did not wait"
+    );
+    waiting
+}
+
+/// The line the command printed, which it must do soon after the end.
+fn heard(mut waiting: Child) -> String {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while matches!(waiting.try_wait(), Ok(None)) {
+        assert!(
+            Instant::now() < deadline,
+            "nobody told that the viewer ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = waiting.wait_with_output().expect("on_end output");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).expect("text")
+}
+
+/// Closes the viewer window of `session` on `desk` as its user does.
+fn close_window(desk: &mut Server, session: &str) {
+    let windows = desk.tool("window_list", json!({}));
+    let title = format!("kwin-viewer {session}");
+    let window = windows["result"]["structuredContent"]["windows"]
+        .as_array()
+        .and_then(|windows| {
+            windows.iter().find(|window| {
+                window["title"]
+                    .as_str()
+                    .is_some_and(|shown| shown.starts_with(&title))
+            })
+        })
+        .unwrap_or_else(|| panic!("no viewer window: {windows}"))["id"]
+        .clone();
+    desk.tool("window_activate", json!({"window_id":window}));
+    let pressed = desk.tool("keyboard_key", json!({"key":"alt+F4"}));
+    assert!(pressed["error"].is_null(), "{pressed}");
+}
+
+fn viewer_pid(reply: &Value) -> nix::unistd::Pid {
+    let pid = reply["result"]["structuredContent"]["viewer"]["pid"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no viewer: {reply}"));
+    nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid"))
+}
+
+fn first_text(reply: &Value) -> &str {
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text: {reply}"))
 }
 
 /// A desk whose screen the viewer windows open on, a server on that desk, and
@@ -478,6 +554,180 @@ fn a_viewer_opens_only_when_the_last_call_was_a_screenshot() {
     );
 }
 
+// #1081: the user closes the window. A command that waits returns at once, the
+// client gets a notification, and the next result of any kind starts with it.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn the_agent_hears_that_the_user_closed_the_viewer() {
+    require_e2e();
+    let fixture = Fixture::new("close");
+    let (mut desk, mut server, session, workdir) = dialog_session(&fixture.home());
+    let on = |mut arguments: Value| {
+        arguments["session_id"] = json!(session);
+        arguments
+    };
+    let paste = on(json!({"target":"host", "text":"prepared"}));
+    let early = server.tool("clipboard_write", paste.clone());
+    assert_eq!(
+        early["result"]["structuredContent"]["_viewer"]["state"], "none",
+        "{early}"
+    );
+
+    // One call fills the clipboard and then opens the window.
+    server.look(&session);
+    let shown = server.tool("viewer_open", on(json!({"clipboard":"246813"})));
+    opened(&shown);
+    let filled = desk.tool("clipboard_read", json!({}));
+    assert!(filled.to_string().contains("246813"), "{filled}");
+    let waiting = on_end(&shown);
+    let while_open = server.tool("window_list", on(json!({})));
+    assert!(
+        first_text(&while_open).starts_with("viewer: open since "),
+        "{while_open}"
+    );
+
+    close_window(&mut desk, &session);
+    let line = heard(waiting);
+    assert!(line.starts_with("viewer: closed by the user at "), "{line}");
+    assert!(line.contains("M, ") && line.contains(" s ago"), "{line}");
+    assert!(line.contains("on the screen: \"drawn-here"), "{line}");
+    let picture = line
+        .trim()
+        .rsplit_once("; picture: ")
+        .map(|(_, path)| PathBuf::from(path))
+        .unwrap_or_else(|| panic!("no picture: {line}"));
+    assert!(picture.starts_with(&workdir) && picture.exists(), "{line}");
+
+    let after = server.tool("screenshot", on(json!({})));
+    assert!(
+        first_text(&after).starts_with("viewer: closed by the user at "),
+        "{after}"
+    );
+    let told = &after["result"]["structuredContent"]["_viewer"];
+    assert_eq!(told["reason"], "closed_by_user", "{after}");
+    assert!(told["seconds_ago"].is_u64(), "{after}");
+    let failed = server.tool("screenshot", on(json!({"region":"none"})));
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("viewer: closed by the user at ")),
+        "{failed}"
+    );
+    let notices = &server.notices;
+    assert!(
+        notices.iter().any(|notice| {
+            notice["method"] == "notifications/message"
+                && notice["params"]["data"]["viewer"]["reason"] == "closed_by_user"
+        }),
+        "no notification: {notices:?}"
+    );
+    let log = std::fs::read_to_string(workdir.join("viewer.log")).expect("viewer log");
+    assert!(
+        log.lines()
+            .last()
+            .is_some_and(|last| last.starts_with("kwin-mcp: viewer closed by the user at ")),
+        "{log}"
+    );
+    let closed = server.tool("clipboard_write", paste);
+    assert_eq!(
+        closed["result"]["structuredContent"]["_viewer"]["reason"], "closed_by_user",
+        "{closed}"
+    );
+
+    // viewer_close says that the step is done.
+    server.tool("viewer_close", on(json!({})));
+    let done = server.tool("window_list", on(json!({})));
+    assert!(
+        done["result"]["structuredContent"]["_viewer"].is_null(),
+        "{done}"
+    );
+}
+
+// #1081: every other end of a viewer, each with its own word.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn every_end_of_a_viewer_has_its_own_word() {
+    use nix::sys::signal::{Signal, kill};
+    require_e2e();
+    let fixture = Fixture::new("ends");
+    let (_desk, mut server, session, _workdir) = dialog_session(&fixture.home());
+    let show = |server: &mut Server| {
+        server.look(&session);
+        let shown = server.tool("viewer_open", json!({"session_id":session}));
+        opened(&shown);
+        shown
+    };
+    for (signal, detail) in [
+        (Signal::SIGKILL, "(signal SIGKILL)"),
+        (
+            Signal::SIGTERM,
+            "(stopped by a signal from another program)",
+        ),
+    ] {
+        let shown = show(&mut server);
+        let waiting = on_end(&shown);
+        kill(viewer_pid(&shown), signal).expect("signal the viewer");
+        let line = heard(waiting);
+        assert!(line.starts_with("viewer: crashed at "), "{line}");
+        assert!(line.contains(detail), "{line}");
+        let next = server.tool("window_list", json!({"session_id":session}));
+        assert_eq!(
+            next["result"]["structuredContent"]["_viewer"]["reason"], "crashed",
+            "{next}"
+        );
+    }
+
+    let waiting = on_end(&show(&mut server));
+    server.tool("viewer_close", json!({"session_id":session}));
+    let line = heard(waiting);
+    assert!(
+        line.starts_with("viewer: closed by the agent at "),
+        "{line}"
+    );
+
+    // The session dies under its viewer.
+    let waiting = on_end(&show(&mut server));
+    let listed = server.tool("session_list", json!({}));
+    let sandbox = listed["result"]["structuredContent"]["sessions"][0]["sandbox_pid"]
+        .as_i64()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .unwrap_or_else(|| panic!("no sandbox: {listed}"));
+    kill(nix::unistd::Pid::from_raw(sandbox), Signal::SIGKILL).expect("end the session");
+    let line = heard(waiting);
+    assert!(
+        line.starts_with("viewer: ended with its session at "),
+        "{line}"
+    );
+    let dead = server.tool("window_list", json!({"session_id":session}));
+    assert_eq!(
+        dead["error"]["data"]["_viewer"]["reason"], "session_ended",
+        "{dead}"
+    );
+    server.tool("session_stop", json!({"session_id":session}));
+
+    // The agent ends the session, and then the server ends.
+    let (session, _) = server.session(800, 600);
+    server.look(&session);
+    let shown = server.tool("viewer_open", json!({"session_id":session}));
+    let waiting = on_end(&shown);
+    server.tool("session_stop", json!({"session_id":session}));
+    let line = heard(waiting);
+    assert!(
+        line.starts_with("viewer: ended with its session at "),
+        "{line}"
+    );
+    let (session, _) = server.session(800, 600);
+    server.look(&session);
+    let shown = server.tool("viewer_open", json!({"session_id":session}));
+    let waiting = on_end(&shown);
+    server.shut_down();
+    let line = heard(waiting);
+    assert!(
+        line.starts_with("viewer: ended with its session at "),
+        "{line}"
+    );
+}
+
 // #1063: the server that owns the session answers for the calls of others,
 // and the server the agent calls for the order of the agent's own.
 #[test]
@@ -486,7 +736,7 @@ fn a_viewer_opened_through_another_server_follows_the_same_rule() {
     require_e2e();
     let fixture = Fixture::new("via");
     let home = fixture.home();
-    let (_desk, mut owner, session, workdir) = dialog_session(&home);
+    let (mut desk, mut owner, session, workdir) = dialog_session(&home);
     let mut caller = Server::start(&home, &[], &["--autoclean"], &[]);
     let open = || ("viewer_open", json!({"session_id":session}));
 
@@ -504,7 +754,19 @@ fn a_viewer_opened_through_another_server_follows_the_same_rule() {
     refused(&changed, &workdir, "had finished");
 
     caller.look(&session);
-    opened(&caller.tool(open().0, open().1));
+    let shown = caller.tool(open().0, open().1);
+    opened(&shown);
+
+    // The agent that opened it hears of its end, not only the owner's (#1081).
+    let waiting = on_end(&shown);
+    close_window(&mut desk, &session);
+    let line = heard(waiting);
+    assert!(line.starts_with("viewer: closed by the user at "), "{line}");
+    let next = caller.tool("window_list", json!({"session_id":session}));
+    assert_eq!(
+        next["result"]["structuredContent"]["_viewer"]["reason"], "closed_by_user",
+        "{next}"
+    );
 }
 
 /// Entries of `directory` that are links into the sandbox's view of the

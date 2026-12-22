@@ -187,6 +187,24 @@ A successful `org.kde.kwin.Script.run` response does not verify the resulting wi
 
 **Starting kwin-mcp from a sandboxed client.** A client that runs inside its own sandbox (for example a Codex worker under `bwrap`) starts the server with `NoNewPrivs=1`, as does anything that client starts in turn (a mux, its shims, a test runner). `session_start` works there: the server starts the session's namespaces in an order that needs no privilege from `exec` (see `src/netns_holder.rs`), inside the client's sandbox, with the same scope, limits and teardown. The session is built on what that sandbox sees, not on the host outside it. `session_start` still fails with `setting up uid map: Operation not permitted` or `cannot create the session's user and network namespaces` when the client's sandbox forbids nested user namespaces altogether (`bwrap --disable-userns`, a seccomp filter, `user.max_user_namespaces=0`); the error reports the settings it saw. Start the server outside such a sandbox: set the client's server command to `systemd-run --user --quiet --wait --pipe --collect /path/to/kwin-mcp --width 1920 --height 1080 …` (`--pipe` keeps the stdio transport; the unit runs from the user manager).
 
+**When the viewer ends.** The server watches the viewer's process and tells its end, with the time, the title of the active window, a picture of the whole screen (`viewer-end-TIME.png` beside `viewer.log`) and one of these reasons:
+
+| Reason | What happened |
+| --- | --- |
+| `closed_by_user` | The window was closed. |
+| `closed_by_agent` | `viewer_close`. |
+| `crashed` | The viewer failed, or another program ended it; `detail` has the error, exit status or signal. |
+| `connection_lost` | The viewer lost the session's picture, the connection to the session's machine, or the desktop it was on, and the session did not end with it. |
+| `session_ended` | The session stopped, expired or died, or its server exited. |
+
+The agent hears it in three ways:
+
+- `viewer_open` returns `on_end.run_in_background_now`, the command `kwin-mcp --viewer-end SERVER_PID SESSION_ID`. It returns the moment the viewer ends and prints one line, for example `viewer: closed by the user at 5:52:10 PM, 2 s ago; on the screen: "Sign in"; picture: /…/viewer-end-1.png`. A client that tells its agent when a background command ends wakes an idle agent this way.
+- Every result and error of that session starts with the viewer's state, from `viewer_open` until `viewer_close`: `viewer: open since …`, or the line above. Structured results have it in `_viewer`. `clipboard_write target=host` also says when no viewer is open to paste into.
+- The client gets a `notifications/message` with logger `viewer`.
+
+When what the user waits for is ready after a viewer was closed, click its box, take a screenshot, and call `viewer_open` with `clipboard`: it fills this desktop's clipboard and then opens the window.
+
 **Viewer on a host with no desktop.** `viewer_open` shows the session on the screen of the host the server runs on. When that host has no desktop session (a headless build or GPU box, or a worker that cannot reach one), it reports `unavailable` with the reason and a ready command: `kwin-viewer --remote HOST /tmp/kwin-mcp-<pid>-<n> WIDTH HEIGHT`. Run that command on the machine whose screen should show the session, inside its logged-in desktop session (from an SSH shell there it finds the user's `wayland-N` socket in `XDG_RUNTIME_DIR` or `/run/user/<uid>` by itself; with no live socket it says so). That machine must reach HOST over SSH without a prompt (`BatchMode=yes`, so key or agent authentication; a password prompt makes it fail immediately), and `kwin-viewer` must exist at the same path on HOST (set `KWIN_VIEWER_REMOTE_BIN` otherwise). The viewer shows the session and forwards input to it; closing it or stopping the session ends it. The server reaches the desktop even when logind lists no active Wayland session, as long as a live `wayland-N` socket is in the runtime directory.
 
 Pass `--autoclean` to remove the server-owned workdir and its disk-backed overlay cache after stop, failed start, timeout, transport close, launching-client death, or SIGTERM/SIGINT/SIGHUP. Cleanup repairs permissions only inside those directories and does not follow symlinks. If either removal fails, `session_stop` reports the failing path and keeps ownership for a retry. Without the flag, the workdir remains after stop. Because `host_shared_dir` is that workdir, files host tools wrote there are deleted with it; `session_start` reports `workdir_removed_on_stop: true` (and `ttl_minutes`) when this server runs with `--autoclean` or `--ttl`, so copy outputs elsewhere before `session_stop`.
