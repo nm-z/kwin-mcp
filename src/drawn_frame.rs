@@ -90,12 +90,17 @@ impl<'a> DrawnFrame<'a> {
             host: None,
         };
         for &(window, origin) in hosts {
-            let Ok(picture) = picture_of(window, screenshots, errors).await else {
-                break;
+            let picture = match picture_of(window, screenshots).await {
+                Ok(picture) => picture,
+                Err(missing) => {
+                    errors.push(missing.reason);
+                    if missing.unanswered {
+                        break;
+                    }
+                    continue;
+                }
             };
-            if let Some(picture) = picture
-                && let Some(looks) = shows(&picture, &edges(&drawn.leaves, origin))
-            {
+            if let Some(looks) = shows(&picture, &edges(&drawn.leaves, origin)) {
                 for (leaf, look) in drawn.leaves.iter_mut().zip(looks) {
                     leaf.look = look;
                 }
@@ -138,7 +143,8 @@ impl<'a> DrawnFrame<'a> {
     }
 }
 
-/// Whether the picture of `window` shows `popup`, an untitled frame with these bounds.
+/// Whether the picture of `window` shows `popup`, an untitled frame with these bounds,
+/// or why there is no picture to tell.
 /// `own` is the frame of the window itself and its bounds, from which those of the popup
 /// are measured. An element counts when it is there and what the window has below it is
 /// not: "Dismiss" of the hidden popup lies around the star of "Bookmark this tab".
@@ -149,14 +155,13 @@ pub(crate) async fn shows_popup(
     window: &WindowSnapshot,
     own: (&atspi::ObjectRefOwned, Bounds),
     screenshots: &KWinScreenShot2Proxy<'_>,
-    errors: &mut Vec<String>,
-) -> bool {
+) -> Result<bool, String> {
     let mut leaves = leaves(bus, popup).await;
     // What is scrolled away has its place outside the popup.
     leaves.retain(|leaf| inside(leaf.bounds, bounds));
-    let Ok(Some(picture)) = picture_of(window, screenshots, errors).await else {
-        return false;
-    };
+    let picture = picture_of(window, screenshots)
+        .await
+        .map_err(|missing| missing.reason)?;
     let elements = edges(&leaves, own.1);
     let mut seen = Vec::with_capacity(leaves.len());
     for (leaf, element) in leaves.iter().zip(&elements) {
@@ -169,9 +174,7 @@ pub(crate) async fn shows_popup(
                 }),
         );
     }
-    // The marked row of a list has edges of its own, so half of two rows is enough.
-    let there = seen.iter().filter(|seen| **seen).count();
-    there > 0 && there * 2 >= seen.len()
+    Ok(mostly(&seen))
 }
 
 /// The bounds of what a window's own frame has at the center of these bounds. A browser
@@ -199,38 +202,39 @@ async fn beneath(
     Some(crate::atspi_node(&below).await.ok()?.bounds)
 }
 
+/// Why there is no picture of a window.
+struct NoPicture {
+    reason: String,
+    /// KWin did not answer in time, so it is not asked for the next one either.
+    unanswered: bool,
+}
+
 /// The picture of the window as KWin draws it: with its subsurfaces, also when others
-/// cover it, and without the popups that are windows of their own. None when it could not
-/// be taken or has another size than the window; an error when KWin did not answer.
+/// cover it, and without the popups that are windows of their own.
 async fn picture_of(
     window: &WindowSnapshot,
     screenshots: &KWinScreenShot2Proxy<'_>,
-    errors: &mut Vec<String>,
-) -> Result<Option<Frame>, tokio::time::error::Elapsed> {
+) -> Result<Frame, NoPicture> {
+    let missing = |unanswered: bool, why: &str| NoPicture {
+        reason: format!("picture of window {}: {why}", window.id),
+        unanswered,
+    };
     let capture = tokio::time::timeout(
         crate::scaled_for_pressure(PICTURE_TIMEOUT),
         crate::capture_source_inner(screenshots, Some(&window.id), false),
     );
     let picture = match capture.await {
         Ok(Ok(picture)) => picture,
-        Ok(Err(error)) => {
-            errors.push(format!(
-                "picture of window {}: {}",
-                window.id, error.message
-            ));
-            return Ok(None);
-        }
-        Err(elapsed) => {
-            errors.push(format!(
-                "picture of window {}: KWin did not answer",
-                window.id
-            ));
-            return Err(elapsed);
-        }
+        Ok(Err(error)) => return Err(missing(false, &error.message)),
+        Err(_) => return Err(missing(true, "KWin did not answer")),
     };
     let size = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
     let whole = (0, 0, size(picture.0), size(picture.1));
-    Ok(crate::find_ui_frame_aligned(window, whole).then_some(picture))
+    if crate::find_ui_frame_aligned(window, whole) {
+        Ok(picture)
+    } else {
+        Err(missing(false, "it has another size than the window"))
+    }
 }
 
 /// The shown windows of application `app` that a frame of it can be drawn into, the
@@ -452,17 +456,18 @@ fn mostly(seen: &[bool]) -> bool {
 
 /// Whether the picture shows an element of a popup. A row of a list reaches to the edges
 /// of its popup, and a button fills a small one: those have quiet space within their
-/// bounds instead of around them.
+/// bounds instead of around them. A marked row and the last one above a popup's round
+/// corners have it as far from both ends as the row is high.
 fn is_there(picture: &Frame, elements: &[[i64; 4]], element: [i64; 4]) -> bool {
     let [left, top, right, bottom] = element;
+    let (width, height) = (right - left, bottom - top);
+    let within = |end: i64| {
+        let inner = [left + end, top + RING, right - end, bottom - RING];
+        width > 2 * end && height > 2 * RING && look_at(picture, &[], inner) != Look::Absent
+    };
     look_at(picture, elements, element) != Look::Absent
-        || right - left > 2 * RING
-            && bottom - top > 2 * RING
-            && look_at(
-                picture,
-                &[],
-                [left + RING, top + RING, right - RING, bottom - RING],
-            ) != Look::Absent
+        || within(RING)
+        || width > 4 * height && within(height)
 }
 
 /// An element is there when something is drawn in its bounds and quiet space is around
@@ -631,6 +636,31 @@ mod tests {
             write(&mut page, [left + 40, top + 8, left + 160, top + 32], WHITE);
             assert!(is_there(&page, &rows, row), "{row:?} in the open list");
         }
+    }
+
+    /// With one suggestion the address bar's list is a marked row above round corners.
+    #[test]
+    fn issue1122_a_marked_row_alone_is_there() {
+        let row = [60, 40, 420, 80];
+        let mut picture = blank(WHITE);
+        fill(&mut picture, [60, 20, 420, 84], PANEL);
+        for (cut, y) in [(1, 78), (2, 79), (3, 80), (5, 81), (8, 82), (12, 83)] {
+            fill(&mut picture, [60, y, 60 + cut, y + 1], WHITE);
+            fill(&mut picture, [420 - cut, y, 420, y + 1], WHITE);
+        }
+        assert!(!is_there(&picture, &[row], row), "nothing is written");
+        // The mark: a bar at the left end, and a lighter ground with a round right end.
+        fill(&mut picture, [64, 40, 396, 80], [60, 60, 60]);
+        fill(&mut picture, [396, 50, 404, 70], [60, 60, 60]);
+        fill(&mut picture, [60, 40, 64, 78], [168, 199, 250]);
+        write(&mut picture, [116, 48, 230, 72], WHITE);
+        assert!(is_there(&picture, &[row], row));
+        // Text that runs through the row's place is not one.
+        let mut page = blank(WHITE);
+        for top in (0..240).step_by(19) {
+            write(&mut page, [2, top, 478, top + 19], PANEL);
+        }
+        assert!(!is_there(&page, &[row], row));
     }
 
     /// "Dismiss" of the popup that is not open lies around the star of the address bar,

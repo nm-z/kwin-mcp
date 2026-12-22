@@ -14592,6 +14592,10 @@ impl ClickRefusal<'_> {
                     ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_UNSEEN => format!(
                         "{named}: its frame has no window of its own, as with a browser's prompt, and no picture of a window of its application shows it; bring the tab it belongs to to the front and retry, or take a screenshot and use mouse_click with the position seen there"
                     ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_NO_PICTURE => format!(
+                        "{named}: it is in a popup without a window of its own, and whether that is open is read from the picture of the browser window, which could not be taken ({}); retry",
+                        first["picture_error"].as_str().unwrap_or_default()
+                    ),
                     ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_RIVALS => {
                         let titles: Vec<String> = std::iter::once(&first["prompt"])
                             .chain(first["other_prompts"].as_array().into_iter().flatten())
@@ -16898,6 +16902,9 @@ const FRAME_LINK_SHARED_CAPTION: &str = "caption_shared_by_windows";
 const FRAME_LINK_PICTURE: &str = "seen_in_window_picture";
 /// The frame has no window of its own, and its application's windows do not show it.
 const FRAME_LINK_UNSEEN: &str = "not_seen_in_window_pictures";
+/// The popup has no window of its own, and KWin gave no picture of the active window
+/// that would tell whether it is open.
+const FRAME_LINK_NO_PICTURE: &str = "window_picture_unavailable";
 /// The frame has no window of its own, and a window shows it or another one like it.
 const FRAME_LINK_RIVALS: &str = "prompts_look_alike";
 
@@ -16985,6 +16992,8 @@ struct FramePlace<'a> {
     link: &'static str,
     /// The windows that can cover them.
     others: std::borrow::Cow<'a, [WindowSnapshot]>,
+    /// Why there is no picture, for `FRAME_LINK_NO_PICTURE`.
+    trouble: Option<String>,
 }
 
 /// KWin's own window of a popup with these bounds, which opened from `window`, whose own
@@ -21547,6 +21556,7 @@ impl KwinMcp {
                 origin: own.1,
                 link: FRAME_LINK_POPUP,
                 others: std::borrow::Cow::Owned(others),
+                trouble: None,
             });
         }
         let screenshots = KWinScreenShot2Proxy::builder(&conn)
@@ -21556,18 +21566,18 @@ impl KwinMcp {
             .await
             .map_err(KwinError::from)?;
         let shown =
-            drawn_frame::shows_popup(bus, popup.0, popup.1, window, own, &screenshots, errors)
-                .await;
-        let (window, origin, link) = if shown {
-            (Some(window), own.1, FRAME_LINK_POPUP)
-        } else {
-            (None, popup.1, FRAME_LINK_UNSEEN)
+            drawn_frame::shows_popup(bus, popup.0, popup.1, window, own, &screenshots).await;
+        let (window, origin, link, trouble) = match shown {
+            Ok(true) => (Some(window), own.1, FRAME_LINK_POPUP, None),
+            Ok(false) => (None, popup.1, FRAME_LINK_UNSEEN, None),
+            Err(reason) => (None, popup.1, FRAME_LINK_NO_PICTURE, Some(reason)),
         };
         Ok(FramePlace {
             window,
             origin,
             link,
             others: std::borrow::Cow::Borrowed(windows),
+            trouble,
         })
     }
 
@@ -22129,7 +22139,7 @@ impl KwinMcp {
                             },
                         ),
                     };
-                    let mut placed = FramePlace { window, origin, link, others: std::borrow::Cow::Borrowed(&windows) };
+                    let mut placed = FramePlace { window, origin, link, others: std::borrow::Cow::Borrowed(&windows), trouble: None };
                     // A popup that has a match still has to be found on the screen.
                     let mut unplaced = parents[index].filter(|_| popup);
                     let surface = serde_json::json!({"application":app_name,"frame_title":frame_node.name,
@@ -22139,7 +22149,7 @@ impl KwinMcp {
                     let listed = |placed: &FramePlace, mut node: AtspiNode, path: String| {
                         let (x, y, w, h) = node.bounds;
                         let (fx, fy, fw, fh) = frame_node.bounds;
-                        if popup && placed.window.is_none() {
+                        if popup && placed.link == FRAME_LINK_UNSEEN {
                             node.states.retain(|state| state != "visible");
                         } else if popup
                             && x + w / 2 >= fx && y + h / 2 >= fy
@@ -22151,6 +22161,9 @@ impl KwinMcp {
                         let mut matched = find_ui_native_match(&node, placed.window, &placed.others, placed.origin);
                         if placed.link != FRAME_LINK_TITLE {
                             matched["window_association"] = serde_json::json!(placed.link);
+                        }
+                        if let Some(reason) = &placed.trouble {
+                            matched["picture_error"] = serde_json::json!(reason);
                         }
                         // Which prompt it is: the buttons of two sites' prompts are named alike.
                         if place.is_some() {
@@ -33686,6 +33699,19 @@ mod startup_report_tests {
         let (cause, text) = explain(None, false, std::slice::from_ref(&unseen), &[], &[]);
         assert_eq!(cause, "frame_not_paired_with_window");
         assert!(text.contains("tab") && text.contains("retry"), "{text}");
+        // A popup of which KWin gave no picture is not called closed (#1122).
+        let untold = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"window_picture_unavailable",
+                "picture_error":"picture of window {front}: KWin did not answer"}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&untold), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(
+            text.contains("KWin did not answer") && text.contains("retry"),
+            "{text}"
+        );
         // Two sites' prompts that the picture does not tell apart: both are named.
         let rival = element(
             "button",

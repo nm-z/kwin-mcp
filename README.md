@@ -1641,7 +1641,8 @@ the titles of the others. An untitled frame is a popup of the active window
 active window's picture shows its elements, as for a bubble, an extension's popup or the
 list below the address bar. Chrome keeps a popup of its address bar loaded before it is
 first shown: the elements of one that is not open have `visible: false` and are not
-clicked. The active window's elements are searched
+clicked. When KWin gives no picture, the association is `window_picture_unavailable`,
+`picture_error` has the reason and nothing is clicked. The active window's elements are searched
 and listed first, so a time limit cuts off other windows. `role: "text"` includes
 static text, labels, paragraphs and headings. With a `role` and `exact` or
 `whole_word`, a control of that role is also returned for a label inside it
