@@ -17307,14 +17307,17 @@ fn one_entry_each(
     answered: &[String],
 ) -> Vec<serde_json::Value> {
     // Of two shown windows whose pages have one title, a copy does not say which it is in.
+    // One of them may not have answered the page's search in time. In one window several
+    // documents can have one title, as a page without one and its inline frames.
     let pages: Vec<&ShownPage> = pages
         .iter()
         .filter(|page| {
-            answered
-                .iter()
-                .filter(|title| **title == page.title)
-                .count()
-                == 1
+            let answers = answered.iter().filter(|title| **title == page.title);
+            answers.count() == 1
+                && pages.iter().all(|other| {
+                    other.title != page.title
+                        || (&other.bus, &other.frame) == (&page.bus, &page.frame)
+                })
         })
         .collect();
     let mut paired = vec![false; natives.len()];
@@ -36895,6 +36898,21 @@ mod ui_match_context_tests {
             &twice,
         );
         assert_eq!(entries.len(), 4);
+        // Nor when the page's search was answered for one of the two alone. An inline
+        // frame of the same title in the same window does not matter.
+        let second_window = ShownPage {
+            frame: "/frame/2".to_owned(),
+            ..page("shop")
+        };
+        for (other, expected) in [(second_window, 2), (page("shop"), 1)] {
+            let entries = one_entry_each(
+                vec![front.clone()],
+                vec![native("Buy now", bought)],
+                &[page("shop"), other],
+                &["shop".to_owned()],
+            );
+            assert_eq!(entries.len(), expected);
+        }
         // A control without a name is none that has one.
         assert_eq!(
             listed(
