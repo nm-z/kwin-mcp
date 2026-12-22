@@ -473,10 +473,16 @@ fn listener_initialize(address: &str, secret: &str) -> Value {
     )
 }
 
-/// One message and its answer over a WebSocket of its own to `path` at
-/// `authority`, by hand (RFC 6455: a masked text frame out, one unmasked frame
-/// back). `headers` are more handshake lines, each ending in CRLF.
+/// One message and its answer over a WebSocket of its own to `path` at `authority`.
 fn websocket_call(authority: &str, path: &str, headers: &str, request: &Value) -> Value {
+    let mut stream = websocket(authority, path, headers);
+    websocket_send(&mut stream, request);
+    websocket_read(&mut stream)
+}
+
+/// A WebSocket to `path` at `authority` by hand (RFC 6455). `headers` are more
+/// handshake lines, each ending in CRLF.
+fn websocket(authority: &str, path: &str, headers: &str) -> TcpStream {
     use std::io::Read;
     let mut stream = std::net::TcpStream::connect(authority).expect("connect");
     stream
@@ -499,7 +505,12 @@ fn websocket_call(authority: &str, path: &str, headers: &str, request: &Value) -
         "{}",
         String::from_utf8_lossy(&head)
     );
-    let payload = request.to_string().into_bytes();
+    stream
+}
+
+/// Sends `message` as one masked text frame.
+fn websocket_send(stream: &mut TcpStream, message: &Value) {
+    let payload = message.to_string().into_bytes();
     let mask = [7u8, 3, 1, 9];
     let mut frame = vec![0x81];
     match u8::try_from(payload.len()) {
@@ -518,6 +529,11 @@ fn websocket_call(authority: &str, path: &str, headers: &str, request: &Value) -
             .map(|(byte, key)| byte ^ key),
     );
     stream.write_all(&frame).expect("send frame");
+}
+
+/// The next message, in one unmasked frame.
+fn websocket_read(stream: &mut TcpStream) -> Value {
+    use std::io::Read;
     let mut header = [0u8; 2];
     stream.read_exact(&mut header).expect("frame header");
     let length = match header[1] & 0x7f {
@@ -1545,7 +1561,104 @@ fn a_reload_that_fails_keeps_the_sessions() {
     let record = record_with_status(&mut server, &session, "running");
     assert_eq!(record["sandbox_pid"], sandbox, "{record}");
 
+    // The goodbye of the next image is newer than all that this one said.
+    let whole = std::fs::read(binary()).expect("read the binary");
+    install(&program, &whole, 0o755);
+    wait_for_log(
+        &log,
+        "reload: kept the connection",
+        1,
+        Duration::from_secs(60),
+    );
+    signal(&server.child, "TERM");
+    assert!(
+        exited(sandbox, Duration::from_secs(30)),
+        "the listener did not take the last goodbye"
+    );
+
     drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A control connection to a listener by hand, as the caller with `token`.
+struct Caller(TcpStream);
+
+impl Caller {
+    fn connect(listener: &Listener, secret: &str, token: &str) -> Self {
+        let headers = format!("Authorization: Bearer {secret}\r\nx-kwin-mcp-caller: {token}\r\n");
+        let stream = websocket(&listener.address, "/", &headers);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("read timeout");
+        let mut caller = Self(stream);
+        caller.answer(1, "initialize", initialize_params());
+        let initialized = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+        websocket_send(&mut caller.0, &initialized);
+        caller
+    }
+
+    fn answer(&mut self, id: u64, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        websocket_send(&mut self.0, &request);
+        loop {
+            let message = websocket_read(&mut self.0);
+            if message["id"] == id {
+                return message;
+            }
+        }
+    }
+
+    /// Says goodbye, or takes it back, and gives the listener time to handle it.
+    fn goodbye(&mut self, number: u64, ends: bool) {
+        let note = json!({"jsonrpc":"2.0", "method":kwin_mcp::remote::GOODBYE,
+            "params":{"number":number, "ends":ends}});
+        websocket_send(&mut self.0, &note);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, and pasta"]
+fn a_goodbye_that_was_taken_back_stays_so_in_any_order() {
+    let secret = "order-secret-0123456789";
+    let home = home_with_secret("order", Some(secret));
+    let listener = patient_listener(&home);
+    let token = "0123456789abcdef0123456789abcdef";
+    let mut caller = Caller::connect(&listener, secret, token);
+    let started = caller.answer(
+        2,
+        "tools/call",
+        json!({"name":"session_start", "arguments":{"width":1280, "height":720}}),
+    );
+    assert!(started["error"].is_null(), "{started}");
+    let listed = caller.answer(
+        3,
+        "tools/call",
+        json!({"name":"session_list", "arguments":{}}),
+    );
+    let sandbox = listed["result"]["structuredContent"]["sessions"][0]["sandbox_pid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no sandbox: {listed}"));
+
+    // The listener handles the second note before the first one.
+    caller.goodbye(2, false);
+    caller.goodbye(1, true);
+    drop(caller);
+    assert!(
+        !exited(sandbox, Duration::from_secs(8)),
+        "the listener took the older of the two notes"
+    );
+
+    // The caller is back, and ends.
+    let mut caller = Caller::connect(&listener, secret, token);
+    caller.goodbye(3, true);
+    drop(caller);
+    assert!(
+        exited(sandbox, Duration::from_secs(20)),
+        "the listener did not take the goodbye"
+    );
+
     drop(listener);
     let _ = std::fs::remove_dir_all(home);
 }

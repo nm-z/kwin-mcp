@@ -43,7 +43,9 @@ const TICKET_HEADER: &str = "x-kwin-mcp-frame-ticket";
 const CALLER_HEADER: &str = "x-kwin-mcp-caller";
 /// Notification of a caller about the end of its connection. With `ends` true the
 /// caller ends with it, and the listener stops its sessions then; `ends` false
-/// takes that back. A connection that ends without it was lost.
+/// takes that back. The one with the highest `number` counts, because two that
+/// arrive together are handled in any order. A connection that ends without it was
+/// lost.
 pub const GOODBYE: &str = "notifications/kwin-mcp/goodbye";
 /// Environment variable that hands a viewer the ticket of its frame socket.
 pub const TICKET_ENV: &str = "KWIN_VIEWER_FRAME_TICKET";
