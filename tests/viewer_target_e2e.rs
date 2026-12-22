@@ -634,6 +634,26 @@ fn the_agent_hears_that_the_user_closed_the_viewer() {
         "{closed}"
     );
 
+    // What the user does in the viewer changes the screen: a screenshot from
+    // before that does not count, nor does the server's own picture. Alt+F4
+    // reaches the viewer as keys.
+    server.look(&session);
+    let shown = server.tool("viewer_open", on(json!({})));
+    opened(&shown);
+    let waiting = on_end(&shown);
+    server.look(&session);
+    close_window(&mut desk, &session);
+    heard(waiting);
+    let changed = server.tool("viewer_open", on(json!({})));
+    let content = &changed["result"]["structuredContent"];
+    assert_eq!(content["status"], "not_opened", "{changed}");
+    assert!(
+        content["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("used the viewer")),
+        "{changed}"
+    );
+
     // viewer_close says that the step is done.
     server.tool("viewer_close", on(json!({})));
     let done = server.tool("window_list", on(json!({})));

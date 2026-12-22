@@ -8280,10 +8280,14 @@ impl KwinMcp {
 
     /// Why no screenshot shows the screen as it is now, if none does. The
     /// transport only knows its own client's calls; this also counts those of
-    /// other clients, and a call that still ran when the screenshot was taken.
+    /// other clients, a call that still ran when the screenshot was taken, and
+    /// what the user did in a viewer on this or another machine.
     fn screen_unseen(&self) -> Option<String> {
-        let screen = lock_plain(&self.screen);
-        (screen.seen != Some(screen.started)).then(|| "No screenshot was taken after the last call that can change this session's screen had finished.".to_owned())
+        let marker = std::fs::metadata(self.path.join(VIEWER_INPUT_ACTIVITY_FILE));
+        let user_input = marker.and_then(|marker| marker.modified()).ok();
+        lock_plain(&self.screen)
+            .unseen(user_input)
+            .map(str::to_owned)
     }
 
     fn new(display: DisplayConfig) -> Self {
@@ -26091,8 +26095,40 @@ fn changes_screen(name: &str) -> bool {
 struct ScreenChanges {
     started: u64,
     finished: u64,
-    /// `started` when the last successful screenshot began, if nothing ran then.
-    seen: Option<u64>,
+    /// The last successful screenshot, if nothing ran when it began.
+    seen: Option<Look>,
+}
+
+/// The moment a screenshot began: `started` and the time then.
+#[derive(Clone, Copy)]
+struct Look {
+    started: u64,
+    at: std::time::SystemTime,
+}
+
+impl ScreenChanges {
+    /// A screenshot that begins now, unless a call that can change the screen
+    /// is running.
+    fn look(&self) -> Option<Look> {
+        (self.started == self.finished).then(|| Look {
+            started: self.started,
+            at: std::time::SystemTime::now(),
+        })
+    }
+
+    /// Why the last screenshot does not show the screen as it is now, if it
+    /// does not. `user_input` is when the user last did something in a viewer;
+    /// closing the window changes nothing on the session's screen.
+    fn unseen(&self, user_input: Option<std::time::SystemTime>) -> Option<&'static str> {
+        match self.seen {
+            Some(look) if look.started == self.started => user_input
+                .is_some_and(|input| input >= look.at)
+                .then_some("The user used the viewer after the last screenshot was taken."),
+            _ => Some(
+                "No screenshot was taken after the last call that can change this session's screen had finished.",
+            ),
+        }
+    }
 }
 
 /// Counts one such call as running until it is dropped.
@@ -29449,11 +29485,6 @@ impl SessionRouter {
             .entries()
             .ok()
             .and_then(|mut sessions| sessions.remove(session));
-        if let Some(local) = &local {
-            // The user had the session in hand until now, so no screenshot
-            // before now shows what a new viewer would (#1063).
-            drop(ScreenChange::begin(&local.screen));
-        }
         // A session that ends takes its viewer's connection along first.
         if end.reason == Reason::ConnectionLost
             && let Some(local) = &local
@@ -29960,10 +29991,7 @@ impl SessionRouter {
         // Counted before submitting, even if the operation then fails after
         // partial input, and until it has ended.
         let change = changes_screen(&request.name).then(|| ScreenChange::begin(&session.screen));
-        let before = {
-            let screen = lock_plain(&session.screen);
-            (screen.started == screen.finished).then_some(screen.started)
-        };
+        let look = lock_plain(&session.screen).look();
         let looked =
             request.name == "screenshot" && context.extensions.get::<OwnPicture>().is_none();
         let execution = session.clone();
@@ -30022,7 +30050,7 @@ impl SessionRouter {
                 .as_ref()
                 .is_ok_and(|response| response.is_error != Some(true))
         {
-            lock_plain(&session.screen).seen = before;
+            lock_plain(&session.screen).seen = look;
         }
         let result = if !start && !stop && result.is_err() {
             match session.check_liveness().await {
@@ -33379,6 +33407,31 @@ mod startup_report_tests {
             ..window
         };
         assert!(same.compact().get("resourceName").is_none());
+    }
+
+    // #1063, #1081.
+    #[test]
+    fn a_screenshot_counts_until_a_call_or_the_user_changes_the_screen() {
+        use super::ScreenChanges;
+        let mut screen = ScreenChanges::default();
+        assert!(screen.unseen(None).is_some());
+        screen.seen = screen.look();
+        assert_eq!(screen.unseen(None), None);
+        // The user was active before the screenshot, then during or after it.
+        let now = std::time::SystemTime::now();
+        assert_eq!(screen.unseen(Some(std::time::UNIX_EPOCH)), None);
+        assert!(
+            screen
+                .unseen(Some(now))
+                .is_some_and(|why| why.contains("user"))
+        );
+        // A call that still runs leaves nothing to look at.
+        screen.started += 1;
+        assert!(screen.unseen(None).is_some());
+        assert!(screen.look().is_none());
+        screen.finished += 1;
+        screen.seen = screen.look();
+        assert_eq!(screen.unseen(None), None);
     }
 
     #[test]

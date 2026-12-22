@@ -3028,6 +3028,33 @@ fn viewer_opens_on_demand_and_closes_without_stopping_session() {
         "viewer_open did not recreate the host window: pid={reopened_pid} opened={reopened}"
     );
 
+    // Closing the window changes nothing in the session: a screenshot taken
+    // while the viewer was open still shows it (#1081).
+    look(&mut client, json!({}));
+    let windows = viewer_windows(reopened_pid);
+    let close_window = Command::new("kdotool")
+        .env("KDE_SESSION_VERSION", "6")
+        .args(["windowclose", windows[0].as_str()])
+        .output()
+        .expect("close host viewer window again");
+    assert!(close_window.status.success(), "{close_window:?}");
+    assert!(
+        wait_for_viewer_windows(reopened_pid, 0).is_empty(),
+        "host window close left the viewer window visible"
+    );
+    let reopened = call_tool(&mut client, 1_081, "viewer_open", json!({}));
+    assert_eq!(
+        reopened["result"]["structuredContent"]["status"],
+        json!("opened"),
+        "{reopened}"
+    );
+    let reopened_pid = u32::try_from(
+        reopened["result"]["structuredContent"]["viewer"]["pid"]
+            .as_u64()
+            .expect("viewer pid"),
+    )
+    .expect("pid fits");
+
     let closed = call_tool(&mut client, 8, "viewer_close", json!({}));
     assert_eq!(
         closed["result"]["structuredContent"]["status"],
