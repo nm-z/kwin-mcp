@@ -19,6 +19,14 @@ page read returns no password value, cookie, storage or script text; without
 CDP it checks the AT-SPI targets and the `cdp_unavailable` refusal; the third
 case types over the name in Chrome's save dialog with `replace=true`.
 
+`tests/host_browser_profile_e2e.rs` checks both kinds of session (#1070) on a
+made-up host profile in a private HOME: Chrome visits a local page there that sets
+a cookie and a Local Storage key, and marker files stand in for other browsers.
+The default session must find neither, keep nothing for the next one and leave the
+host files byte-identical; a session with `host_browser_profile` must open the page
+signed in. A third case needs no desktop and reads the texts a client gets. Run it
+the same way.
+
 `tests/default_profile_cdp_e2e.rs` covers the CDP port on the default profile
 of Google Chrome and Microsoft Edge (#948), each case on a synthetic profile in
 a private HOME, so no account data is involved: a launch without

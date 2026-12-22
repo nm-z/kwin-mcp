@@ -1,7 +1,7 @@
 # Gemini rich-text delivery receipt (#378)
 
 This opt-in real-site check uses the production stdio server and an owned
-isolated desktop. It uses the signed-in Chrome profile copied by `session_start`;
+isolated desktop. It uses the Chrome profile copied by `session_start` with `host_browser_profile: true`;
 it does not control an existing host browser window. KDE Wayland, Google Chrome,
 and a Gemini account exposing Flash High are required. It performs no model
 request: the synthetic prompt is typed once and never submitted.
