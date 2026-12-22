@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod viewer;
+
 /// Length of the header before each frame's pixels.
 fn header_bytes() -> u64 {
     u64::try_from(kwin_mcp::viewer_stream::HEADER_BYTES).expect("header length")
@@ -232,9 +234,14 @@ impl Server {
 
     /// Calls a tool and returns its structured content.
     fn tool(&mut self, name: &str, arguments: Value) -> Value {
-        let reply = self.request("tools/call", json!({"name":name, "arguments":arguments}));
+        let reply = viewer::shown(name, || self.once(name, arguments.clone()));
         assert!(reply["error"].is_null(), "{name} failed: {reply}");
         reply["result"]["structuredContent"].clone()
+    }
+
+    /// The whole reply to one call, after which a viewer may still be starting.
+    fn once(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name":name, "arguments":arguments}))
     }
 
     /// viewer_open as an agent calls it that has looked at a screenshot (#1063).
@@ -1231,12 +1238,15 @@ fn a_remote_viewer_that_starts_slowly_is_left_to_start() {
             panic!("no viewer waited for its window");
         }
     });
-    let shown = server.open_viewer(json!({"session_id":session}));
+    server.tool("screenshot", json!({"session_id":session}));
+    std::thread::sleep(Duration::from_millis(1200));
+    let open = |server: &mut Server| {
+        let reply = server.once("viewer_open", json!({"session_id":session}));
+        reply["result"]["structuredContent"].clone()
+    };
+    let shown = open(&mut server);
     let held = holding.join().expect("the viewer's process");
-    for shown in [
-        shown,
-        server.tool("viewer_open", json!({"session_id":session})),
-    ] {
+    for shown in [shown, open(&mut server)] {
         assert_eq!(shown["status"], "starting", "{shown}");
         assert_eq!(shown["viewer"]["state"], "starting", "{shown}");
         assert_eq!(shown["viewer"]["pid"], held, "{shown}");
@@ -1246,7 +1256,7 @@ fn a_remote_viewer_that_starts_slowly_is_left_to_start() {
     signal(held, "CONT");
     let mut again = Value::Null;
     for _ in 0..5 {
-        again = server.tool("viewer_open", json!({"session_id":session}));
+        again = open(&mut server);
         if again["status"] != "starting" {
             break;
         }

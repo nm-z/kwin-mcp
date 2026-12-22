@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod viewer;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -162,6 +164,11 @@ impl Server {
     }
 
     fn tool(&mut self, name: &str, arguments: Value) -> Value {
+        viewer::shown(name, || self.tool_once(name, arguments.clone()))
+    }
+
+    /// One call, after which a viewer may still be starting.
+    fn tool_once(&mut self, name: &str, arguments: Value) -> Value {
         self.request("tools/call", json!({"name":name, "arguments":arguments}))
     }
 
@@ -873,7 +880,7 @@ fn a_viewer_that_starts_slowly_is_left_to_start() {
     };
     server.look(&session);
     let holding = hold_next_viewer(&server, &workdir);
-    let shown = server.tool("viewer_open", on(json!({})));
+    let shown = server.tool_once("viewer_open", on(json!({})));
     let held = holding.join().expect("the viewer's process");
     starting(&shown);
     let viewer = viewer_pid(&shown);
@@ -906,7 +913,7 @@ fn a_viewer_that_starts_slowly_is_left_to_start() {
     drop(held);
     let mut again = Value::Null;
     for _ in 0..5 {
-        again = server.tool("viewer_open", on(json!({})));
+        again = server.tool_once("viewer_open", on(json!({})));
         if again["result"]["structuredContent"]["status"] != "starting" {
             break;
         }
@@ -960,7 +967,7 @@ fn a_viewer_whose_desktop_does_not_answer_ends_with_that_reason() {
     server.look(&session);
     let held = Held::new(nix::unistd::Pid::from_raw(compositor));
     let began = Instant::now();
-    let shown = server.tool("viewer_open", json!({"session_id":session}));
+    let shown = server.tool_once("viewer_open", json!({"session_id":session}));
     starting(&shown);
     assert!(
         shown["result"]["structuredContent"]["viewer"]["phase"]
