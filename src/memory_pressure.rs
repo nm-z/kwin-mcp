@@ -12,7 +12,7 @@
 //! - `Tight`: idle desktops are frozen too, so their timers cannot bring the pages
 //!   back. The next tool call for one, or a host with RAM to spare, resumes it.
 //! - `Exhausted` for [`EXHAUSTED_BEFORE_STOP`], with no swap left to page out to:
-//!   one idle desktop, the largest, is stopped, at most one on the host in
+//!   one idle desktop is stopped (see [`to_stop`]), at most one on the host in
 //!   [`BETWEEN_STOPS`].
 //!
 //! A desktop is frozen while it is paged out and runs on afterwards. The kernel does not
@@ -143,6 +143,11 @@ impl HostMemory {
         !below(self.available, RELIEVED_PERCENT, self.total)
     }
 
+    /// Bytes of RAM missing until the host is no longer exhausted.
+    pub(crate) fn missing(self) -> u64 {
+        (self.total / 100 * EXHAUSTED_PERCENT).saturating_sub(self.available)
+    }
+
     fn can_page_out(self) -> bool {
         self.swap_total > 0 && !below(self.swap_free, SWAP_RESERVE_PERCENT, self.swap_total)
     }
@@ -185,6 +190,16 @@ pub(crate) fn thaw_unit(unit: &str) {
     thaw(&PathBuf::from(format!(
         "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}"
     )));
+}
+
+/// Which idle desktop an exhausted host stops. `held` is the RAM and swap of each, the
+/// longest idle first. The first that has the `missing` bytes is enough, and the one
+/// least likely to be missed; when none has them, the largest gives the most.
+pub(crate) fn to_stop(held: &[u64], missing: u64) -> Option<usize> {
+    held.iter().position(|bytes| *bytes >= missing).or_else(|| {
+        let largest = held.iter().enumerate().max_by_key(|(_, bytes)| **bytes)?;
+        Some(largest.0)
+    })
 }
 
 #[derive(Default)]
@@ -527,6 +542,15 @@ mod tests {
     fn a_host_is_exhausted_only_once_swap_is_gone_too() {
         assert_eq!(host(49_999, 5_000, "0.00").level(), Level::Tight);
         assert_eq!(host(49_999, 4_999, "0.00").level(), Level::Exhausted);
+    }
+
+    #[test]
+    fn the_longest_idle_desktop_that_is_enough_is_stopped() {
+        assert_eq!(host(40_000, 0, "0.00").missing(), 10_000 * 1024);
+        assert_eq!(to_stop(&[30, 90, 60], 20), Some(0));
+        assert_eq!(to_stop(&[10, 60, 90], 50), Some(1));
+        assert_eq!(to_stop(&[10, 90, 60], 100), Some(1));
+        assert_eq!(to_stop(&[], 1), None);
     }
 
     #[test]

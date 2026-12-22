@@ -613,7 +613,7 @@ the host once a second and makes room with its own idle desktops first (#1066):
 | any, for a desktop idle ten times as long as needed (10 minutes by default) | It is paged out to swap once, so that a sudden job finds the RAM free. It runs on afterwards. |
 | under 25% of RAM available | Every idle desktop is paged out once, the longest idle first and one at a time, until enough is available. It runs on afterwards. |
 | under 10%, or under 25% with tasks waiting on memory for 10% of the last 10 s | Idle desktops are also frozen, so their timers do not bring the pages back. |
-| under 5%, and under 5% of swap free, for 10 s | One idle desktop, the largest, is stopped; at most one on the machine in 30 s. |
+| under 5%, and under 5% of swap free, for 10 s | One idle desktop is stopped; at most one on the machine in 30 s. It is the longest idle of those whose RAM and swap end the shortage, or the largest when none is enough. |
 
 A desktop is idle when it has had no tool call for `--idle-reclaim SECONDS` (default
 60; 0 turns all of this off), has no open viewer, and used less than a tenth of a CPU
@@ -628,10 +628,15 @@ frozen. Swap that is compressed RAM (zram) frees less than the desktop's size. T
 goes through `memory.reclaim`, which the kernel does not count as memory pressure
 (`/proc/pressure/memory`), unlike the same work done while an allocation waits.
 
+A desktop that is stopped for its RAM is killed without closing its browser, which would
+first need its memory back. What was not saved in it is lost, and so is a cookie that a
+page changed in the last 30 s before the desktop was frozen; Chrome has written older ones.
+
 This makes a stall less likely; it does not stop a watchdog that ends every session
 when one happens. A job that takes all the RAM within seconds still causes one while the
-desktops have only just become idle, or while they are in use. A server that was itself
-killed takes its sessions with it.
+desktops are in use, or have only just become idle and are still being written to swap:
+2 GB take 34 to 38 s on a disk that takes 200 MB/s. A server that was itself killed takes
+its sessions with it.
 
 `session_list` shows for each running desktop, under `memory`, its anonymous, file,
 shared and unreclaimable bytes and, in `parts`, the anonymous and swapped bytes of

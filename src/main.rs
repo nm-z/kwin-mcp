@@ -8056,6 +8056,7 @@ impl KwinMcp {
         self.end_desktop(
             guard,
             expired,
+            false,
             SESSION_LIFECYCLE_STATE_SESSION_EXPIRED,
             SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
         )
@@ -8064,11 +8065,13 @@ impl KwinMcp {
 
     /// Ends a desktop that nobody asked to end: records why, releases it and cleans
     /// up after it. `death` is recorded first, so a reader sees the desktop or its
-    /// status, never neither.
+    /// status, never neither. Its applications are closed first unless they were
+    /// `killed` already.
     async fn end_desktop(
         &self,
         mut desktop: tokio::sync::RwLockWriteGuard<'_, Option<Session>>,
         death: serde_json::Value,
+        killed: bool,
         state: &str,
         reason: &str,
     ) {
@@ -8076,7 +8079,14 @@ impl KwinMcp {
         let ended = desktop.take();
         drop(desktop);
         if let Some(session) = ended {
-            teardown_blocking(session).await;
+            if killed {
+                let _ = tokio::task::spawn_blocking(move || {
+                    teardown(session, &StopProgress::default())
+                })
+                .await;
+            } else {
+                teardown_blocking(session).await;
+            }
         }
         let workdir_cleanup = match self.workdir.remove() {
             WorkdirCleanup::Retained { dir, error } => {
@@ -8547,16 +8557,19 @@ impl KwinMcp {
         if !self.unused(session, threshold) {
             return false;
         }
-        let resident = session
+        let (ram, swap) = session
             .scope
             .memory_snapshot(session.sandbox_child.id())
-            .map_or(0, |memory| memory.current);
+            .map_or((0, 0), |memory| {
+                (memory.current, memory.swap_current.unwrap_or(0))
+            });
         let summary = format!(
-            "this server stopped the desktop, idle for {} s, for the {} MiB of RAM it held: the {} for {} s, and no idle desktop could be paged out any further",
+            "this server stopped the desktop, idle for {} s, for the {} MiB of RAM and {} MiB of swap it held, because the host has been out of both for {} s and no idle desktop could be paged out any further: the {}",
             session.last_activity.elapsed().as_secs(),
-            resident >> 20,
-            host.describe(),
-            memory_pressure::EXHAUSTED_BEFORE_STOP.as_secs()
+            ram >> 20,
+            swap >> 20,
+            memory_pressure::EXHAUSTED_BEFORE_STOP.as_secs(),
+            host.describe()
         );
         eprintln!("memory: {}: {summary}", self.session_id);
         let mut death = serde_json::json!({
@@ -8570,9 +8583,18 @@ impl KwinMcp {
         if session.scope.memory_max != 0 {
             death["memory_max_bytes"] = serde_json::json!(session.scope.memory_max);
         }
+        // Closing the browser first would need its pages back in RAM, of which there is
+        // none. Chrome writes a cookie to disk within 30 s, so what a page changed by
+        // itself right before the desktop was frozen is all that can be lost.
+        if let Some(directory) =
+            session_scope_cgroup_directory(session.sandbox_child.id(), &session.scope.unit)
+        {
+            kill_scope(&directory);
+        }
         self.end_desktop(
             guard,
             death,
+            true,
             SESSION_LIFECYCLE_STATE_SESSION_DIED,
             SESSION_LIFECYCLE_REASON_HOST_MEMORY,
         )
@@ -10186,6 +10208,14 @@ fn scope_processes_by_cgroup(directory: &Path) -> Vec<i32> {
         .collect()
 }
 
+/// The kernel's own kill of a whole scope. It reaches members that left the process
+/// group, and frozen ones without running them.
+fn kill_scope(directory: &Path) {
+    if let Err(error) = std::fs::write(directory.join("cgroup.kill"), "1") {
+        eprintln!("cleanup: could not kill {}: {error}", directory.display());
+    }
+}
+
 /// Wait up to `wait` for a stopped session's scope to empty. Returns what is
 /// still in it afterwards, or None once it is empty or gone.
 fn wait_for_scope_exit(unit: &str, directory: &Path, wait: Duration) -> Option<serde_json::Value> {
@@ -10199,12 +10229,11 @@ fn wait_for_scope_exit(unit: &str, directory: &Path, wait: Duration) -> Option<s
         if started.elapsed() >= wait {
             break members;
         }
-        // The scope was stopped and its group killed. Whatever is left gets
-        // the kernel's own kill of the whole cgroup once more, which reaches
-        // members that left the process group.
+        // The scope was stopped and its group killed. Whatever is left is killed
+        // with the scope once more.
         if !killed && started.elapsed() >= wait / 4 {
             killed = true;
-            let _ = std::fs::write(directory.join("cgroup.kill"), "1");
+            kill_scope(directory);
         }
         std::thread::sleep(SCOPE_EXIT_POLL);
     };
@@ -17229,7 +17258,7 @@ impl SessionLifecycleRecord {
                 SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT
             ) | (
                 SESSION_LIFECYCLE_STATE_SESSION_DIED,
-                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED
+                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED | SESSION_LIFECYCLE_REASON_HOST_MEMORY
             ) | (
                 SESSION_LIFECYCLE_STATE_START_FAILED,
                 SESSION_LIFECYCLE_REASON_START_FAILED
@@ -28841,14 +28870,17 @@ impl SessionRouter {
                 exhausted_since = None;
                 continue;
             };
+            let idle: Vec<&MemoryDesktop> = desktops
+                .iter()
+                .filter(|desktop| desktop.service.unused_for(threshold))
+                .collect();
+            let held: Vec<u64> = idle.iter().map(|desktop| desktop.held).collect();
             let since = *exhausted_since.get_or_insert_with(std::time::Instant::now);
             if since.elapsed() >= memory_pressure::EXHAUSTED_BEFORE_STOP
                 && turn.may_stop()
-                && let Some(largest) = desktops
-                    .iter()
-                    .filter(|desktop| desktop.service.unused_for(threshold))
-                    .max_by_key(|desktop| desktop.resident)
-                && largest.service.stop_for_memory(host, threshold).await
+                && let Some(chosen) = memory_pressure::to_stop(&held, host.missing())
+                && let Some(desktop) = idle.get(chosen)
+                && desktop.service.stop_for_memory(host, threshold).await
             {
                 turn.stopped();
                 exhausted_since = None;
@@ -28898,10 +28930,11 @@ impl SessionRouter {
             let desktop = MemoryDesktop {
                 id,
                 idle: session.last_activity.elapsed(),
-                resident: session
-                    .scope
-                    .memory_snapshot(pid)
-                    .map_or(0, |memory| memory.current),
+                held: session.scope.memory_snapshot(pid).map_or(0, |memory| {
+                    memory
+                        .current
+                        .saturating_add(memory.swap_current.unwrap_or(0))
+                }),
                 directory,
                 service: service.clone(),
             };
@@ -29064,7 +29097,8 @@ struct MemoryDesktop {
     service: KwinMcp,
     directory: PathBuf,
     idle: Duration,
-    resident: u64,
+    /// RAM and swap, in bytes.
+    held: u64,
 }
 
 impl SessionRouter {
