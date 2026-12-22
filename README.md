@@ -236,6 +236,21 @@ Then pass `host` to `session_start` on the local server: a hostname or IP addres
 
 Without `host`, or with `host: "local"`, the session runs on this machine.
 
+**The machine with the most room.** With a list of machines, a `session_start` without `host` goes to the one with the most room ([#1075](https://github.com/nm-z/kwin-mcp/issues/1075)). The list is `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/session-hosts.json`, and every machine can have the same one:
+
+```json
+{"daemon": "placement.sock",
+ "hosts": {"desk": "desk.lan", "rack": "rack.lan:47913"}}
+```
+
+`daemon` is the Unix socket of a daemon that knows the room of every machine, below `$XDG_RUNTIME_DIR` when the path is relative. `hosts` has the daemon's name of each machine and its address for `host`. kwin-mcp ranks nothing itself. It sends the daemon one line of JSON and reads one line. An answer has `"ok":true`, or `"ok":false` with `error`, one word, and `text`, one line for a person:
+
+- `{"v":1,"id":1,"op":"place","for":"kwin-mcp desktop","needs":{"memory_mib":1152,"cores":1}}` takes room for one desktop. `"target"` is added for one machine (`local` for this one), and `"not"` with the machines that did not answer. The answer names the machine, says whether it is this one, and has a lease and the numbers of all machines.
+- `{"v":1,"id":1,"op":"bind","lease":ID,"pid":PID}` ties the lease to the desktop, so its room is free again when the desktop ends. The kwin-mcp that runs the desktop says it to the daemon on its own machine, so a listener needs the list too.
+- `{"v":1,"id":1,"op":"end","lease":ID,"target":NAME}` gives back a lease that no desktop was started with.
+
+The result has `placement`: the machine, its numbers, and `why`. A session stays on this machine when it needs something of it (`host_browser_profile`, `host_secrets`, `host_write_paths`, `writable_paths`, `security_keys`), when `launch_app` starts it, or when the daemon gives no answer within 10 seconds. When no machine has room, nothing is started and the error has the numbers. A machine that `host` names is used even when it has no room.
+
 **Shared secret.** Both sides read `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/remote-secret`: one line of printable ASCII, in a regular file owned by the user with mode 0600. Copy the same file to every machine. The listener refuses to start when the file is missing, empty, or readable by group or others; it accepts only peers whose WebSocket handshake presents the secret (`Authorization: Bearer`, compared in constant time) and answers others with 401. The secret is never logged. The connection is plain `ws://`, so the secret and all session traffic cross the network unencrypted: bind a LAN address and do not expose the port beyond a trusted network.
 
 **Host needs.** A machine that hosts sessions needs `kwin`, `passt` and `bubblewrap`, read/write access to `/dev/uinput` for the listener's user, and a DRM device under `/dev/dri`. On a compute-only GPU host with no DRM driver loaded (NVIDIA without `nvidia-drm`), KWin before 6.8 composites with QPainter and screen capture is cancelled; `session_start` then returns `graphics_warning`. KWin 6.8 does not draw there at all, and `session_start` fails. Load the software device: `echo vgem | sudo tee /etc/modules-load.d/vgem.conf`, a udev rule `SUBSYSTEM=="drm", DRIVERS=="vgem", MODE="0666"`, then `sudo modprobe vgem`.
@@ -478,8 +493,45 @@ owned desktops; the attachment response identifies the selected foreign desktop.
 Only stop an attached session when the user requests it. An exited owner or a
 stopped session cannot be revived by attachment.
 
-Nested mounts under HOME require separate overlays. Regular files directly in
-their ancestor directories are copied into the private session. For files larger
+### Mounts below HOME
+
+A session gets one overlay over HOME. The kernel refuses it when a mount lies
+below HOME (a network share, a FUSE mount, another overlay): a user namespace may
+not see what such a mount covers. Each folder beside the mounts then gets an
+overlay of its own, several hundred in a large HOME, and the kernel logs two lines
+for each.
+
+Root can end this once per machine by mounting HOME a second time, read-only and
+without the mounts below it, where kwin-mcp looks for it. The mounts themselves
+still show in the session, read-only as before. In a checkout of this repository:
+
+```bash
+unit=$(systemd-escape -p --suffix=mount /run/kwin-mcp/home)
+sed "s/USER/$USER/g" systemd/kwin-mcp-home.conf |
+    sudo install -m 644 /dev/stdin /etc/tmpfiles.d/kwin-mcp-home.conf
+sed "s|/home/USER|$HOME|" systemd/kwin-mcp-home.mount |
+    sudo install -m 644 /dev/stdin "/etc/systemd/system/$unit"
+sudo systemd-tmpfiles --create kwin-mcp-home.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now "$unit"
+```
+
+`home_overlays` in the `session_start` result says which way a session took. A
+session uses the view only while it is mounted, shows the same directory as HOME
+and has no mounts below it; otherwise each folder gets its overlay as described.
+No session sees the view itself.
+
+To undo it:
+
+```bash
+unit=$(systemd-escape -p --suffix=mount /run/kwin-mcp/home)
+sudo systemctl disable --now "$unit"
+sudo rm "/etc/systemd/system/$unit" /etc/tmpfiles.d/kwin-mcp-home.conf
+sudo systemctl daemon-reload
+```
+
+Without the view, regular files directly in the ancestor directories of a mount
+are copied into the private session. For files larger
 than 64 MiB, kwin-mcp first tries a copy-on-write reflink. If the filesystem cannot
 clone the file, it uses a read-only bind instead of copying its data during
 startup. Other files and directory overlays keep their existing write behavior.
@@ -867,7 +919,7 @@ A key plugged in or switched on while the session runs works in it at once, also
 
 ### Host socket exposure
 
-At `session_start`, active pathname sockets beneath `$HOME` and non-graphical user-runtime sockets are exposed automatically. Sockets owned by processes attached to the host display, desktop application scopes, input devices, or the desktop session slice remain isolated. Beneath `$HOME` such a socket is absent in the session, not replaced by a placeholder: a whiteout in the overlay's upper layer hides the name, so an application that looks for its single-instance socket (Zed's `zed-stable.sock`) sees no running instance, starts its own, and creates its own socket in the overlay ([#869](https://github.com/nm-z/kwin-mcp/issues/869)). Only where there is no overlay to hide it in (a `host_write_paths` directory, a read-only bind) is the name masked with `/dev/null`. The host's Avahi socket (`/run/avahi-daemon/socket`) is bound read-only when it exists, so `.local` names resolve in a session as on the host; it answers lookups only. Parent directories are mounted read-only, which prevents host file writes but does not restrict operations offered by each exposed socket protocol. Hidden parent mounts also expose sibling files through their internal `/run/kwin-mcp-host-sockets` paths, except the host session D-Bus socket and the `keyring` and `p11-kit` entries of the user runtime directory, which are masked and never exposed. Socket replacements at discovered names remain live; new socket names require a new session.
+At `session_start`, active pathname sockets beneath `$HOME` and non-graphical user-runtime sockets are exposed automatically. Sockets owned by processes attached to the host display, desktop application scopes, input devices, or the desktop session slice remain isolated. Beneath `$HOME` such a socket is absent in the session, not replaced by a placeholder: a whiteout in the overlay's upper layer hides the name, so an application that looks for its single-instance socket (Zed's `zed-stable.sock`) sees no running instance, starts its own, and creates its own socket in the overlay ([#869](https://github.com/nm-z/kwin-mcp/issues/869)). Only where there is no overlay to hide it in (a `host_write_paths` directory, a read-only bind) is the name masked with `/dev/null`. The host's Avahi socket (`/run/avahi-daemon/socket`) is bound read-only when it exists, so `.local` names resolve in a session as on the host; it answers lookups only. Parent directories are mounted read-only, which prevents host file writes but does not restrict operations offered by each exposed socket protocol. Hidden parent mounts also expose sibling files through their internal `/run/kwin-mcp-host-sockets` paths, except the host session D-Bus socket and the `keyring` and `p11-kit` entries of the user runtime directory, which are masked and never exposed. Socket replacements at discovered names remain live; new socket names require a new session. A folder or a masked socket that its program removes while the session starts is left out, and the session starts without it.
 
 ### Host visibility
 
@@ -977,6 +1029,16 @@ holds more than 5,000 elements before the paste, or 20,000 after it, is not read
 the result says so at once. With `verify: false` the call
 returns once KWin has acknowledged the shortcut, for a caller that checks the
 field itself ([#1077](https://github.com/nm-z/kwin-mcp/issues/1077)).
+
+A terminal shows its text on screen only, so a paste into one is `unverified`.
+`delivery.method` says what is known ([#1111](https://github.com/nm-z/kwin-mcp/issues/1111)):
+`terminal` (it took the clipboard and opened no dialog), `paste_dialog` (it asks
+first; Konsole does so for control characters and for more than 8,000 characters),
+`paste_not_taken` (no application asked for the clipboard within 10 seconds),
+`terminal_unanswered`, or `terminal_unobserved` when it does not tell its windows or
+another program owns the clipboard. kwin-mcp asks the terminal after it took the clipboard, so
+a slow one gives the same answer later. A terminal without accessibility, such as
+xterm, is `paste_target_unobservable`.
 
 For a terminal command, paste without a trailing newline, inspect the terminal,
 and use `keyboard_key({"key":"Return"})` when you intend to execute it. Pasted
@@ -1591,9 +1653,15 @@ operations. If an operation is blocked in the kernel, cleanup retains ownership
 until that operation returns; it then stops preparation and removes the owned
 storage. Do not remove that storage manually while the operation still uses it.
 
-When sandbox startup fails, the response preserves available sandbox stderr
-before autoclean removes its log. Long logs include only a bounded tail and a
-truncation flag. The D-Bus readiness marker is published only after its socket
+When sandbox startup fails, the error ends with the last lines of the sandbox's
+stderr, at most 20 lines and 2 KiB, and names the file with the whole log. In
+those lines a file below `HOME` is named only where the line says why the sandbox
+ended; elsewhere it reads `~/…`. Every later call for the failed handle repeats
+the reason. That file is `${XDG_STATE_HOME:-~/.local/state}/kwin-mcp/failed-starts/SESSION_ID.log`,
+with file permissions `0600`. It has the last 1 MiB of the log and outlives the
+workdir and the server; the newest 20 are kept. The error data has the lines
+as `sandbox_stderr_tail`, the file as `sandbox_stderr_path`, which is null when
+nothing was written, and `sandbox_stderr_truncated`. The D-Bus readiness marker is published only after its socket
 exists; a sandbox that exits before a startup signal reports its exit status. A readiness timeout also reports the owned sandbox PID, its process state, and its kernel wait channel before cleanup. This distinguishes a stopped launcher from a running or blocked one even when stderr is empty. Only bounded process-state fields are captured; command lines and environments are not included.
 Run `ruby tests/startup_diagnostics_e2e.rb SERVER EVIDENCE` to exercise real
 D-Bus failures, noisy diagnostics, normal KWin startup, and cleanup.
@@ -1709,7 +1777,8 @@ not a count of unique physical widgets.
 
 Use a match's `bounds` with `mouse_click` only when `mouse_coordinates_usable` is
 true. Native coordinates are normalized against the accessibility provider's own
-frame origin once the frame is paired with a KWin window of matching dimensions.
+frame origin once the frame is paired with a KWin window of matching dimensions,
+with or without the shadow that Chrome draws around a window that is not maximized.
 This also handles Qt/Wayland providers that report a local origin for AT-SPI Screen
 extents. A frame is paired with the one window whose caption is its name. A frame
 named unlike its window (Chrome's profile picker is "Who's using Chrome?" in a
@@ -1717,7 +1786,22 @@ window captioned "Google Chrome") is paired with the window of the same process 
 size that no other unpaired frame could be; `window_association` then says
 `process_and_frame_size`. Frames whose caption several windows share
 (`caption_shared_by_windows`: two browser windows on one page), other frames that
-stay ambiguous, and unmatched dimensions do not produce usable mouse coordinates. The active window's elements are searched
+stay ambiguous, and unmatched dimensions do not produce usable mouse coordinates.
+Chrome draws its own sign-in and permission prompts into the browser window, so KWin
+lists no window for them, and accessibility reports them unchanged while another tab
+hides them. Such a frame belongs to the window of its application whose picture shows
+its elements at their places (`seen_in_window_picture`); one that no picture shows is
+`not_seen_in_window_pictures`. `prompt` is its title. The prompts of two tabs can have
+one place: the elements that only one of them has there tell which one is shown, and
+where they differ in their words alone, the title that names the site of the page in
+front does. When neither tells, they are `prompts_look_alike` and `other_prompts` has
+the titles of the others. An untitled frame is a popup of the active window
+(`popup_of_active_window`) when KWin lists a window for it, as for a menu, or when the
+active window's picture shows its elements, as for a bubble, an extension's popup or the
+list below the address bar. Chrome keeps a popup of its address bar loaded before it is
+first shown: the elements of one that is not open have `visible: false` and are not
+clicked. When KWin gives no picture, the association is `window_picture_unavailable`,
+`picture_error` has the reason and nothing is clicked. The active window's elements are searched
 and listed first, so a time limit cuts off other windows. `role: "text"` includes
 static text, labels, paragraphs and headings. With a `role` and `exact` or
 `whole_word`, a control of that role is also returned for a label inside it
@@ -1735,7 +1819,10 @@ and positive clickability unknown. Inspect the screenshot for those cases.
 `mouse_click_element` clicks a match shown in the active window, a control before
 plain text that mentions the same words. When the only shown matches are in another
 window of the session it activates that window first and reports it as
-`activated_window`. A refusal carries `reason: "no_clickable_element"`, a `cause`
+`activated_window`. For an element of a prompt that the browser draws into its window,
+`clicked.prompt` is the title of the prompt, such as "Sign in to shop.example with
+id.example". Where it is not known which of several prompts is shown, nothing is
+clicked and the refusal names them all. A refusal carries `reason: "no_clickable_element"`, a `cause`
 (`role_excluded`, `exact_excluded`, `role_and_exact_excluded`, `not_shown`,
 `other_window`, `covered`, `page_dom_only`, `frame_not_paired_with_window`,
 `index_out_of_range`, `search_unfinished`, `no_match`), up to five elements it saw

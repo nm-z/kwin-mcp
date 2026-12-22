@@ -1,0 +1,11 @@
+# The desktop of the machine, on which a viewer opens its window.
+[Unit]
+Wants=dbus.socket pipewire.socket wireplumber.service
+After=dbus.socket pipewire.socket
+
+[Service]
+Type=dbus
+BusName=org.kde.KWin
+StandardOutput=append:/var/case/compositor.log
+StandardError=append:/var/case/compositor.log
+ExecStart=/usr/bin/kwin_wayland --virtual --width 1920 --height 1080 --socket wayland-ci --no-lockscreen --no-global-shortcuts --no-kactivities

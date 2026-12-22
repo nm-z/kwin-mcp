@@ -1,0 +1,9 @@
+# The cases that do not run at GitHub, each with its reason. They are shown as not run.
+session_one_offs_e2e::security_keys	needs a FIDO security key
+session_one_offs_e2e::security_key_replugged	needs a FIDO security key
+session_lifecycle_e2e::launch_chatgpt_with_disk_backed_host_tmpdir	needs the ChatGPT application, which Arch Linux has no package of
+remote_viewer_e2e::a_peer_built_before_the_clipboard_bridge_streams_and_takes_keys_as_before	needs a kwin-mcp built before the clipboard bridge
+unit/kwin_mcp::links::tests::this_machines_interfaces_and_paths	prints the network interfaces of a machine and decides nothing
+unit/kwin_mcp::viewer_stream::tests::measure_scale_and_pack	prints times and decides nothing
+unit/kwin_mcp::dsc::tests::dsc_timing	prints times and decides nothing
+unit/kwin_mcp::dsc::tests::dsc_dump_vectors	writes files for the C reference model of the codec and decides nothing

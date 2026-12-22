@@ -504,3 +504,137 @@ fn konsole_paste_waits_for_the_window_and_names_its_confirmation_dialog() {
         "{guarded}"
     );
 }
+
+/// The process called `name` in the desktop of `session`.
+fn process_of(session: &str, name: &str) -> String {
+    let scope = format!("kwin-mcp-{}.scope", session.trim_start_matches('s'));
+    std::fs::read_dir("/proc")
+        .expect("list processes")
+        .flatten()
+        .find(|process| {
+            let text =
+                |file: &str| std::fs::read_to_string(process.path().join(file)).unwrap_or_default();
+            text("comm").trim() == name && text("cgroup").contains(&scope)
+        })
+        .unwrap_or_else(|| panic!("no {name} in {scope}"))
+        .file_name()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn signal(pid: &str, name: &str) {
+    let sent = Command::new("kill")
+        .args([&format!("-{name}"), pid])
+        .status()
+        .expect("run kill");
+    assert!(sent.success(), "kill -{name} {pid}");
+}
+
+/// Stops process `pid` for `hold` once its Wayland log shows the next Shift, so
+/// that it handles the rest of a paste shortcut late, alone in its desktop.
+fn hold_at_shift(pid: &str, log: &str, hold: Duration) -> std::thread::JoinHandle<bool> {
+    let (pid, log) = (pid.to_owned(), log.to_owned());
+    let shifts = |log: &str| {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(".key(") && line.ends_with(", 42, 1)"))
+            .count()
+    };
+    let before = shifts(&log);
+    std::thread::spawn(move || {
+        for _ in 0..2000 {
+            if shifts(&log) > before {
+                signal(&pid, "STOP");
+                std::thread::sleep(hold);
+                signal(&pid, "CONT");
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    })
+}
+
+/// #1111: Konsole can be slow to open its question, also in a desktop that is not.
+/// The result says what Konsole did, however late.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Konsole, and input devices"]
+fn a_paste_into_konsole_reports_what_it_did_however_late() {
+    let mut desktop = Desktop::start("konsole-late-e2e");
+    let log = format!("{}/konsole-wayland.log", desktop.workdir);
+    let launched = desktop.tool(
+        "launch_app",
+        json!({"command":format!("WAYLAND_DEBUG=client konsole 2>{log}"), "window_timeout_seconds":60}),
+    );
+    assert!(launched["error"].is_null(), "{launched}");
+    std::thread::sleep(Duration::from_secs(1));
+    let konsole = process_of(&desktop.session, "konsole");
+    let long = "word ".repeat(1800);
+    let mut wrong = Vec::new();
+    for (text, expected) in [
+        ("echo plain", "terminal"),
+        ("echo ctl\u{1}char", "paste_dialog"),
+        // Konsole also asks before it pastes more than 8,000 characters.
+        (long.as_str(), "paste_dialog"),
+    ] {
+        for held in [false, true] {
+            let hold = held.then(|| hold_at_shift(&konsole, &log, Duration::from_millis(1500)));
+            let pasted = desktop.tool("keyboard_paste", json!({"text":text}));
+            if let Some(hold) = hold {
+                assert!(hold.join().expect("hold Konsole"), "Konsole was not held");
+            }
+            let content = &pasted["result"]["structuredContent"];
+            println!(
+                "{} characters, held {held}: {} after {} ms",
+                text.chars().count(),
+                content["delivery"]["method"],
+                content["elapsed_ms"]
+            );
+            let named = content["dialog"]["title"]
+                .as_str()
+                .is_some_and(|title| title.contains("Confirm Paste"));
+            if content["delivery"]["method"] != expected || named != (expected == "paste_dialog") {
+                wrong.push(format!("held {held}, expected {expected}: {pasted}"));
+            }
+            desktop.key(if named { "Escape" } else { "ctrl+c" });
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    drop(desktop);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// xterm is an X11 window without accessibility: it gets the text, and the result
+/// does not claim more than was seen.
+#[test]
+#[ignore = "requires KDE, KWin, Xwayland, bubblewrap, pasta, xterm, and input devices"]
+fn a_paste_into_xterm_arrives_and_stays_unverified() {
+    let mut desktop = Desktop::start("xterm-paste-e2e");
+    let proof = format!("{}/xterm-proof.txt", desktop.workdir);
+    let launched = desktop.tool(
+        "launch_app",
+        json!({"command":"xterm", "window_timeout_seconds":60}),
+    );
+    assert!(launched["error"].is_null(), "{launched}");
+    std::thread::sleep(Duration::from_secs(1));
+    let pasted = desktop.tool(
+        "keyboard_paste",
+        json!({"text":format!("echo arrived > {proof}")}),
+    );
+    desktop.key("Return");
+    let mut arrived = String::new();
+    for _ in 0..50 {
+        arrived = std::fs::read_to_string(&proof).unwrap_or_default();
+        if !arrived.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    desktop.evidence("xterm-pasted-command");
+    drop(desktop);
+    assert_eq!(arrived.trim(), "arrived", "{pasted}");
+    let delivery = &pasted["result"]["structuredContent"]["delivery"];
+    assert_eq!(delivery["status"], "unverified", "{pasted}");
+    assert_ne!(delivery["method"], "paste_not_taken", "{pasted}");
+}
