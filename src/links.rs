@@ -435,7 +435,7 @@ impl Path {
     }
 }
 
-fn same_subnet(own: IpAddr, prefix: u8, peer: IpAddr) -> bool {
+pub fn same_subnet(own: IpAddr, prefix: u8, peer: IpAddr) -> bool {
     let shift = |bits: u32| bits.saturating_sub(u32::from(prefix));
     match (own, peer) {
         (IpAddr::V4(own), IpAddr::V4(peer)) => {
