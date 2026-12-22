@@ -30,6 +30,8 @@ enum End {
     Status(u8),
     HidError(u8),
     Removed,
+    /// Success, but for no site (`empty_assertion`).
+    Empty,
 }
 
 struct Case {
@@ -44,10 +46,25 @@ const ALLOW_VERIFIED: &str = "get:{allowCredentials:[{type:'public-key',id:crede
 const DISCOVER: &str = "get:{userVerification:'required'}";
 const REGISTER: &str = "create:{rp:{name:'Trial'},user:{id:new Uint8Array([9]),name:'made-up',displayName:'Made Up'},pubKeyCredParams:[{type:'public-key',alg:-7}],authenticatorSelection:{authenticatorAttachment:'cross-platform'}}";
 
-const CASES: &[Case] = &[
+/// What Chrome is asked. Its dialog holds the page after every error of the key, which
+/// the first round showed for nine of them, so one stands here for its picture.
+const CHROME: &[Case] = &[
+    Case { name: "sign, credential named", request: ALLOW, end: End::Sign },
+    Case { name: "empty answer, credential named", request: ALLOW, end: End::Empty },
+    Case { name: "empty answer, no credential named", request: DISCOVER, end: End::Empty },
+    Case { name: "register, empty answer", request: REGISTER, end: End::Empty },
+    Case { name: "sign after the empty answers", request: DISCOVER, end: End::Sign },
+    Case { name: "0x27 operation denied", request: ALLOW, end: End::Status(0x27) },
+    Case { name: "0x7f other", request: ALLOW, end: End::Status(0x7f) },
+];
+
+const FIREFOX: &[Case] = &[
     Case { name: "sign, credential named", request: ALLOW, end: End::Sign },
     Case { name: "sign, verification required", request: ALLOW_VERIFIED, end: End::Sign },
     Case { name: "sign, no credential named", request: DISCOVER, end: End::Sign },
+    Case { name: "empty answer, credential named", request: ALLOW, end: End::Empty },
+    Case { name: "empty answer, no credential named", request: DISCOVER, end: End::Empty },
+    Case { name: "register, empty answer", request: REGISTER, end: End::Empty },
     Case { name: "0x27 operation denied", request: ALLOW, end: End::Status(0x27) },
     Case { name: "0x2e no credentials", request: ALLOW, end: End::Status(0x2e) },
     Case { name: "0x2f user action timeout", request: ALLOW, end: End::Status(0x2f) },
@@ -56,7 +73,6 @@ const CASES: &[Case] = &[
     Case { name: "0x7f other", request: ALLOW, end: End::Status(0x7f) },
     Case { name: "HID error 0x7f", request: ALLOW, end: End::HidError(0x7f) },
     Case { name: "device removed", request: ALLOW, end: End::Removed },
-    Case { name: "sign after the errors", request: ALLOW, end: End::Sign },
     Case { name: "register, 0x27", request: REGISTER, end: End::Status(0x27) },
 ];
 
@@ -64,6 +80,7 @@ const CASES: &[Case] = &[
 struct Shared {
     /// The case whose page was served last.
     current: usize,
+    cases: &'static [Case],
     results: Vec<Option<String>>,
 }
 
@@ -212,6 +229,46 @@ fn get_info() -> Vec<u8> {
             ]),
         ),
         (Value::Int(5), Value::Int(1200)),
+    ])
+}
+
+/// Answers that are well formed and name no site: the hash of the site is zeros, and so is
+/// the signature. A browser that checks the hash ends the page's request at once.
+fn empty_assertion() -> Vec<u8> {
+    ok(vec![
+        (
+            Value::Int(1),
+            Value::Map(vec![(text("id"), Value::Bytes(CREDENTIAL.to_vec())), (text("type"), text("public-key"))]),
+        ),
+        (Value::Int(2), Value::Bytes(vec![0; 37])),
+        (Value::Int(3), Value::Bytes(vec![0; 8])),
+        (Value::Int(4), Value::Map(vec![(text("id"), Value::Bytes(vec![9]))])),
+    ])
+}
+
+fn empty_attestation() -> Vec<u8> {
+    let point = signing_key().verifying_key().to_encoded_point(false);
+    // Hash of the site, the flag for a credential, counter, model, credential, public key.
+    let mut data = vec![0; 32];
+    data.push(0x40);
+    data.extend([0; 4 + 16]);
+    data.extend([0, 32]);
+    data.extend(CREDENTIAL);
+    let coordinate = |part: Option<&_>| Value::Bytes(part.map(|bytes: &p256::FieldBytes| bytes.to_vec()).unwrap_or_default());
+    encode(
+        &mut data,
+        &Value::Map(vec![
+            (Value::Int(1), Value::Int(2)),
+            (Value::Int(3), Value::Int(-7)),
+            (Value::Int(-1), Value::Int(1)),
+            (Value::Int(-2), coordinate(point.x())),
+            (Value::Int(-3), coordinate(point.y())),
+        ]),
+    );
+    ok(vec![
+        (Value::Int(1), text("none")),
+        (Value::Int(2), Value::Bytes(data)),
+        (Value::Int(3), Value::Map(Vec::new())),
     ])
 }
 
@@ -388,7 +445,7 @@ fn run_key(mut device: Device, shared: &Mutex<Shared>) {
                 device.send(wait.channel, 0x3b, &[1]);
             } else if let Some(done) = pending.take() {
                 match done.end {
-                    End::Sign => device.send(done.channel, 0x10, &done.answer),
+                    End::Sign | End::Empty => device.send(done.channel, 0x10, &done.answer),
                     End::Status(status) => device.send(done.channel, 0x10, &[status]),
                     End::HidError(code) => device.send(done.channel, 0x3f, &[code]),
                     End::Removed => {
@@ -437,7 +494,7 @@ fn run_key(mut device: Device, shared: &Mutex<Shared>) {
             }
             0x10 => {
                 let request = decode(&data[1.min(data.len())..], &mut 0, 0).unwrap_or(Value::Other);
-                let end = shared.lock().map_or(End::Sign, |state| CASES[state.current].end);
+                let end = shared.lock().map_or(End::Sign, |state| state.cases.get(state.current).map_or(End::Sign, |case| case.end));
                 match data.first() {
                     Some(4) => {
                         say("\tkey: getInfo");
@@ -446,14 +503,14 @@ fn run_key(mut device: Device, shared: &Mutex<Shared>) {
                     Some(2) => {
                         let asked = get_assertion(&request, &mut counter);
                         if asked.presence && asked.answer.first() == Some(&0) {
-                            pending = Some(Pending { channel, until: Instant::now() + Duration::from_secs(1), end, answer: asked.answer });
+                            pending = Some(Pending { channel, until: Instant::now() + Duration::from_secs(1), end, answer: if end == End::Empty { empty_assertion() } else { asked.answer } });
                         } else {
                             device.send(channel, 0x10, &asked.answer);
                         }
                     }
                     Some(1) => {
                         say(&format!("\tkey: makeCredential site={:?}", member(&request, &Value::Int(2)).and_then(|site| member(site, &text("id")))));
-                        pending = Some(Pending { channel, until: Instant::now() + Duration::from_secs(1), end: End::Status(0x27), answer: Vec::new() });
+                        pending = Some(Pending { channel, until: Instant::now() + Duration::from_secs(1), end, answer: empty_attestation() });
                     }
                     other => {
                         say(&format!("\tkey: command {other:?} refused"));
@@ -471,8 +528,8 @@ fn run_key(mut device: Device, shared: &Mutex<Shared>) {
 
 // ---- The site ----
 
-fn page(number: usize) -> String {
-    let (method, options) = CASES[number].request.split_once(':').expect("method:options");
+fn page(number: usize, case: &Case) -> String {
+    let (method, options) = case.request.split_once(':').expect("method:options");
     format!(
         "<!DOCTYPE html><title>case {number}</title><h1>{}</h1><script>
 const credential = new Uint8Array(32).fill(0x5a);
@@ -491,7 +548,7 @@ addEventListener('load', () => setTimeout(async () => {{
 	location = await next.text();
 }}, 700));
 </script>",
-        CASES[number].name
+        case.name
     )
 }
 
@@ -541,14 +598,15 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Shared>) {
             }
         }
     };
+    let cases = shared.lock().map_or(CHROME, |state| state.cases);
     let path = header.split(' ').nth(1).unwrap_or("/");
-    let number = path.rsplit('/').next().and_then(|last| last.parse::<usize>().ok()).filter(|number| *number < CASES.len());
+    let number = path.rsplit('/').next().and_then(|last| last.parse::<usize>().ok()).filter(|number| *number < cases.len());
     let (status, kind, answer) = match (path, number) {
         (path, Some(number)) if path.starts_with("/case/") => {
             if let Ok(mut state) = shared.lock() {
                 state.current = number;
             }
-            ("200 OK", "text/html", page(number))
+            ("200 OK", "text/html", page(number, &cases[number]))
         }
         (path, Some(number)) if path.starts_with("/result/") => {
             if let Ok(mut state) = shared.lock()
@@ -556,7 +614,7 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Shared>) {
             {
                 *slot = Some(judge(&body));
             }
-            let next = if number + 1 < CASES.len() { format!("/case/{}", number + 1) } else { "/done".to_owned() };
+            let next = if number + 1 < cases.len() { format!("/case/{}", number + 1) } else { "/done".to_owned() };
             ("200 OK", "text/plain", next)
         }
         ("/done", _) => ("200 OK", "text/html", "<title>done</title>".to_owned()),
@@ -630,13 +688,15 @@ fn picture(name: &str) {
 
 /// The number of sign-ins that did not end with a valid signature.
 fn run_browser(name: &str, port: u16, shared: &Mutex<Shared>) -> usize {
+    let cases = if name == "chrome" { CHROME } else { FIREFOX };
     let mut failed = 0;
     say(&format!("== {name}: {}", output(if name == "chrome" { "google-chrome-stable" } else { "firefox" }, &["--version"]).trim()));
     if let Ok(mut state) = shared.lock() {
-        state.results = vec![None; CASES.len()];
+        state.cases = cases;
+        state.results = vec![None; cases.len()];
     }
     let mut child: Option<Child> = None;
-    for (number, case) in CASES.iter().enumerate() {
+    for (number, case) in cases.iter().enumerate() {
         if child.is_none() {
             child = browser(name, &format!("http://localhost:{port}/case/{number}")).map_err(|error| say(&format!("{name}: {error}"))).ok();
         }
