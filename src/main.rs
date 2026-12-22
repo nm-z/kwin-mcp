@@ -8,6 +8,7 @@ macro_rules! eprintln {
 }
 
 mod browser_address;
+mod drawn_frame;
 mod file_import;
 
 mod fuse_bridge {
@@ -302,10 +303,12 @@ mod fuse_bridge {
 }
 mod graphics_cards;
 mod host_environment;
+mod host_folders;
 mod input_bridge;
 mod kwin_discovery;
 mod loopback_forward;
 mod memory_pressure;
+mod mount_calls;
 mod netns_holder;
 mod network;
 mod placement;
@@ -3433,6 +3436,7 @@ impl Eis {
     }
 
     fn from_fd(fd: std::os::fd::OwnedFd) -> anyhow::Result<Self> {
+        use std::os::fd::AsFd;
         let stream = std::os::unix::net::UnixStream::from(fd);
         let context = reis::ei::Context::new(stream)?;
         let resp = reis::handshake::ei_handshake_blocking(
@@ -3449,12 +3453,6 @@ impl Eis {
         let (mut abs, mut bt, mut sc, mut kb) = (None, None, None, None);
         let deadline = std::time::Instant::now() + EIS_NEGOTIATION_TIMEOUT;
         loop {
-            if dev.is_some() && kb.is_some() {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                anyhow::bail!("EIS negotiation timed out");
-            }
             context.read()?;
             while let Some(pending) = context.pending_event() {
                 match pending {
@@ -3532,7 +3530,21 @@ impl Eis {
                     | reis::event::EiEvent::TouchCancel(_) => {}
                 }
             }
-            std::thread::sleep(EIS_NEGOTIATION_POLL);
+            if dev.is_some() && kb.is_some() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                anyhow::bail!("EIS negotiation timed out");
+            }
+            // KWin answers each round at once, so wait for the answer and not
+            // for a fixed time (#1095).
+            let mut fds = [nix::poll::PollFd::new(
+                context.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            let wait = u16::try_from(left.as_millis()).unwrap_or(u16::MAX);
+            let _ = nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(wait));
         }
         Ok(Self {
             audit: None,
@@ -4030,12 +4042,112 @@ fn sandbox_log_tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> 
     Ok((String::from_utf8_lossy(&bytes).into_owned(), length > limit))
 }
 
-fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> McpError {
-    const DIAGNOSTIC_LIMIT: u64 = 16 * 1024;
+/// How much of a failed start's sandbox.log is read and kept: its end.
+const FAILED_START_LOG_BYTES: u64 = 1024 * 1024;
+/// How many of those logs this machine keeps; the oldest goes when one is added.
+const FAILED_START_LOGS: usize = 20;
+/// How much of that log the error itself shows: its last lines.
+const STARTUP_EXCERPT_LINES: usize = 20;
+const STARTUP_EXCERPT_BYTES: usize = 2048;
 
-    let path = session_disk_path(workdir).join("sandbox.log");
-    let diagnostic = sandbox_log_tail(&path, DIAGNOSTIC_LIMIT);
-    let (tail, truncated) = match diagnostic {
+/// Where the log of a failed start is kept. Its own place goes with the workdir
+/// under --autoclean, and else when a later server sweeps the disk twins of this one.
+fn failed_start_log_path(session_id: &str) -> PathBuf {
+    session_lifecycle_log_path()
+        .with_file_name("failed-starts")
+        .join(format!("{session_id}.log"))
+}
+
+fn keep_failed_start_log(path: &Path, log: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let folder = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the log has no folder"))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?
+        .write_all(log.as_bytes())?;
+    let mut older: Vec<_> = std::fs::read_dir(folder)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path() != path)
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    older.sort();
+    for (_, old) in older.iter().rev().skip(FAILED_START_LOGS - 1) {
+        if let Err(error) = std::fs::remove_file(old)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The last lines of a failed start's log, and whether the log has more. What
+/// lies below HOME is private, so a file there is named only in a line that says
+/// why the sandbox ended: the last one, or one of bwrap or of this program in
+/// its place, which print when they give up.
+fn startup_log_excerpt(log: &str, home: &str) -> (String, bool) {
+    let home = home.trim_end_matches('/');
+    let below_home = format!("{home}/");
+    let says_why = |line: &str| line.starts_with("bwrap: ") || line.starts_with("kwin-mcp: ");
+    let mut shown = std::collections::VecDeque::new();
+    let mut room = STARTUP_EXCERPT_BYTES;
+    let mut more = false;
+    for line in log.lines().rev().map(str::trim_end) {
+        if line.is_empty() {
+            continue;
+        }
+        let mut line = match line.split_once(&below_home) {
+            Some(_) if home.is_empty() => line.to_owned(),
+            Some((before, path)) if !shown.is_empty() && !says_why(line) => {
+                let after = path
+                    .rsplit_once(": ")
+                    .filter(|(_, after)| !after.contains(&below_home))
+                    .map_or_else(String::new, |(_, after)| format!(": {after}"));
+                format!("{before}~/…{after}")
+            }
+            Some(_) => line.replace(&below_home, "~/"),
+            None => line.to_owned(),
+        };
+        if shown.len() == STARTUP_EXCERPT_LINES || (line.len() > room && !shown.is_empty()) {
+            more = true;
+            break;
+        }
+        if line.len() > room {
+            more = true;
+            while line.len() > room {
+                line.pop();
+            }
+        }
+        room = room.saturating_sub(line.len() + 1);
+        shown.push_front(line);
+    }
+    (Vec::from(shown).join("\n"), more)
+}
+
+/// Where the log of a failed start is, as its error names it.
+fn sandbox_log_of(error: &McpError) -> Option<&str> {
+    error.data.as_ref()?["sandbox_stderr_path"].as_str()
+}
+
+/// Adds the end of sandbox.log to the error of a failed start, and keeps the log
+/// at `kept`.
+fn preserve_startup_sandbox_diagnostics(
+    mut error: McpError,
+    workdir: &Path,
+    kept: &Path,
+) -> McpError {
+    let written = session_disk_path(workdir).join("sandbox.log");
+    let (log, cut) = match sandbox_log_tail(&written, FAILED_START_LOG_BYTES) {
         Ok(diagnostic) => diagnostic,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return error,
         Err(source) => {
@@ -4047,18 +4159,27 @@ fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> 
             return error;
         }
     };
-    error.message = if tail.trim().is_empty() {
-        format!("{}; sandbox stderr was empty before cleanup", error.message)
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let (excerpt, more) = startup_log_excerpt(&log, &home.to_string_lossy());
+    let truncated = cut || more;
+    let mut said = if excerpt.is_empty() {
+        "sandbox stderr was empty before cleanup".to_owned()
     } else {
         format!(
-            "{}; sandbox stderr{}: {}",
-            error.message,
-            if truncated { " (truncated tail)" } else { "" },
-            tail.trim()
+            "sandbox stderr{}: {excerpt}",
+            if truncated { " (last lines)" } else { "" }
         )
+    };
+    let mut path = None;
+    if !excerpt.is_empty() {
+        match keep_failed_start_log(kept, &log) {
+            Ok(()) => path = Some(kept),
+            Err(source) => said = format!("{said}; could not keep the log: {source}"),
+        }
     }
-    .into();
-    let guidance = user_namespace_guidance(&tail, &UserNamespaceFacts::read());
+    eprintln!("session_start: {said}");
+    error.message = format!("{}; {said}", error.message).into();
+    let guidance = user_namespace_guidance(&log, &UserNamespaceFacts::read());
     if let Some(guidance) = &guidance {
         error.message = format!("{}; {guidance}", error.message).into();
     }
@@ -4067,7 +4188,7 @@ fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> 
         if let Some(guidance) = guidance {
             data.insert("guidance".to_owned(), serde_json::json!(guidance));
         }
-        data.insert("sandbox_stderr_tail".to_owned(), serde_json::json!(tail));
+        data.insert("sandbox_stderr_tail".to_owned(), serde_json::json!(excerpt));
         data.insert(
             "sandbox_stderr_truncated".to_owned(),
             serde_json::json!(truncated),
@@ -4515,6 +4636,40 @@ fn descriptors_hidden(readable: usize, refused: usize) -> bool {
     refused > readable
 }
 
+/// Where root can mount HOME without the mounts below it
+/// (`systemd/kwin-mcp-home.mount`). The kernel refuses an overlay over a
+/// directory that has mounts below it to a user namespace, which may not see
+/// what they cover; over this view one overlay is enough (#1094).
+const HOME_VIEW: &str = "/run/kwin-mcp/home";
+
+/// [`HOME_VIEW`], which a test may put elsewhere.
+fn home_view_path() -> PathBuf {
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("KWIN_MCP_TEST_HOME_VIEW")
+    {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(HOME_VIEW)
+}
+
+/// Whether both paths lead to one directory.
+fn same_directory(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+    };
+    identity(left).is_some_and(|directory| identity(right) == Some(directory))
+}
+
+/// Whether `view` is a mount of `target` that has no mounts below it. An
+/// unmounted view leaves its mount point behind, which is another directory.
+fn is_home_view(target: &Path, view: &Path, mounts: &[procfs::process::MountInfo]) -> bool {
+    mounts.iter().any(|mount| mount.mount_point == view)
+        && mount_descendants(mounts, view).is_empty()
+        && same_directory(target, view)
+}
+
 fn mount_descendants(mounts: &[procfs::process::MountInfo], path: &Path) -> Vec<PathBuf> {
     let mut descendants: Vec<PathBuf> = mounts
         .iter()
@@ -4556,10 +4711,11 @@ impl OverlayMount {
         Ok(mount)
     }
 
-    fn add_bwrap_args(&self, command: &mut std::process::Command) {
+    /// `lower` is the path at which bwrap finds the lower layer.
+    fn add_bwrap_args(&self, lower: &Path, command: &mut std::process::Command) {
         command
             .arg("--overlay-src")
-            .arg(&self.lower)
+            .arg(lower)
             .arg("--overlay")
             .arg(&self.upper)
             .arg(&self.work)
@@ -4845,6 +5001,19 @@ struct OverlayPlan {
     oversized_read_only_files: Vec<PathBuf>,
 }
 
+/// The paths of `hidden` that lie in `folder`, relative to it.
+fn entries_in(folder: &Path, hidden: &[&[PathBuf]]) -> Vec<PathBuf> {
+    hidden
+        .iter()
+        .copied()
+        .flatten()
+        .filter_map(|path| path.strip_prefix(folder).ok())
+        .map(Path::to_path_buf)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 impl OverlayPlan {
     /// Overlay upper-layer path that shadows `path` (under `target`), or None
     /// when the path is not under a writable overlay (read-only bind or a
@@ -4870,13 +5039,123 @@ impl OverlayPlan {
         ))
     }
 
+    /// How HOME is laid out in the session, for the session_start result.
+    fn home_layout(&self, target: &Path) -> String {
+        match self
+            .overlays
+            .iter()
+            .find(|overlay| overlay.destination == target)
+        {
+            Some(overlay) if overlay.lower == target => "one overlay".to_owned(),
+            Some(overlay) => format!("one overlay, over the view {}", overlay.lower.display()),
+            None => format!(
+                "{} overlays, since mounts lie below HOME and no view of it is mounted at {HOME_VIEW}",
+                self.overlays.len()
+            ),
+        }
+    }
+
+    /// Whether the session sees `folder`, or a folder above it, empty. An alias
+    /// of it must not show what that hides.
+    fn hidden(&self, folder: &Path) -> bool {
+        self.empty_dirs
+            .iter()
+            .any(|hidden| folder.starts_with(hidden))
+    }
+
+    /// The host folders this plan shows, for the process that takes hold of them
+    /// just before bwrap runs (see `host_folders`). The host can remove a folder
+    /// or a masked entry until then, so nothing here asks whether it exists.
+    /// `target` is HOME.
+    fn host_folders(&self, target: &Path) -> Vec<host_folders::Folder> {
+        use host_folders::{Folder, Kind, place};
+        let mut folders = Vec::new();
+        for (index, overlay) in self.overlays.iter().enumerate() {
+            folders.push(Folder {
+                kind: Kind::Layer,
+                source: overlay.lower.clone(),
+                place: place(host_folders::LAYERS, index),
+                same_as: (overlay.destination == target).then(|| target.to_path_buf()),
+                masks: Vec::new(),
+            });
+        }
+        for (index, folder) in self.read_only_binds.iter().enumerate() {
+            let masks = entries_in(folder, &[&self.graphical_socket_paths]);
+            if !masks.is_empty() {
+                folders.push(Folder {
+                    kind: Kind::Shown,
+                    source: folder.clone(),
+                    place: place(host_folders::MOUNTS, index),
+                    same_as: None,
+                    masks,
+                });
+            }
+        }
+        for (index, folder) in self.host_write_paths.iter().enumerate() {
+            folders.push(Folder {
+                kind: Kind::Shared,
+                source: folder.clone(),
+                place: place(host_folders::SHARED, index),
+                same_as: None,
+                // Sharing state must not also reconnect host application sockets.
+                masks: entries_in(
+                    folder,
+                    &[&self.sqlite_blocked_sockets, &self.graphical_socket_paths],
+                ),
+            });
+        }
+        for (index, folder) in self.sqlite_binds.iter().enumerate() {
+            // A hidden ancestor may have been added after alias discovery.
+            // Do not recover its descendants through a separate mount.
+            if !self.hidden(folder) {
+                folders.push(Folder {
+                    kind: Kind::Shown,
+                    source: folder.clone(),
+                    place: place(host_folders::DATABASES, index),
+                    same_as: None,
+                    masks: entries_in(folder, &[&self.sqlite_blocked_sockets, &self.empty_dirs]),
+                });
+            }
+        }
+        for (index, folder) in self.socket_binds.iter().enumerate() {
+            if self.hidden(folder) {
+                continue;
+            }
+            let mut masks = entries_in(folder, &[&self.graphical_socket_paths, &self.empty_dirs]);
+            if self.host_runtime.as_ref() == Some(folder) {
+                masks.extend(
+                    HOST_SECRET_ENTRIES
+                        .iter()
+                        .chain(HOST_MEDIA_ENTRIES)
+                        .map(PathBuf::from),
+                );
+            }
+            folders.push(Folder {
+                kind: Kind::Shown,
+                source: folder.clone(),
+                place: place(host_folders::SOCKETS, index),
+                same_as: None,
+                masks,
+            });
+        }
+        folders
+    }
+
+    /// `stage` is where [`Self::host_folders`] are held when bwrap runs.
     fn add_bwrap_args(
         &self,
         command: &mut std::process::Command,
         target: &Path,
         pre_overlay_binds: &[(PathBuf, PathBuf)],
+        stage: &Path,
     ) {
-        command.args(["--ro-bind", "/", "/", "--tmpfs", "/run"]);
+        let held = |root: &str, index: usize| stage.join(host_folders::place(root, index));
+        // The host's root as it is without the stage, whose folders the session
+        // gets only where they are bound below.
+        command
+            .arg("--ro-bind")
+            .arg(stage.join(host_folders::ROOT))
+            .args(["/", "--tmpfs", "/run"]);
         // Some bridge sources live beneath HOME, whose overlays below hide the
         // host cache tree. Bind them while the original host paths are visible.
         for (source, destination) in pre_overlay_binds {
@@ -4885,27 +5164,22 @@ impl OverlayPlan {
         if let Some(staging_root) = &self.staging_root {
             command.arg("--bind").arg(staging_root).arg(target);
         }
-        // The plan is made seconds before bwrap runs. HOME entries that vanished
-        // since (lock directories such as ~/.claude.json.lock) would make bwrap
-        // fail, so skip them; their staging stub stays an empty directory.
-        for overlay in self
-            .overlays
-            .iter()
-            .filter(|overlay| std::fs::symlink_metadata(&overlay.lower).is_ok())
-        {
-            overlay.add_bwrap_args(command);
+        for (index, overlay) in self.overlays.iter().enumerate() {
+            overlay.add_bwrap_args(&held(host_folders::LAYERS, index), command);
         }
-        for path in &self.read_only_binds {
-            command.arg("--ro-bind-try").arg(path).arg(path);
+        for (index, path) in self.read_only_binds.iter().enumerate() {
+            let source = if entries_in(path, &[&self.graphical_socket_paths]).is_empty() {
+                path.clone()
+            } else {
+                held(host_folders::MOUNTS, index)
+            };
+            command.arg("--ro-bind-try").arg(source).arg(path);
         }
-        for path in &self.host_write_paths {
-            command.arg("--bind").arg(path).arg(path);
-            // Sharing state must not also reconnect host application sockets.
-            for socket in &self.sqlite_blocked_sockets {
-                if socket.starts_with(path) && std::fs::symlink_metadata(socket).is_ok() {
-                    command.arg("--ro-bind").arg("/dev/null").arg(socket);
-                }
-            }
+        for (index, path) in self.host_write_paths.iter().enumerate() {
+            command
+                .arg("--bind")
+                .arg(held(host_folders::SHARED, index))
+                .arg(path);
         }
         for path in &self.empty_dirs {
             match self
@@ -4913,108 +5187,34 @@ impl OverlayPlan {
                 .iter()
                 .find(|mount| &mount.destination == path)
             {
-                Some(mount) => mount.add_bwrap_args(command),
+                Some(mount) => mount.add_bwrap_args(&mount.lower, command),
                 None => {
                     command.arg("--tmpfs").arg(path);
                 }
             }
         }
-        // The folders below belong to other programs, and one can vanish until
-        // bwrap runs. So bwrap decides: it leaves out a source that is gone then,
-        // and the masks for its entries land in an empty directory.
-        for (index, source) in self.sqlite_binds.iter().enumerate() {
-            // A hidden ancestor may have been added after alias discovery.
-            // Do not recover its descendants through a separate mount.
-            if self
-                .empty_dirs
-                .iter()
-                .any(|hidden| source.starts_with(hidden))
-            {
-                continue;
-            }
-            let destination = PathBuf::from(format!("{HOST_SQLITE_ROOT}/{index}"));
-            command.arg("--ro-bind-try").arg(source).arg(&destination);
-            for socket in &self.sqlite_blocked_sockets {
-                if let Ok(relative) = socket.strip_prefix(source)
-                    && std::fs::symlink_metadata(socket).is_ok()
-                {
-                    command
-                        .arg("--ro-bind")
-                        .arg("/dev/null")
-                        .arg(destination.join(relative));
-                }
-            }
-            // Apply directory masks last: individual socket placeholders must
-            // not recreate entries inside an intentionally empty directory.
-            for hidden in &self.empty_dirs {
-                // Upper-layer directories can be absent from this read-only
-                // alias; bwrap cannot mount a tmpfs at a missing destination.
-                if let Ok(relative) = hidden.strip_prefix(source)
-                    && std::fs::symlink_metadata(hidden).is_ok_and(|metadata| metadata.is_dir())
-                {
-                    command.arg("--tmpfs").arg(destination.join(relative));
-                }
-            }
-        }
-        for (index, source) in self.socket_binds.iter().enumerate() {
-            if self
-                .empty_dirs
-                .iter()
-                .any(|hidden| source.starts_with(hidden))
-            {
-                continue;
-            }
-            let destination = PathBuf::from(format!("{HOST_SOCKET_ROOT}/{index}"));
-            command
-                .arg("--dir")
-                .arg(&destination)
-                .arg("--ro-bind-try")
-                .arg(source)
-                .arg(&destination);
-            for path in self.graphical_socket_paths.iter().chain(&self.empty_dirs) {
-                let Ok(relative) = path.strip_prefix(source) else {
-                    continue;
-                };
-                let Ok(metadata) = std::fs::symlink_metadata(path) else {
-                    continue;
-                };
-                if metadata.is_dir() {
-                    command.arg("--tmpfs").arg(destination.join(relative));
-                } else {
-                    command
-                        .arg("--ro-bind")
-                        .arg("/dev/null")
-                        .arg(destination.join(relative));
-                }
-            }
-            if self
-                .host_runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime == source)
-            {
-                for name in HOST_SECRET_ENTRIES.iter().chain(HOST_MEDIA_ENTRIES) {
-                    let Ok(metadata) = std::fs::symlink_metadata(source.join(name)) else {
-                        continue;
-                    };
-                    if metadata.is_dir() {
-                        command.arg("--tmpfs").arg(destination.join(name));
-                    } else {
-                        command
-                            .arg("--ro-bind")
-                            .arg("/dev/null")
-                            .arg(destination.join(name));
-                    }
-                }
-            }
+        // Each of the two in one piece: a folder in it that the host removes
+        // before this bind stays an empty directory, where a bind of that folder
+        // alone would end bwrap.
+        for (folders, alias) in [
+            (host_folders::DATABASES, HOST_SQLITE_ROOT),
+            (host_folders::SOCKETS, HOST_SOCKET_ROOT),
+        ] {
+            command.arg("--ro-bind").arg(stage.join(folders)).arg(alias);
         }
         // A read-only bind still permits Unix socket IPC. Hide graphical
         // sockets at their ordinary HOME paths as well as in the aliases
         // above; in split overlays those paths may come from the lower layer.
-        for path in self
-            .graphical_socket_paths
-            .iter()
-            .filter(|path| path.starts_with(target) && !self.absent_socket_paths.contains(path))
-        {
+        // The masks in a host folder that no overlay covers come with it.
+        for path in self.graphical_socket_paths.iter().filter(|path| {
+            path.starts_with(target)
+                && !self.absent_socket_paths.contains(path)
+                && !self
+                    .read_only_binds
+                    .iter()
+                    .chain(&self.host_write_paths)
+                    .any(|folder| path.starts_with(folder))
+        }) {
             command.arg("--ro-bind-try").arg("/dev/null").arg(path);
         }
     }
@@ -5121,9 +5321,8 @@ impl OverlayPlan {
             .iter()
             .filter(|entry| inventory.graphical(entry.inode))
             .filter_map(|entry| entry.path.as_ref())
-            // Other servers' control sockets come and go while this session
-            // starts, and a mask over one that disappears fails startup. They
-            // reject peers from another PID namespace, so they need no mask.
+            // Other servers' control sockets reject peers from another PID
+            // namespace, so they need no mask.
             .filter(|path| !is_session_control_socket(path))
             .flat_map(|path| {
                 let mut names = vec![path.clone()];
@@ -5531,7 +5730,12 @@ fn prepare_split_overlay_directory(
 
         if file_type.is_symlink() {
             if context.initialize && !staged_exists {
-                std::os::unix::fs::symlink(std::fs::read_link(&source)?, &staged)?;
+                match std::fs::read_link(&source) {
+                    Ok(link) => std::os::unix::fs::symlink(link, &staged)?,
+                    // Removed since the directory was listed (#1102).
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         } else if file_type.is_file() {
             if context.live_databases.iter().any(|database| {
@@ -5616,13 +5820,19 @@ fn prepare_overlay_plan(
     live_databases: &[PathBuf],
 ) -> anyhow::Result<OverlayPlan> {
     let excluded_mounts = mount_descendants(mounts, target);
-    if excluded_mounts.is_empty() {
+    let view = home_view_path();
+    let lower = if excluded_mounts.is_empty() {
+        Some(target.to_path_buf())
+    } else {
+        is_home_view(target, &view, mounts).then_some(view)
+    };
+    if let Some(lower) = lower {
         let upper = session_tmp.join("overlay-upper");
         let work = session_tmp.join("overlay-work");
         std::fs::create_dir_all(&upper)?;
         std::fs::create_dir_all(&work)?;
         let overlay = OverlayMount {
-            lower: target.to_path_buf(),
+            lower,
             upper,
             work,
             destination: target.to_path_buf(),
@@ -5631,7 +5841,7 @@ fn prepare_overlay_plan(
             host_write_paths: host_write_paths.to_vec(),
             staging_root: None,
             overlays: vec![overlay],
-            read_only_binds: Vec::new(),
+            read_only_binds: excluded_mounts,
             socket_binds: Vec::new(),
             graphical_socket_paths: Vec::new(),
             absent_socket_paths: Vec::new(),
@@ -7211,8 +7421,9 @@ fn sandbox_exit_evidence(
     evidence
 }
 
-/// The exit summary of a dead session, as the part of an error message that
-/// follows the reason. Empty for a session that did not die by itself.
+/// The exit summary of a dead session, or the error of a start that failed, as
+/// the part of an error message that follows the reason. Empty for a session that
+/// ended in another way.
 fn death_summary_note(death: &serde_json::Value) -> String {
     death["exit_summary"]
         .as_str()
@@ -7700,7 +7911,7 @@ struct StartupResources {
     sandbox_child: Option<std::process::Child>,
     sandbox_stdin: Option<std::process::ChildStdin>,
     service_proxy_children: Vec<std::process::Child>,
-    /// Disk-backed image staged for the FUSE helper and the namespace holder,
+    /// Disk-backed image staged for the processes of the sandbox that run it,
     /// until Session owns the whole disk twin or failed startup cleanup
     /// removes the image.
     staged_image: Option<PathBuf>,
@@ -7858,6 +8069,37 @@ fn stage_server_image(exe: &Path) -> Result<StagedImage, String> {
         path: Some(exe.to_owned()),
         how,
     })
+}
+
+/// The file from which a session runs this server's image: `exe` in its disk
+/// twin, and the guard of that file (see `stage_server_image`). No program runs
+/// from a file system mounted noexec, as a cache folder in /dev/shm can be. The
+/// session then runs the file this server was started from, for as long as that
+/// is still its image.
+fn session_server_image(exe: &Path) -> Result<(PathBuf, Option<StagedImage>), String> {
+    use nix::sys::statvfs::{FsFlags, statvfs};
+    use std::os::unix::fs::MetadataExt;
+    let folder = exe.parent().unwrap_or(exe);
+    let mount = statvfs(folder)
+        .map_err(|error| format!("read the mount flags of {}: {error}", folder.display()))?;
+    if !mount.flags().contains(FsFlags::ST_NOEXEC) {
+        return stage_server_image(exe).map(|image| (exe.to_owned(), Some(image)));
+    }
+    let running = Path::new("/proc/self/exe");
+    let started_from = std::fs::read_link(running)
+        .map_err(|error| format!("read this server's image: {error}"))?;
+    let identity = |path: &Path| {
+        let file = std::fs::metadata(path).ok()?;
+        Some((file.dev(), file.ino()))
+    };
+    if identity(&started_from).is_none() || identity(&started_from) != identity(running) {
+        return Err(format!(
+            "a session cannot run this server's image: {} is on a file system mounted noexec, and {} was replaced since this server started. Set XDG_CACHE_HOME to a folder from which programs can run, or restart kwin-mcp",
+            folder.display(),
+            started_from.display()
+        ));
+    }
+    Ok((started_from, None))
 }
 
 /// Debug-only pause used by the production-stdio cancellation regression. It
@@ -8366,13 +8608,22 @@ impl KwinMcp {
         if outcome == session_registry::FailedStart::Forget || self.death_record().is_some() {
             return outcome;
         }
+        // Every later call for the handle returns this record, so it says why.
+        let record = |status, reason| {
+            let mut record = terminal_record(status, reason);
+            record["exit_summary"] = serde_json::json!(error.message);
+            if let Some(path) = sandbox_log_of(error) {
+                record["sandbox_stderr_path"] = serde_json::json!(path);
+            }
+            record
+        };
         match outcome {
-            session_registry::FailedStart::Blocked => self.set_death(terminal_record(
+            session_registry::FailedStart::Blocked => self.set_death(record(
                 session_registry::STATUS_START_BLOCKED,
                 SESSION_LIFECYCLE_REASON_HOST_CALL_BLOCKED,
             )),
             session_registry::FailedStart::Failed => {
-                self.set_death(terminal_record(
+                self.set_death(record(
                     session_registry::STATUS_START_FAILED,
                     SESSION_LIFECYCLE_REASON_START_FAILED,
                 ));
@@ -9114,15 +9365,16 @@ impl KwinMcp {
         // Process guards have stopped startup children, but their disk twin
         // still exists here. Report bounded stderr even when --autoclean is
         // off: workdir ownership controls deletion, not startup diagnostics.
-        // With autoclean, preserve it before removing the only copy. A start
-        // that spawned no sandbox wrote no log: the directory it refused to
-        // reuse may hold another run's.
+        // The log is kept elsewhere before its place goes (#1116). A start that
+        // spawned no sandbox wrote no log: the directory it refused to reuse may
+        // hold another run's.
         let spawned_sandbox = self
             .startup_sandbox_pid
             .lock()
             .is_ok_and(|slot| slot.is_some());
         let error = if self.workdir.owned().is_some() || spawned_sandbox {
-            preserve_startup_sandbox_diagnostics(error, &self.path)
+            let kept = failed_start_log_path(&self.session_id);
+            preserve_startup_sandbox_diagnostics(error, &self.path, &kept)
         } else {
             error
         };
@@ -9149,7 +9401,7 @@ impl KwinMcp {
                     error.message,
                     dir.display()
                 ),
-                None,
+                error.data,
             ),
         }
     }
@@ -13279,6 +13531,10 @@ struct WindowSnapshot {
     h: f64,
     #[serde(rename = "stackingOrder")]
     stacking_order: i32,
+    /// KWin's buffer geometry: x, y, width, height. It holds the shadow that a program
+    /// draws around its window, as Chrome does around one that is not maximized.
+    #[serde(default, skip_serializing)]
+    buffer: Option<[f64; 4]>,
 }
 
 impl WindowSnapshot {
@@ -13379,7 +13635,7 @@ async fn window_snapshots(
          for (var i = windows.length - 1; i >= 0; --i) {\
            var w = windows[i];\
            if (!w.managed || w.deleted || w.desktopWindow || w.dock || w.outline) continue;\
-           var g = w.clientGeometry;\
+           var g = w.clientGeometry, b = w.bufferGeometry;\
            result.push({\
              id:w.internalId.toString(),title:w.caption,\
              resourceClass:w.resourceClass,resourceName:w.resourceName,pid:w.pid,\
@@ -13387,7 +13643,8 @@ async fn window_snapshots(
              modal:w.modal,transient:w.transient,\
              dialog:w.dialog,popup:w.popupWindow,\
              transientFor:w.transientFor ? w.transientFor.internalId.toString() : null,\
-             x:g.x,y:g.y,w:g.width,h:g.height,stackingOrder:w.stackingOrder\
+             x:g.x,y:g.y,w:g.width,h:g.height,stackingOrder:w.stackingOrder,\
+             buffer:[b.x,b.y,b.width,b.height]\
            });\
          }",
     )
@@ -14548,12 +14805,23 @@ struct ClipboardStore {
     entries: std::collections::BTreeMap<PathBuf, ClipboardEntry>,
 }
 impl ClipboardStore {
+    /// Forgets the connections that have ended. A desktop that was started again
+    /// under the same name is another one and holds nothing written before (#1127).
+    fn forget_ended(&mut self) {
+        self.entries.retain(|_, entry| !entry.clipboard.ended());
+    }
     fn entry(&mut self, socket: &Path, label: &'static str) -> anyhow::Result<&mut ClipboardEntry> {
         use std::collections::btree_map::Entry;
+        self.forget_ended();
         Ok(match self.entries.entry(socket.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let stream = std::os::unix::net::UnixStream::connect(socket)?;
+                let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|error| {
+                    anyhow::anyhow!(
+                        "cannot reach the {label} clipboard at {}: {error}",
+                        socket.display()
+                    )
+                })?;
                 let conn = wayland_client::Connection::from_socket(stream)?;
                 let clipboard = kwin_mcp::clipboard::Clipboard::spawn(
                     conn,
@@ -14598,6 +14866,21 @@ impl ClipboardStore {
         ));
         Ok(length)
     }
+    /// Whether the session's CLIPBOARD selection is still the one written here.
+    fn serves(&mut self, socket: &Path) -> anyhow::Result<bool> {
+        let entry = self.entry(socket, "session")?;
+        let current = entry.clipboard.generation()?;
+        Ok(entry
+            .saved
+            .as_ref()
+            .is_some_and(|(written, _, _)| *written == current))
+    }
+    /// Whether an application asked since then for a selection written here.
+    fn read_since(&self, socket: &Path, since: std::time::Instant) -> bool {
+        self.entries
+            .get(socket)
+            .is_some_and(|entry| entry.clipboard.read_since(since))
+    }
     /// Make `text` the session's CLIPBOARD selection for one paste by a tool, and
     /// return what the agent had there so `take_back` can restore it.
     fn lend(&mut self, socket: &Path, text: &str) -> anyhow::Result<ClipboardLoan> {
@@ -14627,7 +14910,8 @@ impl ClipboardStore {
         }
         Ok(())
     }
-    fn saved(&self) -> anyhow::Result<Vec<ClipboardRestore>> {
+    fn saved(&mut self) -> anyhow::Result<Vec<ClipboardRestore>> {
+        self.forget_ended();
         let mut saved = Vec::new();
         for entry in self.entries.values() {
             if let Some((generation, primary_generation, contents)) = &entry.saved {
@@ -14899,7 +15183,7 @@ impl ClickRefusal<'_> {
                         first["window_id"].as_str().unwrap_or_default()
                     ),
                     ClickBlock::NotShown => format!(
-                        "{named}: not shown (scrolled out of view, in a collapsed part, or in a minimized window); scroll to it or open what holds it, then retry"
+                        "{named}: not shown (scrolled out of view, in a collapsed part, in a popup that is not open, or in a minimized window); scroll to it or open what holds it, then retry"
                     ),
                     ClickBlock::Covered => format!(
                         "{named}: under another window; close that window or activate the one wanted with window_activate, then retry"
@@ -14910,6 +15194,24 @@ impl ClickRefusal<'_> {
                     ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_SHARED_CAPTION => format!(
                         "{named}: several windows of the session have its frame's caption, so it is not known which of them shows it; take a screenshot of the window wanted and use mouse_click with the position seen there"
                     ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_UNSEEN => format!(
+                        "{named}: its frame has no window of its own, as with a browser's prompt, and no picture of a window of its application shows it; bring the tab it belongs to to the front and retry, or take a screenshot and use mouse_click with the position seen there"
+                    ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_NO_PICTURE => format!(
+                        "{named}: it is in a popup without a window of its own, and whether that is open is read from the picture of the browser window, which could not be taken ({}); retry",
+                        first["picture_error"].as_str().unwrap_or_default()
+                    ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_RIVALS => {
+                        let titles: Vec<String> = std::iter::once(&first["prompt"])
+                            .chain(first["other_prompts"].as_array().into_iter().flatten())
+                            .filter_map(serde_json::Value::as_str)
+                            .map(|title| format!("'{title}'"))
+                            .collect();
+                        format!(
+                            "{named}: the window shows one of the prompts {}, and neither its picture nor the address of its page tells which; read the title in a screenshot and use mouse_click with the position seen there, or close the tab of the other prompt and retry",
+                            titles.join(" and ")
+                        )
+                    }
                     ClickBlock::Unmapped => format!(
                         "{named}: its frame could not be paired with a KWin window, so its bounds are not window pixels; take a screenshot and use mouse_click with the position seen there"
                     ),
@@ -17215,12 +17517,33 @@ struct FrameFacts<'a> {
     bounds: (i32, i32, i32, i32),
     /// Process of the application that owns the frame, when the bus reports it.
     pid: Option<u32>,
+    /// The application's place on the accessibility bus, the same for all its frames.
+    app: usize,
+}
+
+impl FrameFacts<'_> {
+    /// Whether the window is one of the frame's process, as far as that is known.
+    fn may_own(&self, window: &WindowSnapshot) -> bool {
+        self.pid
+            .is_none_or(|pid| i64::from(window.pid) == i64::from(pid))
+    }
 }
 
 const FRAME_LINK_TITLE: &str = "unique_title_and_frame_size";
 const FRAME_LINK_PROCESS: &str = "process_and_frame_size";
+/// The frame is a menu, a list or a bubble that opened from the active window.
+const FRAME_LINK_POPUP: &str = "popup_of_active_window";
 /// Several windows carry the frame's caption and nothing tells which one it is.
 const FRAME_LINK_SHARED_CAPTION: &str = "caption_shared_by_windows";
+/// The frame has no window of its own, and this one's picture shows it.
+const FRAME_LINK_PICTURE: &str = "seen_in_window_picture";
+/// The frame has no window of its own, and its application's windows do not show it.
+const FRAME_LINK_UNSEEN: &str = "not_seen_in_window_pictures";
+/// The popup has no window of its own, and KWin gave no picture of the active window
+/// that would tell whether it is open.
+const FRAME_LINK_NO_PICTURE: &str = "window_picture_unavailable";
+/// The frame has no window of its own, and a window shows it or another one like it.
+const FRAME_LINK_RIVALS: &str = "prompts_look_alike";
 
 /// The KWin window of each frame, with how it was paired.
 ///
@@ -17266,10 +17589,8 @@ fn pair_frames_with_windows<'a>(
                 .filter(|window| {
                     !window.popup
                         && !taken(window)
-                        && find_ui_frame_aligned(window, frame.bounds)
-                        && frame
-                            .pid
-                            .is_none_or(|pid| i64::from(window.pid) == i64::from(pid))
+                        && window_in_frame(window, frame.bounds).is_some()
+                        && frame.may_own(window)
                         && if captioned.is_empty() {
                             !claimed(window)
                         } else {
@@ -17297,6 +17618,58 @@ fn pair_frames_with_windows<'a>(
         };
         paired[index] = Some((window, FRAME_LINK_PROCESS));
     }
+}
+
+/// Where the elements of a frame are.
+struct FramePlace<'a> {
+    /// The window whose pixels they get, and the bounds of that window's own frame, from
+    /// which their bounds are measured.
+    window: Option<&'a WindowSnapshot>,
+    origin: drawn_frame::Bounds,
+    link: &'static str,
+    /// The windows that can cover them.
+    others: std::borrow::Cow<'a, [WindowSnapshot]>,
+    /// Why there is no picture, for `FRAME_LINK_NO_PICTURE`.
+    trouble: Option<String>,
+}
+
+/// KWin's own window of a popup with these bounds, which opened from `window`, whose own
+/// frame has the bounds `origin`. Chrome's menus and the lists of its pages have one. The
+/// bounds of a menu include its shadow, as KWin's buffer geometry does.
+fn popup_surface<'a>(
+    stack: &'a [StackedWindow],
+    window: &WindowSnapshot,
+    origin: drawn_frame::Bounds,
+    bounds: drawn_frame::Bounds,
+) -> Option<&'a StackedWindow> {
+    let expected = [
+        window.x + f64::from(bounds.0) - f64::from(origin.0),
+        window.y + f64::from(bounds.1) - f64::from(origin.1),
+        f64::from(bounds.2),
+        f64::from(bounds.3),
+    ];
+    let fits = |area: &[f64; 4]| {
+        area.iter()
+            .zip(expected)
+            .all(|(side, expected)| (side - expected).abs() <= 2.0)
+    };
+    own_surfaces(stack, &window.id)
+        .into_iter()
+        .find(|surface| fits(&surface.buffer) || fits(&surface.frame))
+}
+
+/// The windows of `windows` that lie above `surface` and so can cover a popup in it. The
+/// popup's own window does not cover it, though it lies above the window it opened from.
+fn windows_above(windows: &[WindowSnapshot], surface: &StackedWindow) -> Vec<WindowSnapshot> {
+    let level = windows
+        .iter()
+        .find(|window| window.id == surface.id)
+        .map(|window| window.stacking_order);
+    windows
+        .iter()
+        .filter(|window| level.is_some_and(|level| window.stacking_order > level))
+        .cloned()
+        .collect()
 }
 
 /// The windows whose caption is the frame's name.
@@ -17331,8 +17704,33 @@ fn find_ui_frame_window<'a>(
     }
 }
 
-fn find_ui_frame_aligned(window: &WindowSnapshot, bounds: (i32, i32, i32, i32)) -> bool {
-    (f64::from(bounds.2) - window.w).abs() <= 2.0 && (f64::from(bounds.3) - window.h).abs() <= 2.0
+/// The bounds that the window itself has in a frame with these bounds, or None when the
+/// frame has not its size. Chrome's frame of a window that is not maximized includes the
+/// shadow around it (#1132).
+fn window_in_frame(
+    window: &WindowSnapshot,
+    bounds: drawn_frame::Bounds,
+) -> Option<drawn_frame::Bounds> {
+    let sized = |w: f64, h: f64| {
+        (f64::from(bounds.2) - w).abs() <= 2.0 && (f64::from(bounds.3) - h).abs() <= 2.0
+    };
+    if sized(window.w, window.h) {
+        return Some(bounds);
+    }
+    let [x, y, w, h] = window.buffer?;
+    // Whole pixels, which the geometry of a window here has.
+    #[expect(clippy::as_conversions, reason = "a margin of some pixels")]
+    let margin = |inner: f64, outer: f64| (inner - outer).round() as i32;
+    let (left, top) = (margin(window.x, x), margin(window.y, y));
+    let (across, down) = (margin(w, window.w), margin(h, window.h));
+    sized(w, h).then(|| {
+        (
+            bounds.0 + left,
+            bounds.1 + top,
+            bounds.2 - across,
+            bounds.3 - down,
+        )
+    })
 }
 
 fn find_ui_native_match(
@@ -17342,6 +17740,9 @@ fn find_ui_native_match(
     frame: (i32, i32, i32, i32),
 ) -> serde_json::Value {
     let (x, y, w, h) = node.bounds;
+    let own = window.and_then(|window| window_in_frame(window, frame));
+    let aligned = own.is_some();
+    let frame = own.unwrap_or(frame);
     // Subtract the provider's own frame origin, not the compositor origin. This
     // works for both real screen-relative extents and Qt's local-origin extents.
     let relative_x = f64::from(x) - f64::from(frame.0);
@@ -17351,7 +17752,6 @@ fn find_ui_native_match(
     let in_frame = cx >= 0.0 && cy >= 0.0 && cx < f64::from(frame.2) && cy < f64::from(frame.3);
     let provider_visible = node.states.iter().any(|state| state == "visible");
     let visible = provider_visible && in_frame && window.is_none_or(|window| !window.minimized);
-    let aligned = window.is_some_and(|window| find_ui_frame_aligned(window, frame));
     let covered = aligned
         && window.is_some_and(|matched| {
             windows.iter().any(|other| {
@@ -19390,41 +19790,37 @@ impl KwinMcp {
         // excluded so the session's browser can bind it.
         let fuse = fuse_support();
         let hold_netns = no_new_privs();
-        // The FUSE helper inside the sandbox and the namespace holder outside
-        // it both run this server's image, from a file in the disk twin (the
-        // FUSE bind below says why), which stage_server_image links if it can.
-        let staged_image = if fuse.is_some() || hold_netns {
-            // Keep this file on the disk-backed session twin. A copy in
-            // host_xdg_dir is charged to /tmp's per-user tmpfs quota and can
-            // leave later session operations unable to write there.
-            let exe = session_disk_path(&host_xdg_dir).join("kwin-mcp-exe");
-            let target = exe.clone();
-            let image = self
-                .host_blocking(
-                    &host_work,
-                    format!(
-                        "linking or copying this server's image to {}",
-                        exe.display()
-                    ),
-                    move || stage_server_image(&target),
-                )
-                .await
-                .map_err(|error| ver_err(format!("server image thread: {error}")))?
-                .map_err(|error| {
-                    ver_err(format!("copy running binary for the session: {error}"))
-                })?;
-            eprintln!(
-                "session_start: server image {} {}",
-                exe.display(),
-                image.how
-            );
-            startup.staged_image = image.keep();
-            startup.staged_image.clone()
-        } else {
-            None
-        };
+        // This server's image, from a file in the disk twin (the FUSE bind below
+        // says why), which stage_server_image links if it can. It holds the
+        // host's folders between pasta and bwrap, and it is the FUSE helper
+        // inside the sandbox and the namespace holder outside it.
+        // Keep this file on the disk-backed session twin. A copy in
+        // host_xdg_dir is charged to /tmp's per-user tmpfs quota and can
+        // leave later session operations unable to write there.
+        let twin_image = session_disk_path(&host_xdg_dir).join("kwin-mcp-exe");
+        let (server_image, staged) = self
+            .host_blocking(
+                &host_work,
+                format!(
+                    "linking or copying this server's image to {}",
+                    twin_image.display()
+                ),
+                move || session_server_image(&twin_image),
+            )
+            .await
+            .map_err(|error| ver_err(format!("server image thread: {error}")))?
+            .map_err(|error| ver_err(format!("copy running binary for the session: {error}")))?;
+        eprintln!(
+            "session_start: server image {} {}",
+            server_image.display(),
+            staged.as_ref().map_or(
+                "itself, since the disk overlay is mounted noexec",
+                |image| { image.how.as_str() }
+            )
+        );
+        startup.staged_image = staged.and_then(StagedImage::keep);
         let pasta_ready_file = session_disk_path(&host_xdg_dir).join("pasta.pid");
-        let holder_image = staged_image.clone().filter(|_| hold_netns);
+        let holder_image = hold_netns.then(|| server_image.clone());
         if holder_image.is_some() {
             eprintln!(
                 "session_start: NoNewPrivs is set; pasta attaches to namespaces the session creates"
@@ -19501,8 +19897,19 @@ impl KwinMcp {
             "--udp-ns",
             &host_ports_spec,
             "--",
-            "bwrap",
         ]);
+        // bwrap ends when a host folder or a masked entry it is told of is gone,
+        // so this binary takes the folders first and tells bwrap where they are.
+        let stage = session_disk_path(&host_xdg_dir).join(host_folders::STAGE);
+        if let Err(error) = std::fs::create_dir_all(&stage) {
+            return cleanup_err(format!("create {}: {error}", stage.display()), &mut startup);
+        }
+        cmd.arg(&server_image)
+            .args(host_folders::arguments(
+                &stage,
+                &overlay_plan.host_folders(&overlay_target),
+            ))
+            .arg("bwrap");
         // FUSE needs a process holding CAP_SYS_ADMIN in the user namespace that
         // owns the sandbox's mount namespace. With --uid other than 0, bwrap
         // (needing root for devpts) nests a second user namespace, where the
@@ -19551,7 +19958,8 @@ impl KwinMcp {
             ));
             pre_overlay_binds.push((shim, agent));
         }
-        if let (Some(binaries), Some(exe)) = (&fuse, &staged_image) {
+        if let Some(binaries) = &fuse {
+            let exe = &server_image;
             pre_overlay_binds.push((exe.clone(), PathBuf::from(fuse_bridge::BRIDGE_EXECUTABLE)));
             for (real, program) in binaries {
                 let hidden = PathBuf::from(format!("{}/{program}", fuse_bridge::REAL_BINARY_DIR));
@@ -19563,7 +19971,7 @@ impl KwinMcp {
                 pre_overlay_binds.push((exe.clone(), real.clone()));
             }
         }
-        overlay_plan.add_bwrap_args(&mut cmd, &overlay_target, &pre_overlay_binds);
+        overlay_plan.add_bwrap_args(&mut cmd, &overlay_target, &pre_overlay_binds, &stage);
         let kwinrc_str = kwinrc_path.display().to_string();
         let kdeglobals_str = kdeglobals_path.display().to_string();
         let kwinrulesrc_str = kwinrulesrc_path.display().to_string();
@@ -19692,10 +20100,11 @@ impl KwinMcp {
         // the helper only, and fusermount shims over the real binaries.
         let sandbox_command = match &fuse {
             Some(binaries) => {
-                // Bind a copy of the running image, never the path it was
-                // started from: once the binary is rebuilt that path names a
-                // different or missing file ("<path> (deleted)"), bwrap cannot
-                // bind it, and the sandbox died before D-Bus came up.
+                // Bind a copy of the running image and not the path it was started
+                // from (session_server_image has the one exception): once the
+                // binary is rebuilt that path names a different or missing file
+                // ("<path> (deleted)"), bwrap cannot bind it, and the sandbox
+                // died before D-Bus came up.
                 // /proc/self/exe stays readable after deletion; bwrap will not
                 // bind it directly, so it is copied into the disk-backed twin
                 // and bound before HOME overlays hide that host path.
@@ -20281,6 +20690,7 @@ impl KwinMcp {
             "height": screen_h,
             "viewer": viewer,
             "browser_profile": browser_profile_label(host_browser_profile),
+            "home_overlays": overlay_plan.home_layout(&overlay_target),
             "chrome_profiles": chrome_profiles,
             "cookie_errors": cookie_errors,
             "host_access": host_access,
@@ -21811,6 +22221,61 @@ impl KwinMcp {
         cdp.replace_stalled(port, page.target_id().clone()).await
     }
 
+    /// Where the elements of `popup`, an untitled frame with its bounds, are. It opened
+    /// from the active window `window`, whose own frame and its bounds are `own`. KWin
+    /// has a window for a menu and for the list of a page's field. What Chrome draws into
+    /// its window has none, and that window's picture shows whether it is open.
+    async fn place_popup<'a>(
+        &self,
+        bus: &zbus::Connection,
+        popup: (&atspi::ObjectRefOwned, drawn_frame::Bounds),
+        window: &'a WindowSnapshot,
+        own: (&atspi::ObjectRefOwned, drawn_frame::Bounds),
+        windows: &'a [WindowSnapshot],
+        errors: &mut Vec<String>,
+    ) -> Result<FramePlace<'a>, McpError> {
+        let conn = self.kwin_conn().await?;
+        let unique = self.kwin_unique_name().await?;
+        let runtime = self.host_xdg_dir().await?;
+        let others = match active_window_and_stack(&conn, &unique, &runtime).await {
+            Ok((_, stack)) => popup_surface(&stack, window, own.1, popup.1)
+                .map(|surface| windows_above(windows, surface)),
+            Err(error) => {
+                errors.push(format!("KWin's popups unavailable: {error}"));
+                None
+            }
+        };
+        if let Some(others) = others {
+            return Ok(FramePlace {
+                window: Some(window),
+                origin: own.1,
+                link: FRAME_LINK_POPUP,
+                others: std::borrow::Cow::Owned(others),
+                trouble: None,
+            });
+        }
+        let screenshots = KWinScreenShot2Proxy::builder(&conn)
+            .destination(unique)
+            .map_err(KwinError::from)?
+            .build()
+            .await
+            .map_err(KwinError::from)?;
+        let shown =
+            drawn_frame::shows_popup(bus, popup.0, popup.1, window, own, &screenshots).await;
+        let (window, origin, link, trouble) = match shown {
+            Ok(true) => (Some(window), own.1, FRAME_LINK_POPUP, None),
+            Ok(false) => (None, popup.1, FRAME_LINK_UNSEEN, None),
+            Err(reason) => (None, popup.1, FRAME_LINK_NO_PICTURE, Some(reason)),
+        };
+        Ok(FramePlace {
+            window,
+            origin,
+            link,
+            others: std::borrow::Cow::Borrowed(windows),
+            trouble,
+        })
+    }
+
     /// The tab the active window shows, when that window's process is the
     /// browser the session's CDP connection reaches. A refusal starts with
     /// `prefix` and carries its reason.
@@ -22302,35 +22767,64 @@ impl KwinMcp {
             }
             let facts: Vec<FrameFacts> = tops
                 .iter()
-                .map(|(_, _, pid, _, _, node)| FrameFacts {
+                .map(|(app, _, pid, _, _, node)| FrameFacts {
                     name: &node.name,
                     bounds: node.bounds,
                     pid: *pid,
+                    app: *app,
                 })
                 .collect();
             let paired = pair_frames_with_windows(&windows, &facts);
             // A Chrome menu or extension popup is an untitled frame of the same
-            // application with no KWin window of its own (#836). It reports screen
-            // coordinates like the frame of the active window it opened from.
+            // application (#836). It reports screen coordinates like the frame of the
+            // active window it opened from.
             let parents: Vec<_> = tops
                 .iter()
                 .map(|(app, ..)| {
-                    tops.iter().zip(&paired).find_map(|((other, .., node), pair)| {
-                        pair.filter(|(window, _)| other == app && window.active && find_ui_frame_aligned(window, node.bounds))
-                            .map(|(window, _)| (window, node.bounds))
+                    tops.iter().zip(&paired).find_map(|((other, _, _, object, _, node), pair)| {
+                        pair.filter(|(window, _)| other == app && window.active)
+                            .and_then(|(window, _)| Some((window, window_in_frame(window, node.bounds)?, object)))
                     })
                 })
                 .collect();
             let is_popup = |index: usize| paired[index].is_none() && tops[index].5.name.is_empty() && parents[index].is_some();
+            // A titled frame that is no window's is drawn into one, as Chrome's sign-in
+            // prompt is (#1110). Unlike a menu it stays when another window or another
+            // tab comes to the front, so it need not be the active window that shows it.
+            let mut drawn = Vec::new();
+            for (index, frame) in facts.iter().enumerate() {
+                if paired[index].is_some()
+                    || frame.name.is_empty()
+                    || !find_ui_captioned_windows(&windows, frame.name).is_empty()
+                {
+                    continue;
+                }
+                let hosts = drawn_frame::hosts(&windows, &facts, &paired, frame.app);
+                if hosts.is_empty() {
+                    continue;
+                }
+                let screenshots = KWinScreenShot2Proxy::builder(&conn)
+                    .destination(self.kwin_unique_name().await?).map_err(KwinError::from)?
+                    .build().await.map_err(KwinError::from)?;
+                let look = drawn_frame::DrawnFrame::look(
+                    &bus, &tops[index].3, frame, &hosts, &screenshots, &mut errors,
+                );
+                drawn.push((index, look.await));
+            }
+            let places = drawn_frame::places(&drawn, &address, &mut errors).await;
+            let is_drawn = |index: usize| drawn.iter().any(|(other, _)| *other == index);
             let mut order: Vec<usize> = (0..tops.len()).collect();
-            order.sort_by_key(|&index| !(is_popup(index) || paired[index].is_some_and(|(window, _)| window.active)));
+            order.sort_by_key(|&index| !(is_popup(index) || is_drawn(index) || paired[index].is_some_and(|(window, _)| window.active)));
             for index in order {
                 {
                     let (_, app_name, _, frame_obj, (bus_name, frame_path), frame_node) = &tops[index];
                     let popup = is_popup(index);
-                    let (associated, origin, link) = match parents[index] {
-                        Some((window, bounds)) if popup => (Some(window), bounds, "popup_of_active_window"),
-                        _ => (
+                    let place = places.iter().find(|(other, _)| *other == index).map(|(_, place)| place);
+                    let (window, origin, link) = match place {
+                        Some(drawn_frame::Place::Shown(window, bounds)) => (Some(*window), *bounds, FRAME_LINK_PICTURE),
+                        Some(drawn_frame::Place::Unseen) => (None, frame_node.bounds, FRAME_LINK_UNSEEN),
+                        Some(drawn_frame::Place::Rivals(_)) => (None, frame_node.bounds, FRAME_LINK_RIVALS),
+                        None => (
                             paired[index].map(|(window, _)| window),
                             frame_node.bounds,
                             match paired[index] {
@@ -22340,23 +22834,38 @@ impl KwinMcp {
                             },
                         ),
                     };
+                    let mut placed = FramePlace { window, origin, link, others: std::borrow::Cow::Borrowed(&windows), trouble: None };
+                    // A popup that has a match still has to be found on the screen.
+                    let mut unplaced = parents[index].filter(|_| popup);
                     let surface = serde_json::json!({"application":app_name,"frame_title":frame_node.name,
                         "frame_screen_bounds":frame_node.bounds,"bus":bus_name,"frame_path":frame_path});
                     // Popup nodes omit the Visible state; inside the shown popup frame,
-                    // they are on screen.
-                    let listed = |mut node: AtspiNode, path: String| {
+                    // they are on screen. In one that is not open they have it (#1122).
+                    let listed = |placed: &FramePlace, mut node: AtspiNode, path: String| {
                         let (x, y, w, h) = node.bounds;
                         let (fx, fy, fw, fh) = frame_node.bounds;
-                        if popup
+                        if popup && placed.link == FRAME_LINK_UNSEEN {
+                            node.states.retain(|state| state != "visible");
+                        } else if popup
                             && x + w / 2 >= fx && y + h / 2 >= fy
                             && x + w / 2 < fx + fw && y + h / 2 < fy + fh
                             && !node.states.iter().any(|state| state == "visible")
                         {
                             node.states.push("visible".to_owned());
                         }
-                        let mut matched = find_ui_native_match(&node, associated, &windows, origin);
-                        if link != FRAME_LINK_TITLE {
-                            matched["window_association"] = serde_json::json!(link);
+                        let mut matched = find_ui_native_match(&node, placed.window, &placed.others, placed.origin);
+                        if placed.link != FRAME_LINK_TITLE {
+                            matched["window_association"] = serde_json::json!(placed.link);
+                        }
+                        if let Some(reason) = &placed.trouble {
+                            matched["picture_error"] = serde_json::json!(reason);
+                        }
+                        // Which prompt it is: the buttons of two sites' prompts are named alike.
+                        if place.is_some() {
+                            matched["prompt"] = serde_json::json!(frame_node.name);
+                        }
+                        if let Some(drawn_frame::Place::Rivals(titles)) = place {
+                            matched["other_prompts"] = serde_json::json!(titles);
                         }
                         matched["surface"] = surface.clone();
                         matched["object_path"] = serde_json::json!(path);
@@ -22389,10 +22898,18 @@ impl KwinMcp {
                         let name = find_ui_search_text(&node.name);
                         let named = node.is_useful() && asked(&name);
                         let role_fits = find_ui_role_matches(params.role.as_deref(), &node.role);
-                        if node.is_useful()
+                        let matches = node.is_useful()
                             && role_fits
-                            && (earlier_name.is_some() || ui_names::query_matches(&asked, &node.name, &node.role))
+                            && (earlier_name.is_some() || ui_names::query_matches(&asked, &node.name, &node.role));
+                        let labels = label_search && named && folds_into_ancestor(&node.role);
+                        if (matches || labels)
+                            && let Some((window, origin, own)) = unplaced.take()
                         {
+                            placed = self.place_popup(
+                                &bus, (frame_obj, frame_node.bounds), window, (own, origin), &windows, &mut errors,
+                            ).await?;
+                        }
+                        if matches {
                             if let Some(ancestor) = matched_ancestor
                                 && folds_into_ancestor(&node.role)
                             {
@@ -22401,7 +22918,7 @@ impl KwinMcp {
                             } else {
                                 let current_name = node.name.clone();
                                 let link = node.role == "link";
-                                let mut matched = listed(node, acc.inner().path().to_string());
+                                let mut matched = listed(&placed, node, acc.inner().path().to_string());
                                 if !visible_only || matched["visible"] == true {
                                     if link
                                         && let Some(target) =
@@ -22418,13 +22935,13 @@ impl KwinMcp {
                                     owned_by = None;
                                 }
                             }
-                        } else if label_search && named && folds_into_ancestor(&node.role) {
+                        } else if labels {
                             if let Some((control, path, shown)) = owner.and_then(|owner| owners.get_mut(owner))
                                 && !*shown
                                 && find_ui_search_text(&control.name).contains(&name)
                             {
                                 *shown = true;
-                                let mut matched = listed(control.clone(), path.clone());
+                                let mut matched = listed(&placed, control.clone(), path.clone());
                                 matched["matched_label"] = serde_json::json!(node.name);
                                 if !visible_only || matched["visible"] == true {
                                     if control.role == "link"
@@ -23663,7 +24180,7 @@ impl KwinMcp {
                 .map(|element| {
                     let mut seen =
                         serde_json::json!({"role": element["role"], "name": element["name"]});
-                    for key in ["visible", "window_id"] {
+                    for key in ["visible", "window_id", "prompt"] {
                         if !element[key].is_null() {
                             seen[key] = element[key].clone();
                         }
@@ -23684,7 +24201,10 @@ impl KwinMcp {
                 ));
             }
         };
-        let clicked = serde_json::json!({"role": element["role"], "name": element["name"]});
+        let mut clicked = serde_json::json!({"role": element["role"], "name": element["name"]});
+        if element["prompt"].is_string() {
+            clicked["prompt"] = element["prompt"].clone();
+        }
         let clickable = candidates.len();
         let disabled = element["enabled"] == false;
         self.mouse_click(
@@ -24390,12 +24910,15 @@ impl KwinMcp {
         stage("field read before");
         let mut shortcut_submitted = false;
         let mut submission_complete = false;
+        let mut pressed = std::time::Instant::now();
         let sent: anyhow::Result<()> = async {
             let mut sent = SentInput::new(&sess.eis);
             for modifier in &mods {
                 sent.key(*modifier, true, None)?;
             }
             tokio::time::sleep(pace.hold()?).await;
+            // A program that reads every new clipboard has done so by now.
+            pressed = std::time::Instant::now();
             sent.key(main, true, None)?;
             shortcut_submitted = true;
             tokio::time::sleep(pace.key_hold()?).await;
@@ -24426,19 +24949,25 @@ impl KwinMcp {
             ));
         }
         stage("shortcut");
-        let mut delivery = finish_prepared_paste(preparation).await;
+        let mut delivery = finish_prepared_paste(preparation, || {
+            self.clipboards
+                .lock()
+                .is_ok_and(|store| store.read_since(&sess.host_xdg_dir.join("wayland-0"), pressed))
+        })
+        .await;
         stage("confirmation");
-        let dialog = match &active {
-            Some(target) if verify && delivery.status != "verified" => {
+        let dialog = match (&active, paste_dialog_wait(&delivery)) {
+            (Some(target), Some(wait)) if verify => {
                 paste_dialog(
                     &sess.kwin_conn,
                     &sess.kwin_unique_name,
                     &sess.host_xdg_dir,
                     &target.id,
+                    wait,
                 )
                 .await
             }
-            Some(_) | None => None,
+            (Some(_) | None, _) => None,
         };
         if let Some(dialog) = &dialog {
             paste_dialog_delivery(&mut delivery, dialog);
@@ -24559,17 +25088,26 @@ impl KwinMcp {
                         .await?;
                     let store = self.clipboards.clone();
                     let snapshot = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                        store
+                        let mut store = store
                             .lock()
-                            .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
-                            .entry(&socket, "session")?
-                            .clipboard
-                            .read_text()
+                            .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?;
+                        let served_here = store.serves(&socket)?;
+                        let text = store.entry(&socket, "session")?.clipboard.read_text()?;
+                        Ok((text, served_here))
                     })
                     .await;
                     Some(match snapshot {
-                        Ok(Ok(snapshot)) => {
-                            prepare_paste_text(snapshot, &address, geometry.text_window()).await
+                        Ok(Ok((snapshot, served_here))) => {
+                            let prepared =
+                                prepare_paste_text(snapshot, &address, geometry.text_window())
+                                    .await;
+                            // Nobody tells this server when another program's
+                            // clipboard is read.
+                            if !served_here && matches!(prepared, PreparedPaste::Terminal { .. }) {
+                                terminal_unobserved()
+                            } else {
+                                prepared
+                            }
                         }
                         _ => PreparedPaste::Unavailable {
                             method: "paste_text_unavailable",
@@ -24597,6 +25135,7 @@ impl KwinMcp {
             tokio::time::sleep(pace.hold().map_err(KwinError::from)?).await;
         }
         let k = main;
+        let pressed = std::time::Instant::now();
         sent.key(k, true, None).map_err(KwinError::from)?;
         tokio::time::sleep(pace.key_hold().map_err(KwinError::from)?).await;
         sent.key(k, false, None).map_err(KwinError::from)?;
@@ -24637,10 +25176,16 @@ impl KwinMcp {
         }
         let paste_delivery = match paste_preparation {
             Some(preparation) => {
-                let mut delivery = finish_prepared_paste(preparation).await;
-                if delivery.status != "verified"
+                let mut delivery = finish_prepared_paste(preparation, || {
+                    self.clipboards
+                        .lock()
+                        .is_ok_and(|store| store.read_since(&xdg.join("wayland-0"), pressed))
+                })
+                .await;
+                if let Some(wait) = paste_dialog_wait(&delivery)
                     && let Ok(target) = &active
-                    && let Some(dialog) = paste_dialog(&conn, &kwin_unique, &xdg, &target.id).await
+                    && let Some(dialog) =
+                        paste_dialog(&conn, &kwin_unique, &xdg, &target.id, wait).await
                 {
                     paste_dialog_delivery(&mut delivery, &dialog);
                 }
@@ -26268,15 +26813,25 @@ fn parse_dim_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Under no_new_privs this binary also holds a session's network namespace
-    // (see netns_holder). Its arguments are bwrap's, which need not be UTF-8.
-    let mut holder_arguments = std::env::args_os().skip(1);
-    if holder_arguments
-        .next()
+    // This binary also starts a session's sandbox: it holds the host's folders
+    // for bwrap (see host_folders) and, under no_new_privs, the network
+    // namespace (see netns_holder). The arguments of both contain bwrap's and the
+    // host's paths, which need not be UTF-8.
+    let mut arguments = std::env::args_os().skip(1);
+    let flag = arguments.next();
+    if flag
+        .as_deref()
         .is_some_and(|flag| flag == netns_holder::FLAG)
     {
-        let invocation = netns_holder::Invocation::parse(holder_arguments)?;
+        let invocation = netns_holder::Invocation::parse(arguments)?;
         std::process::exit(netns_holder::run(&invocation));
+    }
+    if flag
+        .as_deref()
+        .is_some_and(|flag| flag == host_folders::FLAG)
+    {
+        let invocation = host_folders::Invocation::parse(arguments)?;
+        std::process::exit(host_folders::run(&invocation));
     }
     // Inside the sandbox this binary also serves FUSE (see fuse_bridge).
     let mut argv = std::env::args();
@@ -26588,6 +27143,11 @@ const PASTE_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum PreparedPaste {
     Ready(Box<input_bridge::TextReceipt>),
+    /// A terminal, with the dialogs its application had open before.
+    Terminal {
+        application: input_bridge::TerminalApplication,
+        dialogs: usize,
+    },
     NotRequested,
     Unavailable {
         method: &'static str,
@@ -26642,13 +27202,21 @@ async fn prepare_paste_text(
         Ok(receipt) => PreparedPaste::Ready(Box::new(receipt)),
         // A terminal takes the paste but shows it only on screen, so say that
         // instead of calling the target unobservable.
-        Err(error) if error.is::<input_bridge::TerminalFocus>() => PreparedPaste::Unavailable {
-            method: "terminal",
-            warning: PASTE_TERMINAL_WARNING,
-        },
-        Err(_) => PreparedPaste::Unavailable {
-            method: "paste_target_unobservable",
-            warning: "The native paste shortcut was submitted, but the focused editable value could not be observed.",
+        Err(error) => match error.downcast::<input_bridge::TerminalFocus>() {
+            Ok(input_bridge::TerminalFocus(Some(application))) => {
+                match tokio::time::timeout(PASTE_DIALOG_WAIT, application.dialogs()).await {
+                    Ok(Ok(dialogs)) => PreparedPaste::Terminal {
+                        application,
+                        dialogs,
+                    },
+                    Ok(Err(_)) | Err(_) => terminal_unobserved(),
+                }
+            }
+            Ok(input_bridge::TerminalFocus(None)) => terminal_unobserved(),
+            Err(_) => PreparedPaste::Unavailable {
+                method: "paste_target_unobservable",
+                warning: "The native paste shortcut was submitted, but the focused editable value could not be observed.",
+            },
         },
     }
 }
@@ -26708,8 +27276,51 @@ fn refuses_browser_typing(error: &anyhow::Error) -> bool {
 /// What a paste into a terminal reports: its text shows on screen only.
 const PASTE_TERMINAL_WARNING: &str = "KWin acknowledged the paste shortcut, but the focused terminal's text cannot be read through AT-SPI, so the paste was not verified. Take a screenshot to see the pasted text before pressing Return; pasting again can repeat the command.";
 
+/// A terminal whose application does not tell its windows, or a paste of a
+/// clipboard that another program serves.
+fn terminal_unobserved() -> PreparedPaste {
+    PreparedPaste::Unavailable {
+        method: "terminal_unobserved",
+        warning: PASTE_TERMINAL_WARNING,
+    }
+}
+
+/// What the caller is told after `terminal_paste_outcome`.
+const PASTE_TAKEN_WARNING: &str = "The terminal took the clipboard and opened no dialog. What it did with the text shows on screen only: take a screenshot to see it before pressing Return; pasting again can repeat the command.";
+const PASTE_NOT_TAKEN_WARNING: &str = "KWin acknowledged the paste shortcut, but no application asked for the clipboard, so nothing was pasted so far. Take a screenshot to see what has the keyboard focus before pasting again.";
+const PASTE_UNANSWERED_WARNING: &str = "The terminal took the clipboard but has not answered since, so it is not known whether it inserted the text or opens a dialog. Take a screenshot before sending any key.";
+const PASTE_DIALOG_HIDDEN_WARNING: &str = "The terminal answered the paste with a dialog that KWin does not show yet. Nothing is pasted until that dialog is answered, and further keys go to it: take a screenshot and answer it before continuing.";
+/// Ends the wait for a terminal that does not answer.
+const TERMINAL_PASTE_WAIT: Duration = Duration::from_secs(10);
+const TERMINAL_PASTE_POLL: Duration = Duration::from_millis(5);
+
+/// What a terminal did with a paste after its shortcut was sent. It asks
+/// for the clipboard when it handles the shortcut, and in the same step takes the
+/// text or opens a dialog. A question it is asked after that is answered when the
+/// step is done, so the answer decides and not the time (#1111). `taken` tells
+/// whether it has asked, and `before` how many dialogs were open already.
+async fn terminal_paste_outcome(
+    application: &input_bridge::TerminalApplication,
+    before: usize,
+    taken: impl Fn() -> bool,
+) -> (&'static str, &'static str) {
+    let deadline = tokio::time::Instant::now() + TERMINAL_PASTE_WAIT;
+    while !taken() {
+        if tokio::time::Instant::now() >= deadline {
+            return ("paste_not_taken", PASTE_NOT_TAKEN_WARNING);
+        }
+        tokio::time::sleep(TERMINAL_PASTE_POLL).await;
+    }
+    match tokio::time::timeout_at(deadline, application.dialogs()).await {
+        Ok(Ok(dialogs)) if dialogs > before => ("paste_dialog", PASTE_DIALOG_HIDDEN_WARNING),
+        Ok(Ok(_)) => ("terminal", PASTE_TAKEN_WARNING),
+        Ok(Err(_)) | Err(_) => ("terminal_unanswered", PASTE_UNANSWERED_WARNING),
+    }
+}
+
 /// How long a paste that could not be verified waits for the application to
-/// answer it with a dialog instead of inserting the text.
+/// answer it with a dialog instead of inserting the text. A terminal that tells
+/// its windows is not guessed at like this (`terminal_paste_outcome`).
 const PASTE_DIALOG_WAIT: Duration = Duration::from_millis(400);
 const PASTE_DIALOG_POLL: Duration = Duration::from_millis(50);
 
@@ -26721,8 +27332,9 @@ async fn paste_dialog(
     kwin_unique: &str,
     runtime: &Path,
     target: &str,
+    wait: Duration,
 ) -> Option<WindowSnapshot> {
-    let deadline = tokio::time::Instant::now() + PASTE_DIALOG_WAIT;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Ok(windows) = window_snapshots(conn, kwin_unique, runtime).await {
             for window in windows {
@@ -26750,8 +27362,31 @@ fn paste_dialog_delivery(delivery: &mut input_bridge::TextDelivery, dialog: &Win
     ));
 }
 
-async fn finish_prepared_paste(preparation: PreparedPaste) -> input_bridge::TextDelivery {
+/// How long to look for the dialog of a paste that was delivered like this.
+fn paste_dialog_wait(delivery: &input_bridge::TextDelivery) -> Option<Duration> {
+    match (delivery.status, delivery.method) {
+        // The terminal has said that there is none, or nothing reached it.
+        ("verified", _) | (_, "terminal" | "paste_not_taken") => None,
+        // It has said that there is one: KWin shows it with its first picture.
+        (_, "paste_dialog") => Some(TERMINAL_PASTE_WAIT),
+        _ => Some(PASTE_DIALOG_WAIT),
+    }
+}
+
+/// `taken` tells whether an application has asked for the clipboard since the
+/// shortcut.
+async fn finish_prepared_paste(
+    preparation: PreparedPaste,
+    taken: impl Fn() -> bool,
+) -> input_bridge::TextDelivery {
     match preparation {
+        PreparedPaste::Terminal {
+            application,
+            dialogs,
+        } => {
+            let (method, warning) = terminal_paste_outcome(&application, dialogs, taken).await;
+            unverified_paste_delivery(method, warning)
+        }
         PreparedPaste::Ready(receipt) => {
             match tokio::time::timeout(PASTE_VERIFICATION_TIMEOUT, receipt.confirm()).await {
                 Ok(delivery) => delivery,
@@ -28232,10 +28867,6 @@ impl RemoteViewer {
 #[derive(Clone, Copy)]
 struct StartsHere;
 
-fn only(name: Option<&str>) -> std::collections::BTreeSet<String> {
-    name.map(str::to_owned).into_iter().collect()
-}
-
 /// A session_start result that also says where the session runs and why there.
 fn placed(
     started: Result<CallToolResult, McpError>,
@@ -29349,23 +29980,28 @@ impl SessionRouter {
             .or_else(|| {
                 stays.map(|why| format!("{why}, and its command can use this machine's files"))
             });
-        let (mut among, why) = match (&named, needs) {
-            (Some(host), _) => (only(config.name_of(host)), "named by the caller".to_owned()),
-            (None, Some(needs)) => (only(config.name_of(placement::LOCAL)), needs),
-            (None, None) => (config.names(), "the most room".to_owned()),
+        let (only, why) = match (&named, needs) {
+            (Some(host), _) => {
+                let why = "named by the caller".to_owned();
+                let Some(name) = config.name_of(host) else {
+                    // The list does not have it, so the daemon does not know it.
+                    let started = self.start_on(host, request, context).await;
+                    return placed(started, serde_json::json!({"host": host, "why": why}));
+                };
+                (Some(name), why)
+            }
+            (None, Some(needs)) => (Some(placement::LOCAL), needs),
+            (None, None) => (None, "the most room".to_owned()),
         };
-        // This machine or the named one has no entry in the list.
-        if among.is_empty() {
-            let started = self.start_on(host_or_here, request, context).await;
-            return placed(
-                started,
-                serde_json::json!({"host": host_or_here, "why": why}),
-            );
-        }
         let mut passed_over: Vec<serde_json::Value> = Vec::new();
+        let mut not = std::collections::BTreeSet::new();
         loop {
-            let (machine, place) = match config.take(&among).await {
-                Ok(placement::Answer::Taken { machine, place }) => (machine, place),
+            let wanted = only.map_or(
+                placement::Wanted::MostRoom { not: &not },
+                placement::Wanted::Only,
+            );
+            let place = match config.place(wanted).await {
+                Ok(placement::Answer::Taken(place)) => place,
                 // The caller's own word wins over a full machine.
                 Ok(placement::Answer::Full(machines)) if named.is_some() => {
                     let started = self.start_on(host_or_here, request, context).await;
@@ -29390,33 +30026,74 @@ impl SessionRouter {
                     );
                 }
             };
-            let host = config.host(&machine.name).unwrap_or(placement::LOCAL);
-            let started = self.start_on(host, request.clone(), context.clone()).await;
-            config.free(place);
+            let name = place.machine.name.clone();
+            let host = if place.here {
+                Some(placement::LOCAL)
+            } else {
+                config.host(&name)
+            };
+            let started = match host {
+                Some(host) => {
+                    let mut request = request.clone();
+                    request.arguments.get_or_insert_default().insert(
+                        placement::LEASE_ARGUMENT.to_owned(),
+                        place.lease.clone().into(),
+                    );
+                    self.start_on(host, request, context.clone()).await
+                }
+                None => Err(remote_error(
+                    "remote_host_unreachable",
+                    &name,
+                    "this server's list of machines does not have it".to_owned(),
+                )),
+            };
             // Nothing was started on a machine whose listener does not answer.
-            if named.is_none()
-                && let Err(error) = &started
+            if let Err(error) = &started
                 && error
                     .data
                     .as_ref()
                     .is_some_and(|data| data["reason"] == "remote_host_unreachable")
             {
-                passed_over.push(serde_json::json!({
-                    "host": machine.name, "reason": error.message,
-                }));
-                among.remove(&machine.name);
-                if among.is_empty() {
-                    return Err(no_room(&[], &passed_over, &why));
+                config.end(&place.lease, &name);
+                if named.is_none() {
+                    passed_over.push(serde_json::json!({
+                        "host": name, "reason": error.message,
+                    }));
+                    not.insert(name);
+                    continue;
                 }
-                continue;
             }
-            let mut report = machine.report();
+            let mut report = place.machine.report();
             report["why"] = why.into();
             if !passed_over.is_empty() {
                 report["passed_over"] = passed_over.into();
             }
             return placed(started, report);
         }
+    }
+
+    /// Ties the lease on this machine's room to the desktop that was started, or
+    /// gives it back when none was.
+    async fn keep_room(&self, lease: &str, started: &Result<CallToolResult, McpError>) {
+        let config = match placement::Config::load() {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                return eprintln!("placement: no list of machines here; lease {lease} ends unused");
+            }
+            Err(error) => return eprintln!("placement: lease {lease} ends unused: {error}"),
+        };
+        match self.desktop_pid(started).await {
+            Some(pid) => config.bind(lease, pid),
+            None => config.end(lease, placement::LOCAL),
+        }
+    }
+
+    /// The process that lives as long as the desktop of a session_start result.
+    async fn desktop_pid(&self, started: &Result<CallToolResult, McpError>) -> Option<u32> {
+        let id = started.as_ref().ok()?.structured_content.as_ref()?["session_id"].as_str()?;
+        let service = self.entries().ok()?.remove(id)?;
+        let session = service.session.read().await;
+        Some(session.as_ref()?.sandbox_child.id())
     }
 
     /// session_start on `host`, where [`placement::LOCAL`] is this machine.
@@ -29433,15 +30110,22 @@ impl SessionRouter {
         }
     }
 
-    /// session_start on this machine. Boxed, because the start goes through
-    /// `route_tool` again.
+    /// session_start on this machine, with the lease on its room when the request
+    /// has one. Boxed, because the start goes through `route_tool` again.
     fn start_here(
         &self,
-        request: rmcp::model::CallToolRequestParams,
+        mut request: rmcp::model::CallToolRequestParams,
         mut context: ToolContext,
     ) -> futures::future::BoxFuture<'_, Result<CallToolResult, McpError>> {
         context.extensions.insert(StartsHere);
-        Box::pin(self.start_past_unusable_cards(request, context))
+        let lease = placement::take_lease(request.arguments.as_mut());
+        Box::pin(async move {
+            let started = self.start_past_unusable_cards(request, context).await;
+            if let Some(lease) = lease {
+                self.keep_room(&lease, &started).await;
+            }
+            started
+        })
     }
 
     /// A start whose KWin cannot use a graphics card is made once more on another
@@ -31395,12 +32079,12 @@ impl SessionRouter {
             }
             return Err(McpError::internal_error(
                 format!(
-                    "Session {id} is {status}: {}{} (RAM limit {}). {}",
+                    "Session {id} is {status}: {}{}{}. {}",
                     death["reason"],
                     death_summary_note(&death),
                     death["memory_max_bytes"]
                         .as_u64()
-                        .map_or_else(|| "unknown".to_owned(), |bytes| format!("{bytes} bytes")),
+                        .map_or_else(String::new, |bytes| format!(" (RAM limit {bytes} bytes)")),
                     if status == session_registry::STATUS_UNREACHABLE {
                         death["resume_guidance"].as_str().unwrap_or_default()
                     } else {
@@ -31580,9 +32264,15 @@ impl SessionRouter {
             Ok(result) => result,
             Err(mut error) => {
                 if kept_failed_start {
-                    error.message =
-                        format!("{}; retry session_stop with session_id={id}", error.message)
-                            .into();
+                    // Added here and not to the reason itself, which --stats counts
+                    // by its text.
+                    let log = sandbox_log_of(&error)
+                        .map_or_else(String::new, |path| format!("; sandbox log: {path}"));
+                    error.message = format!(
+                        "{}{log}; retry session_stop with session_id={id}",
+                        error.message
+                    )
+                    .into();
                     let mut data = error
                         .data
                         .take()
@@ -34513,6 +35203,7 @@ mod launch_attribution_tests {
             w: 800.0,
             h: 600.0,
             stacking_order: 0,
+            buffer: None,
         }
     }
 
@@ -34890,6 +35581,7 @@ mod window_resolution_tests {
             w: 100.0,
             h: 100.0,
             stacking_order: 0,
+            buffer: None,
         }
     }
 
@@ -35127,6 +35819,111 @@ mod launch_warning_tests {
 }
 
 #[cfg(test)]
+mod failed_start_log_tests {
+    use super::{
+        FAILED_START_LOGS, STARTUP_EXCERPT_BYTES, STARTUP_EXCERPT_LINES, keep_failed_start_log,
+        startup_log_excerpt,
+    };
+
+    const HOME: &str = "/home/someone";
+
+    #[test]
+    fn the_last_line_names_its_file_and_the_lines_before_name_none_below_home() {
+        let log = "kwin: cannot read /home/someone/My Files/a b.conf: No such file or directory\n\
+                   kwin: reading /home/someone/private.conf\n\
+                   kwin: moved /home/someone/one: to /home/someone/two\n\
+                   kwin: using /home/someones/x and /usr/share/x\n\
+                   \n\
+                   dbus-daemon: cannot open /home/someone/.config/bus.conf: Permission denied\n";
+        assert_eq!(
+            startup_log_excerpt(log, HOME),
+            (
+                "kwin: cannot read ~/…: No such file or directory\n\
+                 kwin: reading ~/…\n\
+                 kwin: moved ~/…\n\
+                 kwin: using /home/someones/x and /usr/share/x\n\
+                 dbus-daemon: cannot open ~/.config/bus.conf: Permission denied"
+                    .to_owned(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_line_of_the_program_that_gave_up_names_its_file_wherever_it_stands() {
+        let log =
+            "kwin-mcp: cannot run /home/someone/bin/bwrap: No such file or directory\nended\n";
+        assert_eq!(
+            startup_log_excerpt(log, HOME).0,
+            "kwin-mcp: cannot run ~/bin/bwrap: No such file or directory\nended"
+        );
+        let log = "bwrap: Can't find source path /home/someone/.config/app: No such file or directory\nholder: ended\n";
+        assert_eq!(
+            startup_log_excerpt(log, "/home/someone/").0,
+            "bwrap: Can't find source path ~/.config/app: No such file or directory\nholder: ended"
+        );
+    }
+
+    #[test]
+    fn without_a_home_every_path_stays() {
+        let log = "a: /etc/one: gone\nb: /etc/two: gone\n";
+        assert_eq!(startup_log_excerpt(log, "").0, log.trim_end());
+        assert_eq!(startup_log_excerpt(log, "/").0, log.trim_end());
+        assert_eq!(startup_log_excerpt("\n \n", HOME), (String::new(), false));
+    }
+
+    #[test]
+    fn a_long_log_is_cut_to_its_last_lines() {
+        let log: String = (0..STARTUP_EXCERPT_LINES + 5)
+            .map(|line| format!("line {line}\n"))
+            .collect();
+        let (excerpt, more) = startup_log_excerpt(&log, HOME);
+        assert!(more);
+        assert_eq!(excerpt.lines().count(), STARTUP_EXCERPT_LINES);
+        assert!(
+            excerpt.starts_with("line 5\n") && excerpt.ends_with("line 24"),
+            "{excerpt}"
+        );
+
+        let noise = "é".repeat(STARTUP_EXCERPT_BYTES);
+        let (excerpt, more) = startup_log_excerpt(&format!("{noise}\nthe reason\n"), HOME);
+        assert_eq!((excerpt.as_str(), more), ("the reason", true));
+        let (excerpt, more) = startup_log_excerpt(&format!("the reason {noise}"), HOME);
+        assert!(more && excerpt.starts_with("the reason é"), "{excerpt}");
+        assert!(excerpt.len() <= STARTUP_EXCERPT_BYTES, "{}", excerpt.len());
+    }
+
+    #[test]
+    fn the_newest_logs_are_kept_for_this_user_only() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("kwin-mcp-failed-{}", std::process::id()));
+        let folder = root.join("failed-starts");
+        let path = |number: usize| folder.join(format!("s1-{number}.log"));
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for number in 0..FAILED_START_LOGS + 2 {
+            keep_failed_start_log(&path(number), &format!("reason {number}\n"))?;
+            let age = std::time::Duration::from_secs(u64::try_from(number).unwrap_or(0));
+            std::fs::File::options()
+                .write(true)
+                .open(path(number))?
+                .set_modified(start + age)?;
+        }
+        assert!(
+            !path(0).exists() && !path(1).exists(),
+            "the oldest logs stayed"
+        );
+        assert_eq!(std::fs::read_dir(&folder)?.count(), FAILED_START_LOGS);
+        let newest = path(FAILED_START_LOGS + 1);
+        assert_eq!(std::fs::read_to_string(&newest)?, "reason 21\n");
+        let mode = |path: &std::path::Path| {
+            std::fs::metadata(path).map(|metadata| metadata.permissions().mode() & 0o777)
+        };
+        assert_eq!((mode(&folder)?, mode(&newest)?), (0o700, 0o600));
+        std::fs::remove_dir_all(&root)
+    }
+}
+
+#[cfg(test)]
 mod startup_report_tests {
     use super::{
         ClickRefusal, DisplayConfig, FindMatch, HOST_ACCESS_REPORT, KwinMcp, ResultView,
@@ -35229,6 +36026,26 @@ mod startup_report_tests {
         );
         assert_eq!(again(serde_json::json!({}), hang, 55), None);
         assert_eq!(again(serde_json::json!({}), "hard_timeout", 20), None);
+    }
+
+    #[test]
+    fn a_failed_start_leaves_its_reason_for_every_later_call() {
+        let service = server();
+        // Of the two ends of a start, only this one writes no lifecycle record to
+        // the state folder of the user who runs the test.
+        let error = rmcp::ErrorData::internal_error(
+            "sandbox exited; sandbox stderr: bwrap: no",
+            Some(serde_json::json!({
+                "sandbox_stderr_path": "/state/s1-1.log", "host_call_blocked": true,
+            })),
+        );
+        service.register_failed_start(&error);
+        let record = service.death_record().unwrap_or_default();
+        assert_eq!(record["sandbox_stderr_path"], "/state/s1-1.log");
+        assert_eq!(
+            super::death_summary_note(&record),
+            ": sandbox exited; sandbox stderr: bwrap: no"
+        );
     }
 
     #[test]
@@ -35512,6 +36329,7 @@ mod startup_report_tests {
             w: 3840.0,
             h: 2160.0,
             stacking_order: 0,
+            buffer: None,
         };
         let compact = window.compact();
         assert_eq!(compact["active"], true);
@@ -35782,6 +36600,41 @@ mod startup_report_tests {
         assert_eq!(cause, "frame_not_paired_with_window");
         assert!(
             text.contains("several windows") && text.contains("caption"),
+            "{text}"
+        );
+        // A prompt that no window shows, as one of a tab behind another (#1110).
+        let unseen = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"not_seen_in_window_pictures"}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&unseen), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(text.contains("tab") && text.contains("retry"), "{text}");
+        // A popup of which KWin gave no picture is not called closed (#1122).
+        let untold = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"window_picture_unavailable",
+                "picture_error":"picture of window {front}: KWin did not answer"}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&untold), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(
+            text.contains("KWin did not answer") && text.contains("retry"),
+            "{text}"
+        );
+        // Two sites' prompts that the picture does not tell apart: both are named.
+        let rival = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"prompts_look_alike",
+                "prompt":"Sign in to shop.example", "other_prompts":["Sign in to mail.example"]}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&rival), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(
+            text.contains("'Sign in to shop.example' and 'Sign in to mail.example'"),
             "{text}"
         );
         // With CDP the same button is listed from the page DOM too (#1084). Only
@@ -36749,7 +37602,7 @@ mod session_memory_warning_tests {
 
 #[cfg(test)]
 mod session_start_host_tests {
-    use super::{Pressure, read_pressure, stage_server_image};
+    use super::{Pressure, read_pressure, session_server_image, stage_server_image};
 
     #[test]
     fn start_pressure_reads_host_and_cgroup_files() -> Result<(), String> {
@@ -36813,6 +37666,19 @@ mod session_start_host_tests {
         assert!(!directory.join("first").exists());
         assert!(kept.is_some_and(|path| path.is_file()));
         std::fs::remove_dir_all(&directory).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_session_runs_the_servers_own_file_where_no_program_can_run() -> Result<(), String> {
+        // /proc is mounted noexec, as a cache folder in /dev/shm can be.
+        let (image, staged) = session_server_image(std::path::Path::new("/proc/kwin-mcp-exe"))?;
+        assert_eq!(
+            image,
+            std::env::current_exe().map_err(|error| error.to_string())?
+        );
+        // Nothing was staged, so no cleanup removes that file.
+        assert!(staged.is_none());
+        Ok(())
     }
 }
 
@@ -36984,9 +37850,11 @@ mod ssh_config_tests {
 #[cfg(test)]
 mod ui_match_context_tests {
     use super::{
-        AtspiNode, FrameFacts, WindowSnapshot, find_ui_frame_window, find_ui_native_match,
-        find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
+        AtspiNode, FrameFacts, StackedWindow, WindowSnapshot, drawn_frame, find_ui_frame_window,
+        find_ui_native_match, find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
+        popup_surface, window_in_frame, windows_above,
     };
+    use drawn_frame::{Bounds, DrawnFrame, Leaf, Look, Place};
 
     fn window() -> WindowSnapshot {
         WindowSnapshot {
@@ -37008,6 +37876,7 @@ mod ui_match_context_tests {
             w: 312.0,
             h: 101.0,
             stacking_order: 0,
+            buffer: None,
         }
     }
     fn node(bounds: (i32, i32, i32, i32)) -> AtspiNode {
@@ -37109,6 +37978,7 @@ mod ui_match_context_tests {
             name,
             bounds: (0, 0, 1920, 1080),
             pid,
+            app: 0,
         }
     }
 
@@ -37188,6 +38058,7 @@ mod ui_match_context_tests {
             name: "Who's using Chrome?",
             bounds: (0, 0, 800, 600),
             pid: Some(76),
+            app: 0,
         };
         assert_eq!(pairs(windows, &[small]), [None]);
         assert_eq!(pairs(windows, &[frame("", Some(76))]), [None]);
@@ -37220,6 +38091,345 @@ mod ui_match_context_tests {
         );
         // One of the two frames alone is no more certain.
         assert_eq!(pairs(&windows[..2], &frames[..1]), [None]);
+    }
+
+    /// #1131: KWin has a window for a menu, whose buffer geometry holds the shadow as the
+    /// accessible bounds do. That window does not cover the menu's own entries.
+    #[test]
+    fn issue1131_a_menu_is_found_in_its_own_window_and_not_covered_by_it() {
+        let browser = WindowSnapshot {
+            x: 640.0,
+            ..chrome_window("browser", "Shop - Google Chrome", true)
+        };
+        let menu = WindowSnapshot {
+            popup: true,
+            transient_for: Some("browser".to_owned()),
+            x: 1523.0,
+            y: 80.0,
+            w: 397.0,
+            h: 640.0,
+            stacking_order: 1,
+            ..chrome_window("menu", "", false)
+        };
+        let submenu = WindowSnapshot {
+            id: "submenu".to_owned(),
+            transient_for: Some("menu".to_owned()),
+            x: 1181.0,
+            y: 281.0,
+            w: 342.0,
+            h: 220.0,
+            stacking_order: 2,
+            ..menu.clone()
+        };
+        let stacked = |window: &WindowSnapshot, buffer| StackedWindow {
+            id: window.id.clone(),
+            pid: window.pid,
+            managed: true,
+            popup: window.popup,
+            transient_for: window.transient_for.clone(),
+            shown: true,
+            frame: [window.x, window.y, window.w, window.h],
+            buffer,
+        };
+        let stack = [
+            stacked(&browser, [640.0, 0.0, 1920.0, 1080.0]),
+            stacked(&menu, [1499.0, 68.0, 445.0, 688.0]),
+            stacked(&submenu, [1165.0, 265.0, 374.0, 264.0]),
+        ];
+        let own = (0, 0, 1920, 1080);
+        let found = |bounds| {
+            popup_surface(&stack, &browser, own, bounds).map(|surface| surface.id.as_str())
+        };
+        assert_eq!(found((859, 68, 445, 688)), Some("menu"));
+        assert_eq!(found((525, 265, 374, 264)), Some("submenu"));
+        // The popup of the address bar that is not open has no window.
+        assert_eq!(found((99, 25, 1064, 107)), None);
+
+        let windows = [submenu, menu, browser.clone()];
+        let entry = |bounds, surface: &StackedWindow| {
+            find_ui_native_match(
+                &node(bounds),
+                Some(&browser),
+                &windows_above(&windows, surface),
+                own,
+            )
+        };
+        let print = entry((883, 540, 397, 32), &stack[1]);
+        assert!(print["occluded"].is_null(), "{print}");
+        assert_eq!(print["mouse_coordinates_usable"], true);
+        assert_eq!(print["bounds"]["x"], 883.0);
+        // The submenu covers what lies below it.
+        let below = entry((700, 300, 100, 32), &stack[1]);
+        assert_eq!(below["occluded"], true, "{below}");
+        assert!(entry((541, 300, 342, 32), &stack[2])["occluded"].is_null());
+    }
+
+    /// #1132: Chrome's accessible frame of a window on the right half of the screen, with
+    /// the numbers of Chrome 152. It includes 10 pixels of shadow on every side.
+    #[test]
+    fn issue1132_a_window_with_a_shadow_gives_its_elements_their_places() {
+        let half = WindowSnapshot {
+            x: 640.0,
+            w: 640.0,
+            h: 720.0,
+            buffer: Some([630.0, -10.0, 660.0, 740.0]),
+            ..chrome_window("half", "Shop - Google Chrome", true)
+        };
+        let frame = (0, 0, 660, 740);
+        assert_eq!(window_in_frame(&half, frame), Some((10, 10, 640, 720)));
+        assert_eq!(
+            window_in_frame(&half, (0, 0, 640, 720)),
+            Some((0, 0, 640, 720)),
+            "a program that leaves the shadow out"
+        );
+        assert_eq!(window_in_frame(&half, (0, 0, 800, 600)), None);
+        let menu_button = find_ui_native_match(
+            &node((610, 56, 40, 34)),
+            Some(&half),
+            std::slice::from_ref(&half),
+            frame,
+        );
+        assert_eq!(menu_button["mouse_coordinates_usable"], true);
+        assert_eq!(menu_button["bounds"]["x"], 600.0);
+        assert_eq!(menu_button["bounds"]["y"], 46.0);
+        assert_eq!(menu_button["mapped_screen_bounds"]["x"], 1240.0);
+        // The shadow is no part of the window.
+        let shadow = find_ui_native_match(
+            &node((651, 300, 8, 8)),
+            Some(&half),
+            std::slice::from_ref(&half),
+            frame,
+        );
+        assert_eq!(shadow["visible"], false);
+
+        // Its menu, whose bounds are measured from the same frame.
+        let menu = StackedWindow {
+            id: "menu".to_owned(),
+            pid: 76,
+            managed: true,
+            popup: true,
+            transient_for: Some("half".to_owned()),
+            shown: true,
+            frame: [877.0, 80.0, 397.0, 630.0],
+            buffer: [853.0, 68.0, 445.0, 678.0],
+        };
+        let browser = StackedWindow {
+            id: "half".to_owned(),
+            popup: false,
+            transient_for: None,
+            frame: [640.0, 0.0, 640.0, 720.0],
+            buffer: [630.0, -10.0, 660.0, 740.0],
+            ..menu.clone()
+        };
+        let found = popup_surface(
+            &[browser, menu],
+            &half,
+            (10, 10, 640, 720),
+            (223, 78, 445, 678),
+        )
+        .map(|surface| surface.id.clone());
+        assert_eq!(found.as_deref(), Some("menu"));
+    }
+
+    /// #1110: Chrome's sign-in prompt has no window, and which one shows it is asked of
+    /// every shown window of its application, the active one first.
+    #[test]
+    fn issue1110_a_prompt_is_looked_for_in_the_shown_windows_of_its_application() {
+        let windows = [
+            chrome_window("twin-1", "Shop - Google Chrome", false),
+            chrome_window("twin-2", "Shop - Google Chrome", false),
+            chrome_window("front", "Settings - Google Chrome", true),
+            WindowSnapshot {
+                minimized: true,
+                ..chrome_window("away", "Mail - Google Chrome", false)
+            },
+            WindowSnapshot {
+                pid: 9,
+                ..chrome_window("editor", "Notes", false)
+            },
+        ];
+        let frames = [
+            frame("Shop - Google Chrome", Some(76)),
+            frame("Shop - Google Chrome", Some(76)),
+            frame("Settings - Google Chrome", Some(76)),
+            frame("Mail - Google Chrome", Some(76)),
+            FrameFacts {
+                app: 1,
+                ..frame("Notes", Some(9))
+            },
+            FrameFacts {
+                bounds: (851, 103, 389, 275),
+                ..frame("Sign in to shop.example", Some(76))
+            },
+        ];
+        let paired = pair_frames_with_windows(&windows, &frames);
+        assert!(paired[5].is_none());
+        let hosts: Vec<&str> = drawn_frame::hosts(&windows, &frames, &paired, 0)
+            .iter()
+            .map(|(window, _)| window.id.as_str())
+            .collect();
+        assert_eq!(hosts, ["front", "twin-1", "twin-2"]);
+    }
+
+    const WHOLE: Bounds = (0, 0, 1920, 1080);
+    const PROMPT: Bounds = (851, 103, 389, 275);
+
+    /// Chrome's sign-in prompt for a site, as the picture of `window` shows it: the
+    /// button and the account are there, and the title is as told.
+    fn sign_in<'a>(
+        window: &'a WindowSnapshot,
+        site: &str,
+        title: Bounds,
+        look: Look,
+    ) -> DrawnFrame<'a> {
+        let leaf = |name: &str, bounds, look| Leaf {
+            name: name.to_owned(),
+            bounds,
+            look,
+        };
+        let name = format!("Sign in to {site}");
+        DrawnFrame {
+            leaves: vec![
+                leaf(&name, title, look),
+                leaf("sam@example.test", (912, 196, 127, 23), Look::Filled),
+                leaf("Continue as Sam", (870, 235, 351, 40), Look::Filled),
+            ],
+            title: name,
+            bounds: PROMPT,
+            host: Some((window, WHOLE)),
+        }
+    }
+
+    /// The place of the frame `index` as a word: the window, or the titles it can be.
+    fn place(drawn: &[(usize, DrawnFrame)], index: usize) -> String {
+        place_beside(drawn, index, None)
+    }
+
+    /// The same with the address of the page that the window shows.
+    fn place_beside(drawn: &[(usize, DrawnFrame)], index: usize, page: Option<&str>) -> String {
+        match drawn_frame::place_of(drawn, index, page) {
+            None => "not drawn".to_owned(),
+            Some(Place::Shown(window, _)) => window.id.clone(),
+            Some(Place::Unseen) => "unseen".to_owned(),
+            Some(Place::Rivals(titles)) => format!("or {}", titles.join(", ")),
+        }
+    }
+
+    /// #1110: the prompts of two tabs can have one place, and the hidden one keeps its
+    /// bounds. What only one of them has at its place tells which one is shown.
+    #[test]
+    fn issue1110_the_shown_one_of_two_prompts_at_one_place_is_found() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        // The longer title is drawn: the bounds of the shorter one cut through it.
+        let shown = sign_in(&window, "shop.example", long, Look::Filled);
+        let hidden = sign_in(&window, "a.example", short, Look::Absent);
+        let drawn = [(3, shown), (5, hidden)];
+        assert_eq!(place(&drawn, 3), "front");
+        assert_eq!(place(&drawn, 5), "unseen");
+        assert_eq!(place(&drawn, 4), "not drawn");
+        // The shorter one is drawn, and does not fill the bounds of the longer one.
+        let hidden = sign_in(&window, "shop.example", long, Look::Drawn);
+        let shown = sign_in(&window, "a.example", short, Look::Filled);
+        let drawn = [(3, hidden), (5, shown)];
+        assert_eq!(place(&drawn, 3), "unseen");
+        assert_eq!(place(&drawn, 5), "front");
+        // Where the account signed in before, the prompt has no line about its data.
+        let terms = |look| Leaf {
+            name: "To continue, id.example will share your name".to_owned(),
+            bounds: (870, 288, 328, 23),
+            look,
+        };
+        for (look, first_time, returning) in [
+            (Look::Filled, "front", "unseen"),
+            (Look::Absent, "unseen", "front"),
+        ] {
+            let mut new = sign_in(&window, "shop.example", long, Look::Drawn);
+            new.leaves.push(terms(look));
+            let known = sign_in(&window, "a.example", long, Look::Drawn);
+            let drawn = [(3, new), (5, known)];
+            assert_eq!(place(&drawn, 3), first_time);
+            assert_eq!(place(&drawn, 5), returning);
+        }
+    }
+
+    /// #1110: where the picture leaves two prompts, the one is shown whose title names
+    /// the site of the page in front. The picture comes first.
+    #[test]
+    fn issue1110_the_page_in_front_tells_two_like_prompts_apart() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let title = (870, 122, 323, 23);
+        let prompt = |site: &str| sign_in(&window, site, title, Look::Drawn);
+        let page = Some("https://www.shop.example/cart");
+        let drawn = [
+            (3, prompt("shop.example")),
+            (5, prompt("mail.example")),
+            (6, prompt("mail.example")),
+        ];
+        assert_eq!(place_beside(&drawn, 3, page), "front");
+        assert_eq!(place_beside(&drawn, 5, page), "unseen");
+        let page = Some("https://mail.example/");
+        assert_eq!(place_beside(&drawn, 3, page), "unseen");
+        assert_eq!(place_beside(&drawn, 5, page), "front");
+        // A picture that decides is not overruled.
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        let drawn = [
+            (3, sign_in(&window, "shop.example", long, Look::Filled)),
+            (5, sign_in(&window, "mail.example", short, Look::Absent)),
+        ];
+        assert_eq!(place_beside(&drawn, 3, page), "front");
+        assert_eq!(place_beside(&drawn, 5, page), "unseen");
+    }
+
+    /// #1110: Chrome 152 gives every title the width of the prompt, so the prompts of
+    /// two sites can differ in nothing but their words. A sign-in cannot be taken back.
+    #[test]
+    fn issue1110_two_prompts_that_look_alike_are_both_named() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let title = (870, 122, 323, 23);
+        let prompt = |site: &str| sign_in(&window, site, title, Look::Drawn);
+        let drawn = [(3, prompt("shop.example")), (5, prompt("mail.example"))];
+        assert_eq!(place(&drawn, 3), "or Sign in to mail.example");
+        assert_eq!(place(&drawn, 5), "or Sign in to shop.example");
+        // Both titles seem to be there, or neither does.
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        for look in [Look::Filled, Look::Absent] {
+            let drawn = [
+                (3, sign_in(&window, "shop.example", long, look)),
+                (5, sign_in(&window, "a.example", short, look)),
+            ];
+            assert_eq!(place(&drawn, 3), "or Sign in to a.example");
+            assert_eq!(place(&drawn, 5), "or Sign in to shop.example");
+        }
+        // Neither does a page that both titles name, or none, or a page without a host.
+        for page in [
+            "https://mail.shop.example.test/",
+            "https://id.example/",
+            "file:///tmp/shop.example",
+        ] {
+            let prompt = |site: &str| prompt(&format!("{site} with id.example"));
+            let drawn = [(3, prompt("shop.example")), (5, prompt("mail.example"))];
+            assert_eq!(
+                place_beside(&drawn, 3, Some(page)),
+                "or Sign in to mail.example with id.example",
+                "{page}"
+            );
+        }
+        // Two tabs of one site have one prompt: it signs in to that site either way.
+        let drawn = [(3, prompt("shop.example")), (5, prompt("shop.example"))];
+        assert_eq!(place(&drawn, 3), "front");
+        // The other one is at another place, or no window shows it.
+        let elsewhere = DrawnFrame {
+            bounds: (115, 76, 334, 292),
+            ..prompt("mail.example")
+        };
+        let unseen = DrawnFrame {
+            host: None,
+            ..prompt("mail.example")
+        };
+        let drawn = [(3, prompt("shop.example")), (5, elsewhere), (6, unseen)];
+        assert_eq!(place(&drawn, 3), "front");
+        assert_eq!(place(&drawn, 6), "unseen");
     }
 
     /// #882: a caller asks for the role "text" when it means words on the screen.
@@ -38390,7 +39600,8 @@ mod chrome_profile_tests {
 
 #[cfg(test)]
 mod session_reach_tests {
-    use super::{mdns_socket_bind, prepare_overlay_plan};
+    use super::host_folders::Kind;
+    use super::{is_home_view, mdns_socket_bind, prepare_overlay_plan};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
 
@@ -38399,6 +39610,66 @@ mod session_reach_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root)?;
         Ok(root)
+    }
+
+    #[test]
+    fn a_view_of_home_is_a_mount_of_home_without_mounts_below_it() -> anyhow::Result<()> {
+        let root = scratch("home-view")?;
+        let (home, view, other) = (root.join("home"), root.join("view"), root.join("other"));
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&other)?;
+        // A link stands in for the mount, which leads to the same directory.
+        std::os::unix::fs::symlink(&home, &view)?;
+        let mounted = |path: &std::path::Path| {
+            procfs::process::MountInfo::from_line(&format!(
+                "40 30 8:1 / {} ro,relatime - ext4 /dev/sda1 rw",
+                path.display()
+            ))
+        };
+        assert!(is_home_view(&home, &view, &[mounted(&view)?]));
+        assert!(!is_home_view(&home, &view, &[]), "nothing is mounted there");
+        assert!(
+            !is_home_view(&home, &view, &[mounted(&view)?, mounted(&view.join("a"))?]),
+            "the kernel would refuse an overlay over it"
+        );
+        assert!(
+            !is_home_view(&home, &other, &[mounted(&other)?]),
+            "a mount of another directory, or an unmounted view's empty mount point"
+        );
+        assert!(!is_home_view(&home, &root.join("absent"), &[]));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_mount_below_home_splits_the_overlay_only_without_a_view() -> anyhow::Result<()> {
+        let root = scratch("split")?;
+        let (home, twin) = (root.join("home"), root.join("twin"));
+        for entry in 0..20 {
+            std::fs::create_dir_all(home.join(format!("entry-{entry}/below")))?;
+        }
+        let whole = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[])?;
+        assert_eq!(whole.overlays.len(), 1);
+        assert_eq!(whole.home_layout(&home), "one overlay");
+        let mount = procfs::process::MountInfo::from_line(&format!(
+            "40 30 0:50 / {} rw,relatime - tmpfs none rw",
+            home.join("entry-7/below").display()
+        ))?;
+        let split = prepare_overlay_plan(&home, &twin, &[mount], &[], &[], &[])?;
+        assert_eq!(split.overlays.len(), 19, "one for each other entry");
+        assert!(split.home_layout(&home).starts_with("19 overlays"));
+        // Only the overlay over HOME has to be over HOME itself: the others may
+        // lose their folder, and this one would show an empty HOME.
+        let checked = |plan: &super::OverlayPlan| {
+            plan.host_folders(&home)
+                .into_iter()
+                .filter_map(|folder| folder.same_as)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(checked(&whole), std::slice::from_ref(&home));
+        assert!(checked(&split).is_empty());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -38443,7 +39714,7 @@ mod session_reach_tests {
         plan.graphical_socket_paths = vec![socket.clone()];
         let mask = |plan: &super::OverlayPlan| {
             let mut command = std::process::Command::new("bwrap");
-            plan.add_bwrap_args(&mut command, &home, &[]);
+            plan.add_bwrap_args(&mut command, &home, &[], &root.join("stage"));
             let arguments: Vec<_> = command.get_args().map(std::ffi::OsStr::to_owned).collect();
             arguments
                 .windows(2)
@@ -38489,6 +39760,83 @@ mod session_reach_tests {
         // In a directory shared with the host there is no upper layer to hide it in.
         plan.host_write_paths = vec![directory.clone()];
         assert!(!plan.hide_host_socket(&home, &socket));
+        // Its folder brings the mask along.
+        plan.absent_socket_paths.clear();
+        assert!(!mask(&plan));
+        assert!(plan.host_folders(&home).iter().any(|folder| {
+            folder.source == directory && folder.masks == [PathBuf::from("zed-stable.sock")]
+        }));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    // #1102, #1108: bwrap ends when a folder or a masked entry that it is told
+    // of is gone. The host may remove any of these before it runs.
+    #[test]
+    fn bwrap_is_told_of_no_folder_that_the_host_can_remove() -> anyhow::Result<()> {
+        let root = scratch("held-folders")?;
+        let (home, stage) = (root.join("home"), root.join("twin/stage"));
+        let (runtime, databases) = (root.join("runtime"), home.join("program"));
+        let shared = home.join("shared");
+        std::fs::create_dir_all(&home)?;
+        let mut plan = prepare_overlay_plan(
+            &home,
+            &root.join("twin"),
+            &[],
+            &[],
+            std::slice::from_ref(&shared),
+            &[],
+        )?;
+        let desktop = runtime.join("desktop.sock");
+        plan.graphical_socket_paths = vec![desktop.clone(), shared.join("app.sock")];
+        plan.sqlite_blocked_sockets = vec![databases.join("a.sock"), desktop];
+        plan.empty_dirs = vec![databases.join("private"), home.join("hidden")];
+        plan.sqlite_binds = vec![databases.clone(), home.join("hidden/program")];
+        plan.socket_binds = vec![runtime.clone()];
+        plan.host_runtime = Some(runtime.clone());
+
+        let mut command = std::process::Command::new("bwrap");
+        plan.add_bwrap_args(&mut command, &home, &[], &stage);
+        for argument in command.get_args().map(PathBuf::from) {
+            // The session's own places for what it hides or shares.
+            let destination = argument == databases.join("private") || argument == shared;
+            assert!(
+                destination
+                    || ![&runtime, &databases, &shared]
+                        .iter()
+                        .any(|folder| argument.starts_with(folder)),
+                "{}",
+                argument.display()
+            );
+        }
+
+        let held: Vec<_> = plan
+            .host_folders(&home)
+            .into_iter()
+            .map(|folder| (folder.kind, folder.source, folder.same_as, folder.masks))
+            .collect();
+        let mut hidden_names = vec![PathBuf::from("desktop.sock")];
+        hidden_names.extend(
+            ["bus", "keyring", "p11-kit"]
+                .into_iter()
+                .chain(["pipewire-0", "pipewire-0-manager", "pulse"])
+                .map(PathBuf::from),
+        );
+        assert_eq!(
+            held,
+            [
+                // An empty HOME would go unnoticed, so this one is checked.
+                (Kind::Layer, home.clone(), Some(home), vec![]),
+                (Kind::Shared, shared, None, vec![PathBuf::from("app.sock")]),
+                (
+                    Kind::Shown,
+                    databases,
+                    None,
+                    vec![PathBuf::from("a.sock"), PathBuf::from("private")]
+                ),
+                (Kind::Shown, runtime, None, hidden_names),
+            ]
+        );
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
