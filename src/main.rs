@@ -14801,7 +14801,7 @@ impl ClickRefusal<'_> {
                         first["window_id"].as_str().unwrap_or_default()
                     ),
                     ClickBlock::NotShown => format!(
-                        "{named}: not shown (scrolled out of view, in a collapsed part, or in a minimized window); scroll to it or open what holds it, then retry"
+                        "{named}: not shown (scrolled out of view, in a collapsed part, in a popup that is not open, or in a minimized window); scroll to it or open what holds it, then retry"
                     ),
                     ClickBlock::Covered => format!(
                         "{named}: under another window; close that window or activate the one wanted with window_activate, then retry"
@@ -14814,6 +14814,10 @@ impl ClickRefusal<'_> {
                     ),
                     ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_UNSEEN => format!(
                         "{named}: its frame has no window of its own, as with a browser's prompt, and no picture of a window of its application shows it; bring the tab it belongs to to the front and retry, or take a screenshot and use mouse_click with the position seen there"
+                    ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_NO_PICTURE => format!(
+                        "{named}: it is in a popup without a window of its own, and whether that is open is read from the picture of the browser window, which could not be taken ({}); retry",
+                        first["picture_error"].as_str().unwrap_or_default()
                     ),
                     ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_RIVALS => {
                         let titles: Vec<String> = std::iter::once(&first["prompt"])
@@ -17145,12 +17149,17 @@ impl FrameFacts<'_> {
 
 const FRAME_LINK_TITLE: &str = "unique_title_and_frame_size";
 const FRAME_LINK_PROCESS: &str = "process_and_frame_size";
+/// The frame is a menu, a list or a bubble that opened from the active window.
+const FRAME_LINK_POPUP: &str = "popup_of_active_window";
 /// Several windows carry the frame's caption and nothing tells which one it is.
 const FRAME_LINK_SHARED_CAPTION: &str = "caption_shared_by_windows";
 /// The frame has no window of its own, and this one's picture shows it.
 const FRAME_LINK_PICTURE: &str = "seen_in_window_picture";
 /// The frame has no window of its own, and its application's windows do not show it.
 const FRAME_LINK_UNSEEN: &str = "not_seen_in_window_pictures";
+/// The popup has no window of its own, and KWin gave no picture of the active window
+/// that would tell whether it is open.
+const FRAME_LINK_NO_PICTURE: &str = "window_picture_unavailable";
 /// The frame has no window of its own, and a window shows it or another one like it.
 const FRAME_LINK_RIVALS: &str = "prompts_look_alike";
 
@@ -17227,6 +17236,58 @@ fn pair_frames_with_windows<'a>(
         };
         paired[index] = Some((window, FRAME_LINK_PROCESS));
     }
+}
+
+/// Where the elements of a frame are.
+struct FramePlace<'a> {
+    /// The window whose pixels they get, and the bounds of that window's own frame, from
+    /// which their bounds are measured.
+    window: Option<&'a WindowSnapshot>,
+    origin: drawn_frame::Bounds,
+    link: &'static str,
+    /// The windows that can cover them.
+    others: std::borrow::Cow<'a, [WindowSnapshot]>,
+    /// Why there is no picture, for `FRAME_LINK_NO_PICTURE`.
+    trouble: Option<String>,
+}
+
+/// KWin's own window of a popup with these bounds, which opened from `window`, whose own
+/// frame has the bounds `origin`. Chrome's menus and the lists of its pages have one. The
+/// bounds of a menu include its shadow, as KWin's buffer geometry does.
+fn popup_surface<'a>(
+    stack: &'a [StackedWindow],
+    window: &WindowSnapshot,
+    origin: drawn_frame::Bounds,
+    bounds: drawn_frame::Bounds,
+) -> Option<&'a StackedWindow> {
+    let expected = [
+        window.x + f64::from(bounds.0) - f64::from(origin.0),
+        window.y + f64::from(bounds.1) - f64::from(origin.1),
+        f64::from(bounds.2),
+        f64::from(bounds.3),
+    ];
+    let fits = |area: &[f64; 4]| {
+        area.iter()
+            .zip(expected)
+            .all(|(side, expected)| (side - expected).abs() <= 2.0)
+    };
+    own_surfaces(stack, &window.id)
+        .into_iter()
+        .find(|surface| fits(&surface.buffer) || fits(&surface.frame))
+}
+
+/// The windows of `windows` that lie above `surface` and so can cover a popup in it. The
+/// popup's own window does not cover it, though it lies above the window it opened from.
+fn windows_above(windows: &[WindowSnapshot], surface: &StackedWindow) -> Vec<WindowSnapshot> {
+    let level = windows
+        .iter()
+        .find(|window| window.id == surface.id)
+        .map(|window| window.stacking_order);
+    windows
+        .iter()
+        .filter(|window| level.is_some_and(|level| window.stacking_order > level))
+        .cloned()
+        .collect()
 }
 
 /// The windows whose caption is the frame's name.
@@ -21718,6 +21779,61 @@ impl KwinMcp {
         cdp.replace_stalled(port, page.target_id().clone()).await
     }
 
+    /// Where the elements of `popup`, an untitled frame with its bounds, are. It opened
+    /// from the active window `window`, whose own frame and its bounds are `own`. KWin
+    /// has a window for a menu and for the list of a page's field. What Chrome draws into
+    /// its window has none, and that window's picture shows whether it is open.
+    async fn place_popup<'a>(
+        &self,
+        bus: &zbus::Connection,
+        popup: (&atspi::ObjectRefOwned, drawn_frame::Bounds),
+        window: &'a WindowSnapshot,
+        own: (&atspi::ObjectRefOwned, drawn_frame::Bounds),
+        windows: &'a [WindowSnapshot],
+        errors: &mut Vec<String>,
+    ) -> Result<FramePlace<'a>, McpError> {
+        let conn = self.kwin_conn().await?;
+        let unique = self.kwin_unique_name().await?;
+        let runtime = self.host_xdg_dir().await?;
+        let others = match active_window_and_stack(&conn, &unique, &runtime).await {
+            Ok((_, stack)) => popup_surface(&stack, window, own.1, popup.1)
+                .map(|surface| windows_above(windows, surface)),
+            Err(error) => {
+                errors.push(format!("KWin's popups unavailable: {error}"));
+                None
+            }
+        };
+        if let Some(others) = others {
+            return Ok(FramePlace {
+                window: Some(window),
+                origin: own.1,
+                link: FRAME_LINK_POPUP,
+                others: std::borrow::Cow::Owned(others),
+                trouble: None,
+            });
+        }
+        let screenshots = KWinScreenShot2Proxy::builder(&conn)
+            .destination(unique)
+            .map_err(KwinError::from)?
+            .build()
+            .await
+            .map_err(KwinError::from)?;
+        let shown =
+            drawn_frame::shows_popup(bus, popup.0, popup.1, window, own, &screenshots).await;
+        let (window, origin, link, trouble) = match shown {
+            Ok(true) => (Some(window), own.1, FRAME_LINK_POPUP, None),
+            Ok(false) => (None, popup.1, FRAME_LINK_UNSEEN, None),
+            Err(reason) => (None, popup.1, FRAME_LINK_NO_PICTURE, Some(reason)),
+        };
+        Ok(FramePlace {
+            window,
+            origin,
+            link,
+            others: std::borrow::Cow::Borrowed(windows),
+            trouble,
+        })
+    }
+
     /// The tab the active window shows, when that window's process is the
     /// browser the session's CDP connection reaches. A refusal starts with
     /// `prefix` and carries its reason.
@@ -22218,14 +22334,14 @@ impl KwinMcp {
                 .collect();
             let paired = pair_frames_with_windows(&windows, &facts);
             // A Chrome menu or extension popup is an untitled frame of the same
-            // application with no KWin window of its own (#836). It reports screen
-            // coordinates like the frame of the active window it opened from.
+            // application (#836). It reports screen coordinates like the frame of the
+            // active window it opened from.
             let parents: Vec<_> = tops
                 .iter()
                 .map(|(app, ..)| {
-                    tops.iter().zip(&paired).find_map(|((other, .., node), pair)| {
+                    tops.iter().zip(&paired).find_map(|((other, _, _, object, _, node), pair)| {
                         pair.filter(|(window, _)| other == app && window.active && find_ui_frame_aligned(window, node.bounds))
-                            .map(|(window, _)| (window, node.bounds))
+                            .map(|(window, _)| (window, node.bounds, object))
                     })
                 })
                 .collect();
@@ -22262,12 +22378,11 @@ impl KwinMcp {
                     let (_, app_name, _, frame_obj, (bus_name, frame_path), frame_node) = &tops[index];
                     let popup = is_popup(index);
                     let place = places.iter().find(|(other, _)| *other == index).map(|(_, place)| place);
-                    let (associated, origin, link) = match (place, parents[index]) {
-                        (Some(drawn_frame::Place::Shown(window, bounds)), _) => (Some(*window), *bounds, FRAME_LINK_PICTURE),
-                        (Some(drawn_frame::Place::Unseen), _) => (None, frame_node.bounds, FRAME_LINK_UNSEEN),
-                        (Some(drawn_frame::Place::Rivals(_)), _) => (None, frame_node.bounds, FRAME_LINK_RIVALS),
-                        (None, Some((window, bounds))) if popup => (Some(window), bounds, "popup_of_active_window"),
-                        (None, _) => (
+                    let (window, origin, link) = match place {
+                        Some(drawn_frame::Place::Shown(window, bounds)) => (Some(*window), *bounds, FRAME_LINK_PICTURE),
+                        Some(drawn_frame::Place::Unseen) => (None, frame_node.bounds, FRAME_LINK_UNSEEN),
+                        Some(drawn_frame::Place::Rivals(_)) => (None, frame_node.bounds, FRAME_LINK_RIVALS),
+                        None => (
                             paired[index].map(|(window, _)| window),
                             frame_node.bounds,
                             match paired[index] {
@@ -22277,23 +22392,31 @@ impl KwinMcp {
                             },
                         ),
                     };
+                    let mut placed = FramePlace { window, origin, link, others: std::borrow::Cow::Borrowed(&windows), trouble: None };
+                    // A popup that has a match still has to be found on the screen.
+                    let mut unplaced = parents[index].filter(|_| popup);
                     let surface = serde_json::json!({"application":app_name,"frame_title":frame_node.name,
                         "frame_screen_bounds":frame_node.bounds,"bus":bus_name,"frame_path":frame_path});
                     // Popup nodes omit the Visible state; inside the shown popup frame,
-                    // they are on screen.
-                    let listed = |mut node: AtspiNode, path: String| {
+                    // they are on screen. In one that is not open they have it (#1122).
+                    let listed = |placed: &FramePlace, mut node: AtspiNode, path: String| {
                         let (x, y, w, h) = node.bounds;
                         let (fx, fy, fw, fh) = frame_node.bounds;
-                        if popup
+                        if popup && placed.link == FRAME_LINK_UNSEEN {
+                            node.states.retain(|state| state != "visible");
+                        } else if popup
                             && x + w / 2 >= fx && y + h / 2 >= fy
                             && x + w / 2 < fx + fw && y + h / 2 < fy + fh
                             && !node.states.iter().any(|state| state == "visible")
                         {
                             node.states.push("visible".to_owned());
                         }
-                        let mut matched = find_ui_native_match(&node, associated, &windows, origin);
-                        if link != FRAME_LINK_TITLE {
-                            matched["window_association"] = serde_json::json!(link);
+                        let mut matched = find_ui_native_match(&node, placed.window, &placed.others, placed.origin);
+                        if placed.link != FRAME_LINK_TITLE {
+                            matched["window_association"] = serde_json::json!(placed.link);
+                        }
+                        if let Some(reason) = &placed.trouble {
+                            matched["picture_error"] = serde_json::json!(reason);
                         }
                         // Which prompt it is: the buttons of two sites' prompts are named alike.
                         if place.is_some() {
@@ -22333,10 +22456,18 @@ impl KwinMcp {
                         let name = find_ui_search_text(&node.name);
                         let named = node.is_useful() && asked(&name);
                         let role_fits = find_ui_role_matches(params.role.as_deref(), &node.role);
-                        if node.is_useful()
+                        let matches = node.is_useful()
                             && role_fits
-                            && (earlier_name.is_some() || ui_names::query_matches(&asked, &node.name, &node.role))
+                            && (earlier_name.is_some() || ui_names::query_matches(&asked, &node.name, &node.role));
+                        let labels = label_search && named && folds_into_ancestor(&node.role);
+                        if (matches || labels)
+                            && let Some((window, origin, own)) = unplaced.take()
                         {
+                            placed = self.place_popup(
+                                &bus, (frame_obj, frame_node.bounds), window, (own, origin), &windows, &mut errors,
+                            ).await?;
+                        }
+                        if matches {
                             if let Some(ancestor) = matched_ancestor
                                 && folds_into_ancestor(&node.role)
                             {
@@ -22345,7 +22476,7 @@ impl KwinMcp {
                             } else {
                                 let current_name = node.name.clone();
                                 let link = node.role == "link";
-                                let mut matched = listed(node, acc.inner().path().to_string());
+                                let mut matched = listed(&placed, node, acc.inner().path().to_string());
                                 if !visible_only || matched["visible"] == true {
                                     if link
                                         && let Some(target) =
@@ -22362,13 +22493,13 @@ impl KwinMcp {
                                     owned_by = None;
                                 }
                             }
-                        } else if label_search && named && folds_into_ancestor(&node.role) {
+                        } else if labels {
                             if let Some((control, path, shown)) = owner.and_then(|owner| owners.get_mut(owner))
                                 && !*shown
                                 && find_ui_search_text(&control.name).contains(&name)
                             {
                                 *shown = true;
-                                let mut matched = listed(control.clone(), path.clone());
+                                let mut matched = listed(&placed, control.clone(), path.clone());
                                 matched["matched_label"] = serde_json::json!(node.name);
                                 if !visible_only || matched["visible"] == true {
                                     if control.role == "link"
@@ -34446,6 +34577,19 @@ mod startup_report_tests {
         let (cause, text) = explain(None, false, std::slice::from_ref(&unseen), &[], &[]);
         assert_eq!(cause, "frame_not_paired_with_window");
         assert!(text.contains("tab") && text.contains("retry"), "{text}");
+        // A popup of which KWin gave no picture is not called closed (#1122).
+        let untold = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"window_picture_unavailable",
+                "picture_error":"picture of window {front}: KWin did not answer"}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&untold), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(
+            text.contains("KWin did not answer") && text.contains("retry"),
+            "{text}"
+        );
         // Two sites' prompts that the picture does not tell apart: both are named.
         let rival = element(
             "button",
@@ -35672,8 +35816,9 @@ mod ssh_config_tests {
 #[cfg(test)]
 mod ui_match_context_tests {
     use super::{
-        AtspiNode, FrameFacts, WindowSnapshot, drawn_frame, find_ui_frame_window,
+        AtspiNode, FrameFacts, StackedWindow, WindowSnapshot, drawn_frame, find_ui_frame_window,
         find_ui_native_match, find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
+        popup_surface, windows_above,
     };
     use drawn_frame::{Bounds, DrawnFrame, Leaf, Look, Place};
 
@@ -35911,6 +36056,76 @@ mod ui_match_context_tests {
         );
         // One of the two frames alone is no more certain.
         assert_eq!(pairs(&windows[..2], &frames[..1]), [None]);
+    }
+
+    /// #1131: KWin has a window for a menu, whose buffer geometry holds the shadow as the
+    /// accessible bounds do. That window does not cover the menu's own entries.
+    #[test]
+    fn issue1131_a_menu_is_found_in_its_own_window_and_not_covered_by_it() {
+        let browser = WindowSnapshot {
+            x: 640.0,
+            ..chrome_window("browser", "Shop - Google Chrome", true)
+        };
+        let menu = WindowSnapshot {
+            popup: true,
+            transient_for: Some("browser".to_owned()),
+            x: 1523.0,
+            y: 80.0,
+            w: 397.0,
+            h: 640.0,
+            stacking_order: 1,
+            ..chrome_window("menu", "", false)
+        };
+        let submenu = WindowSnapshot {
+            transient_for: Some("menu".to_owned()),
+            x: 1181.0,
+            y: 281.0,
+            w: 342.0,
+            h: 220.0,
+            stacking_order: 2,
+            ..menu.clone()
+        };
+        let stacked = |window: &WindowSnapshot, buffer| StackedWindow {
+            id: window.id.clone(),
+            pid: window.pid,
+            managed: true,
+            popup: window.popup,
+            transient_for: window.transient_for.clone(),
+            shown: true,
+            frame: [window.x, window.y, window.w, window.h],
+            buffer,
+        };
+        let stack = [
+            stacked(&browser, [640.0, 0.0, 1920.0, 1080.0]),
+            stacked(&menu, [1499.0, 68.0, 445.0, 688.0]),
+            stacked(&submenu, [1165.0, 265.0, 374.0, 264.0]),
+        ];
+        let own = (0, 0, 1920, 1080);
+        let found = |bounds| {
+            popup_surface(&stack, &browser, own, bounds).map(|surface| surface.id.as_str())
+        };
+        assert_eq!(found((859, 68, 445, 688)), Some("menu"));
+        assert_eq!(found((525, 265, 374, 264)), Some("submenu"));
+        // The popup of the address bar that is not open has no window.
+        assert_eq!(found((99, 25, 1064, 107)), None);
+
+        let windows = [submenu, menu, browser.clone()];
+        let entry = |bounds, surface: &StackedWindow| {
+            find_ui_native_match(
+                &node(bounds),
+                Some(&browser),
+                &windows_above(&windows, surface),
+                own,
+            )
+        };
+        let print = entry((883, 540, 397, 32), &stack[1]);
+        assert!(print["occluded"].is_null(), "{print}");
+        assert_eq!(print["mouse_coordinates_usable"], true);
+        assert_eq!(print["bounds"]["x"], 883.0);
+        // The submenu covers what lies below it.
+        let below = entry((700, 300, 100, 32), &stack[1]);
+        assert_eq!(below["occluded"], true, "{below}");
+        assert!(entry((541, 300, 342, 32), &stack[2])["occluded"].is_null());
     }
 
     /// #1110: Chrome's sign-in prompt has no window, and which one shows it is asked of

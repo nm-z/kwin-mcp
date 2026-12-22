@@ -1694,7 +1694,13 @@ its elements at their places (`seen_in_window_picture`); one that no picture sho
 one place: the elements that only one of them has there tell which one is shown, and
 where they differ in their words alone, the title that names the site of the page in
 front does. When neither tells, they are `prompts_look_alike` and `other_prompts` has
-the titles of the others. The active window's elements are searched
+the titles of the others. An untitled frame is a popup of the active window
+(`popup_of_active_window`) when KWin lists a window for it, as for a menu, or when the
+active window's picture shows its elements, as for a bubble, an extension's popup or the
+list below the address bar. Chrome keeps a popup of its address bar loaded before it is
+first shown: the elements of one that is not open have `visible: false` and are not
+clicked. When KWin gives no picture, the association is `window_picture_unavailable`,
+`picture_error` has the reason and nothing is clicked. The active window's elements are searched
 and listed first, so a time limit cuts off other windows. `role: "text"` includes
 static text, labels, paragraphs and headings. With a `role` and `exact` or
 `whole_word`, a control of that role is also returned for a label inside it
