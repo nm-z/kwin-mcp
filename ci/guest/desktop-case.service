@@ -1,7 +1,7 @@
 [Unit]
 Description=The case itself
-Wants=compositor.service
-After=compositor.service
+Wants=compositor.service filtered-bus.service
+After=compositor.service filtered-bus.service
 
 [Service]
 Type=oneshot
@@ -11,6 +11,8 @@ EnvironmentFile=/var/case/case
 Environment=WAYLAND_DISPLAY=wayland-ci SHELL=/bin/sh CARGO_MANIFEST_DIR=/build/source KWIN_MCP_BUILD_NUMBER=1
 Environment=KWIN_MCP_E2E=1 KWIN_MCP_E2E_EVIDENCE=/var/case/evidence
 Environment=KWIN_MCP_E2E_SERVER=/build/target/debug/kwin-mcp KWIN_MCP_TEST_BINARY=/build/target/debug/kwin-mcp
+Environment=KWIN_MCP_TEST_DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/filtered-bus
+Environment=KWIN_MCP_E2E_EDGE=/opt/edge/opt/microsoft/msedge/microsoft-edge
 StandardOutput=append:/var/case/log
 StandardError=append:/var/case/log
 ExecStart=/usr/bin/env ${PROGRAM} --nocapture $WORDS

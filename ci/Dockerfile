@@ -32,15 +32,20 @@ RUN rm -rf /var/cache/pacman/pkg
 ADD https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_152.0.7977.64-1_amd64.deb /tmp/chrome.deb
 RUN cd /tmp && bsdtar -xf chrome.deb data.tar.xz && tar -xf data.tar.xz -C / ./opt ./usr/bin ./usr/share \
 	&& rm chrome.deb data.tar.xz && ln -sf /opt/google/chrome/google-chrome /usr/bin/google-chrome-stable
+# Edge lies beside the browsers that a session finds by itself: one case starts it.
+ADD https://packages.microsoft.com/repos/edge/pool/main/m/microsoft-edge-stable/microsoft-edge-stable_159.0.4402.72-1_amd64.deb /tmp/edge.deb
+RUN mkdir /opt/edge && cd /tmp && bsdtar -xf edge.deb data.tar.xz && tar -xf data.tar.xz -C /opt/edge ./opt && rm edge.deb data.tar.xz
+ADD --checksum=sha256:2079cc1d492b6e83e04def4d9376e34fcb36a4e3bdc637c8c2ee6fa547ce90ff https://github.com/jinliu/kdotool/releases/download/v0.3.0/kdotool-0.3.0-x86_64-unknown-linux-gnu.tar.gz /tmp/kdotool.tar.gz
+RUN tar -xf /tmp/kdotool.tar.gz -C /usr/local/bin kdotool && rm /tmp/kdotool.tar.gz && kdotool --version
 COPY guest/fstab guest/locale.conf /etc/
-COPY guest/modules.conf /etc/modules-load.d/guest.conf
 COPY guest/uinput.rules /etc/udev/rules.d/60-uinput.rules
 COPY guest/any.network /etc/systemd/network/
 COPY guest/case.service /etc/systemd/system/
-COPY guest/compositor.service guest/desktop-case.service /etc/systemd/user/
+COPY guest/compositor.service guest/filtered-bus.service guest/desktop-case.service /etc/systemd/user/
 COPY --chmod=440 guest/sudoers /etc/sudoers.d/tester
 RUN useradd --create-home --uid 1000 --groups input,video,render tester \
 	&& mkdir -p /share /build /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester \
 	&& systemctl enable case.service systemd-networkd.service systemd-resolved.service avahi-daemon.service \
 	&& systemctl mask systemd-firstboot.service getty.target systemd-homed.service systemd-userdbd.socket \
+	&& sed -i "s/^hosts: /hosts: files mdns_minimal [NOTFOUND=return] /" /etc/nsswitch.conf \
 	&& cp /usr/lib/modules/*/vmlinuz /boot/vmlinuz-linux && ls -la /boot

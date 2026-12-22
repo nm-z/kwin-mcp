@@ -1,11 +1,11 @@
 # The machine boots for one case. The case is described in /share/case, runs in the
-# user manager of `tester`, and leaves its files in /share. Then the power goes off.
+# user manager of `tester`, and leaves its files in /share. Then the power goes off, also
+# when something it wants is not there.
 [Unit]
 Description=One case of the desktop tests
-RequiresMountsFor=/share
-Requires=user@1000.service
+WantsMountsFor=/share
 After=user@1000.service network-online.target
-Wants=network-online.target
+Wants=user@1000.service network-online.target
 SuccessAction=poweroff-immediate
 FailureAction=poweroff-immediate
 

@@ -7,10 +7,11 @@
 #	make -f source/ci/Makefile check	clippy and fmt
 #	make -f source/ci/Makefile disk		installs qemu and puts the programs on the disk
 #	make -f source/ci/Makefile run SHARD=1 SHARDS=10	the cases of one job
+#	make -f source/ci/Makefile run SHARD=1 SHARDS=1 CASES=wallet	those that match
 #
 # Each case has a machine of its own, which starts for it and ends with it, so a case
 # finds nothing of another one. results-SHARD.tsv gets a line for each, and failed/ has the
-# files of those that did not pass.
+# files of those that did not pass. The log of each case stays in ran/.
 SHELL := /usr/bin/bash
 .SHELLFLAGS := -euo pipefail -c
 .PHONY: machine builder programs check disk run
@@ -58,7 +59,9 @@ disk:
 
 # A case is ran/FILE+NAME here: make has a meaning of its own for colons. A unit program
 # is unit/NAME, and all of its tests are one case.
-mine := $(if $(SHARD),$(shell awk -F'\t' '$$2 == "" && ++n % $(SHARDS) == $(SHARD) % $(SHARDS) { gsub(/::/, "+", $$1); print "ran/" $$1 }' cases))
+GRAPHICS := -device virtio-gpu-pci -device virtio-gpu-pci
+MODULES := uinput,fuse
+mine := $(if $(SHARD),$(shell awk -F'\t' -v only='$(CASES)' '$$2 == "" && $$1 ~ only && ++n % $(SHARDS) == $(SHARD) % $(SHARDS) { gsub(/::/, "+", $$1); print "ran/" $$1 }' cases))
 case = $(subst +,::,$(patsubst ran/%,%,$@))
 program = $(firstword $(subst ::, ,$(case)))
 test = $(patsubst $(program)::%,%,$(filter $(program)::%,$(case)))
@@ -69,10 +72,10 @@ $(mine):
 	@printf 'PROGRAM=/build/%s\nWORDS=%s\n' '$(if $(filter unit/%,$(program)),,tests/)$(program)' '$(if $(test),--include-ignored --test-threads=1 --exact $(test))' > $@/case
 	@timeout --kill-after=10 480 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 6G -nographic -no-reboot \
 		-kernel machine/kernel -initrd machine/initramfs \
-		-append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=false mitigations=off' \
+		-append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=false mitigations=off panic=-1 modules_load=$(MODULES)' \
 		-drive file=disk,if=virtio,format=raw,snapshot=on \
 		-virtfs local,path=$@,mount_tag=share,security_model=none \
-		-nic user,model=virtio-net-pci -device virtio-rng-pci > $@/console 2>&1 < /dev/null \
+		$(GRAPHICS) -nic user,model=virtio-net-pci -device virtio-rng-pci > $@/console 2>&1 < /dev/null \
 		|| echo "$(case): the machine ended with $$?"
 	@touch $@/log $@/result
 	@awk -v name='$(case)' -f source/ci/judge.awk $@/result $@/log > $@/line
