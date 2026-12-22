@@ -197,9 +197,13 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   exited owner;
 - the owner re-executes while another server forwards calls to it: the running
   call finishes first and the next one is retried;
+- a call is forwarded while the owner refuses it for longer than 8 seconds of a
+  re-execution, and arrives; an owner stopped by SIGSTOP takes the connection and
+  answers nothing, and the caller is told so within 10 seconds;
 - a server re-executes itself (#1150) with a frozen desktop, which it resumes
   before; into an image that finds one frozen; and with a compositor stopped by
-  SIGSTOP beside one that runs. The running desktop is served, the other is listed
+  SIGSTOP beside one that runs. The running desktop is served, also for a call that
+  another server forwards while the new image still waits; the other is listed
   as `unreachable` with nothing of it removed, also after a second re-execution,
   comes back when its compositor goes on, and can be stopped when it does not;
 - `session_stop` with a stopped compositor, with processes that ignore
