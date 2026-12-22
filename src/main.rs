@@ -303,6 +303,7 @@ mod fuse_bridge {
 mod host_environment;
 mod input_bridge;
 mod loopback_forward;
+mod memory_pressure;
 mod netns_holder;
 mod network;
 mod placement;
@@ -6528,6 +6529,7 @@ fn stop_session_scope(unit: &str) {
         eprintln!("cleanup: invalid session scope name; retaining process-group fallback");
         return;
     }
+    memory_pressure::thaw_unit(unit);
     let environment = (|| -> anyhow::Result<_> {
         let runtime = host_environment::runtime_dir()?;
         let bus = host_environment::session_bus_address(&runtime)?;
@@ -6729,17 +6731,17 @@ impl SessionScope {
             .trim()
             .parse()
             .ok()?;
-        let high = read_cgroup_limit(&directory, "memory.high");
+        let high = read_cgroup_number(&directory, "memory.high");
         let swap_current = std::fs::read_to_string(directory.join("memory.swap.current"))
             .ok()
             .and_then(|value| value.trim().parse().ok());
-        let swap_max = read_cgroup_limit(&directory, "memory.swap.max");
+        let swap_max = read_cgroup_number(&directory, "memory.swap.max");
         let pressure_full_avg10 = std::fs::read_to_string(directory.join("memory.pressure"))
             .ok()
             .and_then(|pressure| parse_pressure_avg10(&pressure, "full"));
         let high_events = std::fs::read_to_string(directory.join("memory.events"))
             .ok()
-            .and_then(|events| parse_memory_event(&events, "high"));
+            .and_then(|events| parse_keyed_value(&events, "high"));
         Some(SessionMemorySnapshot {
             current,
             high,
@@ -7156,7 +7158,7 @@ fn session_scope_cgroup_directory(pid: u32, unit: &str) -> Option<PathBuf> {
     None
 }
 
-fn read_cgroup_limit(directory: &Path, name: &str) -> Option<u64> {
+fn read_cgroup_number(directory: &Path, name: &str) -> Option<u64> {
     let value = std::fs::read_to_string(directory.join(name)).ok()?;
     value.trim().parse().ok()
 }
@@ -7179,7 +7181,7 @@ fn parse_pressure_average(pressure: &str, kind: &str, window: &str) -> Option<f6
     (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
 }
 
-fn parse_memory_event(events: &str, name: &str) -> Option<u64> {
+fn parse_keyed_value(events: &str, name: &str) -> Option<u64> {
     events.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         let event = fields.next()?;
@@ -7267,6 +7269,9 @@ struct DisplayConfig {
     memory_high: Option<u64>,
     memory_max: u64,
     memory_swap_max: u64,
+    /// How long a desktop goes without a tool call before it may be paged out, and
+    /// frozen, while the host is short of RAM; None leaves idle desktops alone.
+    idle_reclaim: Option<Duration>,
     /// Open viewers without a window frame or title bar by default.
     viewer_frameless: bool,
 }
@@ -7602,6 +7607,8 @@ struct KwinMcp {
     /// The cleanup of a stop that answered before it had ended. The next
     /// session_stop, or shutdown, waits for it here.
     pending_stop: Arc<tokio::sync::Mutex<Option<PendingStop>>>,
+    /// Tool calls under way, and what a shortage of RAM on the host did to the desktop.
+    saver: Arc<memory_pressure::Saver>,
     display: DisplayConfig,
     /// Set for a session a `--listen` peer started: its viewer window is on
     /// the peer's machine, and viewer_open takes the peer's frame socket here.
@@ -8024,33 +8031,48 @@ impl KwinMcp {
             return;
         }
         let expired_at = unix_now();
-        // The expired status is recorded before the desktop is released.
-        self.set_death(serde_json::json!({
+        let expired = serde_json::json!({
             "status": "expired",
             "session_status": "expired",
             "reason": SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
             "session_expired_at_unix_seconds": expired_at,
             "session_ended_at_unix_seconds": expired_at,
             "session_available_here": false,
-        }));
-        let stopped = guard.take();
-        drop(guard);
-        if let Some(session) = stopped {
+        });
+        self.end_desktop(
+            guard,
+            expired,
+            SESSION_LIFECYCLE_STATE_SESSION_EXPIRED,
+            SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
+        )
+        .await;
+    }
+
+    /// Ends a desktop that nobody asked to end: records why, releases it and cleans
+    /// up after it. `death` is recorded first, so a reader sees the desktop or its
+    /// status, never neither.
+    async fn end_desktop(
+        &self,
+        mut desktop: tokio::sync::RwLockWriteGuard<'_, Option<Session>>,
+        death: serde_json::Value,
+        state: &str,
+        reason: &str,
+    ) {
+        self.set_death(death);
+        let ended = desktop.take();
+        drop(desktop);
+        if let Some(session) = ended {
             teardown_blocking(session).await;
         }
         let workdir_cleanup = match self.workdir.remove() {
             WorkdirCleanup::Retained { dir, error } => {
-                eprintln!("ttl: retained {}: {error}", dir.display());
+                eprintln!("{reason}: retained {}: {error}", dir.display());
                 "retained"
             }
             WorkdirCleanup::NothingOwned => "not_owned",
             WorkdirCleanup::Removed(_) => "removed",
         };
-        self.record_lifecycle(
-            SESSION_LIFECYCLE_STATE_SESSION_EXPIRED,
-            SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
-            workdir_cleanup,
-        );
+        self.record_lifecycle(state, reason, workdir_cleanup);
     }
 
     fn record_lifecycle(&self, state: &str, reason: &str, workdir_cleanup: &str) {
@@ -8099,7 +8121,11 @@ impl KwinMcp {
             ),
             Some(session_registry::STATUS_DEAD) => (
                 SESSION_LIFECYCLE_STATE_SESSION_DIED,
-                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED,
+                if terminal["reason"] == SESSION_LIFECYCLE_REASON_HOST_MEMORY {
+                    SESSION_LIFECYCLE_REASON_HOST_MEMORY
+                } else {
+                    SESSION_LIFECYCLE_REASON_SANDBOX_EXITED
+                },
             ),
             Some(session_registry::STATUS_START_FAILED) => (
                 SESSION_LIFECYCLE_STATE_START_FAILED,
@@ -8256,6 +8282,7 @@ impl KwinMcp {
             pending_cleanup: Arc::new(std::sync::Mutex::new(None)),
             launches: Arc::default(),
             pending_stop: Arc::default(),
+            saver: Arc::default(),
             display,
             frame_sockets: None,
         }
@@ -8458,6 +8485,85 @@ impl KwinMcp {
                 None,
             )),
         }
+    }
+    /// Resume the desktop if the host's shortage of RAM had frozen it.
+    async fn wake(&self) {
+        let Some(directory) = self.session.read().await.as_ref().and_then(|session| {
+            session_scope_cgroup_directory(session.sandbox_child.id(), &session.scope.unit)
+        }) else {
+            return;
+        };
+        if self.saver.wake(&directory) {
+            eprintln!("memory: resumed {} for a tool call", self.session_id);
+        }
+    }
+    /// Whether the host may take this desktop's RAM: nobody uses it, and nobody has
+    /// for `idle`.
+    fn unused(&self, session: &Session, idle: Duration) -> bool {
+        let viewer = session
+            .viewer_child
+            .as_ref()
+            .is_some_and(|viewer| viewer.status.is_none());
+        self.saver
+            .eligible(session.last_activity.elapsed(), idle, viewer)
+    }
+    fn unused_for(&self, idle: Duration) -> bool {
+        self.session.try_read().is_ok_and(|session| {
+            session
+                .as_ref()
+                .is_some_and(|session| self.unused(session, idle))
+        })
+    }
+    /// Stop this idle desktop because the host has neither RAM nor swap left.
+    /// False when it came into use since it was chosen.
+    async fn stop_for_memory(
+        &self,
+        host: memory_pressure::HostMemory,
+        threshold: Duration,
+    ) -> bool {
+        let Ok(_gate) = self.start_gate.try_lock() else {
+            return false;
+        };
+        let Ok(guard) = tokio::time::timeout(REAPER_LOCK_WAIT, self.session.write()).await else {
+            return false;
+        };
+        let Some(session) = guard.as_ref() else {
+            return false;
+        };
+        if !self.unused(session, threshold) {
+            return false;
+        }
+        let resident = session
+            .scope
+            .memory_snapshot(session.sandbox_child.id())
+            .map_or(0, |memory| memory.current);
+        let summary = format!(
+            "this server stopped the desktop, idle for {} s, for the {} MiB of RAM it held: the {} for {} s, and no idle desktop could be paged out any further",
+            session.last_activity.elapsed().as_secs(),
+            resident >> 20,
+            host.describe(),
+            memory_pressure::EXHAUSTED_BEFORE_STOP.as_secs()
+        );
+        eprintln!("memory: {}: {summary}", self.session_id);
+        let mut death = serde_json::json!({
+            "status": session_registry::STATUS_DEAD,
+            "reason": SESSION_LIFECYCLE_REASON_HOST_MEMORY,
+            "exit_summary": summary,
+            "session_ended_at_unix_seconds": unix_now(),
+            "session_available_here": false,
+            "resume_guidance": "Call session_stop for this handle. Before a new session_start, free RAM or add swap on this host, or start the desktop on another one.",
+        });
+        if session.scope.memory_max != 0 {
+            death["memory_max_bytes"] = serde_json::json!(session.scope.memory_max);
+        }
+        self.end_desktop(
+            guard,
+            death,
+            SESSION_LIFECYCLE_STATE_SESSION_DIED,
+            SESSION_LIFECYCLE_REASON_HOST_MEMORY,
+        )
+        .await;
+        true
     }
     async fn session_memory_snapshot(&self) -> Option<SessionMemorySnapshot> {
         let guard = self.session.read().await;
@@ -9597,6 +9703,12 @@ fn stop_pending_report(
 /// time to flush their cookies while the compositor, the network and the
 /// wallet still run. Each stage is bounded; nothing on the host is touched.
 async fn close_session_apps(sess: &mut Session, progress: &StopProgress) -> Vec<String> {
+    // A desktop that a shortage of RAM froze answers none of the requests below.
+    if let Some(directory) =
+        session_scope_cgroup_directory(sess.sandbox_child.id(), &sess.scope.unit)
+    {
+        memory_pressure::thaw(&directory);
+    }
     progress.begin(STAGE_KWIN_CLOSE);
     let kwin_windows_closed =
         match tokio::time::timeout(STOP_KWIN_CLOSE_LIMIT, request_kwin_browser_close(sess)).await {
@@ -16989,6 +17101,7 @@ const SESSION_LIFECYCLE_STATE_SESSION_EXPIRED: &str = "session_expired";
 const SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT: &str = "idle_timeout";
 const SESSION_LIFECYCLE_STATE_SESSION_DIED: &str = "session_dead";
 const SESSION_LIFECYCLE_REASON_SANDBOX_EXITED: &str = "sandbox_exited";
+const SESSION_LIFECYCLE_REASON_HOST_MEMORY: &str = "host_memory_exhausted";
 const SESSION_LIFECYCLE_STATE_START_FAILED: &str = "session_start_failed";
 const SESSION_LIFECYCLE_REASON_START_FAILED: &str = "start_failed";
 const SESSION_LIFECYCLE_STATE_START_ABANDONED: &str = "session_start_abandoned";
@@ -24930,6 +25043,9 @@ Options:\n\
   --memory-high GIB      Session memory pressure threshold (default: {}; 0 disables)\n\
   --memory-max GIB       Session memory limit (default: {}; must be positive)\n\
   --memory-swap-max GIB  Session swap limit (default: {}; 0 disables)\n\
+  --idle-reclaim SECONDS  Take RAM from desktops without a tool call for SECONDS while the\n\
+                         host is short of it, by paging them out and freezing them, and\n\
+                         page out those idle ten times as long (default: {}; 0 disables)\n\
   --stats [SECONDS]      Print recent session_start statistics (default: {DEFAULT_STATS_SECONDS}s)\n\n\
 With no mode flag, serve MCP requests on stdin/stdout. Display dimensions must\n\
 be {MIN_SCREEN_DIM}..={MAX_SCREEN_DIM}; --memory-high must not exceed --memory-max.",
@@ -24937,6 +25053,7 @@ be {MIN_SCREEN_DIM}..={MAX_SCREEN_DIM}; --memory-high must not exceed --memory-m
         DEFAULT_MEMORY_HIGH / GIB_BYTES,
         DEFAULT_MEMORY_MAX / GIB_BYTES,
         DEFAULT_MEMORY_SWAP_MAX / GIB_BYTES,
+        memory_pressure::DEFAULT_IDLE_SECONDS,
     ))
 }
 
@@ -24962,6 +25079,7 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
         memory_high: Some(DEFAULT_MEMORY_HIGH),
         memory_max: DEFAULT_MEMORY_MAX,
         memory_swap_max: DEFAULT_MEMORY_SWAP_MAX,
+        idle_reclaim: Some(Duration::from_secs(memory_pressure::DEFAULT_IDLE_SECONDS)),
         viewer_frameless: false,
     };
     while let Some(arg) = args.next() {
@@ -25006,6 +25124,18 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
             "--memory-max" => cfg.memory_max = parse_memory_arg(&mut args, "--memory-max")?,
             "--memory-swap-max" => {
                 cfg.memory_swap_max = parse_memory_arg(&mut args, "--memory-swap-max")?
+            }
+            "--idle-reclaim" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--idle-reclaim requires seconds".to_owned())?;
+                cfg.idle_reclaim = match value
+                    .parse::<u64>()
+                    .map_err(|error| format!("--idle-reclaim '{value}': {error}"))?
+                {
+                    0 => None,
+                    seconds => Some(Duration::from_secs(seconds)),
+                };
             }
             other => {
                 return Err(format!(
@@ -28499,6 +28629,28 @@ impl SessionRouter {
                             "memory": session.scope.memory_snapshot(session.sandbox_child.id()).map(SessionMemorySnapshot::as_json),
                         });
                         drop_empty_fields(&mut record, &["host_write_paths"]);
+                        if let Some(directory) = session_scope_cgroup_directory(
+                            session.sandbox_child.id(),
+                            &session.scope.unit,
+                        ) {
+                            if let Some(memory) = record["memory"].as_object_mut()
+                                && let Some(serde_json::Value::Object(kinds)) =
+                                    memory_pressure::breakdown(&directory)
+                            {
+                                memory.extend(kinds);
+                            }
+                            if let Some(saver) = service.saver.report(&directory) {
+                                record["memory_saver"] = saver;
+                            }
+                        }
+                        if let Some(viewer) = session
+                            .viewer_child
+                            .as_ref()
+                            .filter(|viewer| viewer.status.is_none())
+                            .and_then(|viewer| memory_pressure::process_memory(viewer.id()))
+                        {
+                            record["viewer_memory"] = viewer;
+                        }
                         records.push(record);
                     }
                 }
@@ -28512,6 +28664,7 @@ impl SessionRouter {
             serde_json::json!({
                 "sessions": records,
                 "server_pid": std::process::id(),
+                "server_memory": memory_pressure::process_memory(std::process::id()),
                 "scope": "current_process",
             }),
         )
@@ -28550,6 +28703,162 @@ impl SessionRouter {
             )
             .await;
         }
+    }
+    /// Once a second, make room for the host with this server's idle desktops (see
+    /// memory_pressure).
+    async fn relieve_host(&self) {
+        use memory_pressure::{HostMemory, LONG_IDLE, Level, Turn};
+        let Some(threshold) = self.display.idle_reclaim else {
+            return;
+        };
+        let mut exhausted_since: Option<std::time::Instant> = None;
+        let mut short = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(host) = HostMemory::read() else {
+                continue;
+            };
+            let desktops = self.desktops_by_idle_time();
+            if host.relieved() {
+                for desktop in &desktops {
+                    if desktop.service.saver.wake(&desktop.directory) {
+                        eprintln!("memory: resumed {}: the {}", desktop.id, host.describe());
+                    }
+                }
+            }
+            let ample = host.level() == Level::Ample;
+            if !std::mem::replace(&mut short, !ample) && short {
+                memory_pressure::release_freed_buffers();
+            }
+            let idle = if ample {
+                threshold.saturating_mul(LONG_IDLE)
+            } else {
+                threshold
+            };
+            // One desktop at a time, so the next look at the host sees what it gave.
+            let next = desktops.iter().find(|desktop| {
+                desktop.service.saver.page_out_due(host, desktop.idle)
+                    && desktop.service.unused_for(idle)
+            });
+            if ample && next.is_none() {
+                exhausted_since = None;
+                continue;
+            }
+            let Some(mut turn) = Turn::take() else {
+                continue;
+            };
+            Self::freeze_if_tight(&desktops, threshold);
+            // Frozen while it is written out: a running desktop asks for its pages back,
+            // waits behind the writes, and those waits are host pressure as well.
+            let frozen_before =
+                next.is_some_and(|desktop| memory_pressure::frozen(&desktop.directory));
+            if let Some(desktop) = next.filter(|desktop| Self::freeze(desktop, idle)) {
+                let saver = Arc::clone(&desktop.service.saver);
+                let directory = desktop.directory.clone();
+                let started = std::time::Instant::now();
+                let mut paging = tokio::task::spawn_blocking(move || saver.page_out(&directory));
+                // Slow swap takes a minute over this, and the host can get worse meanwhile.
+                let paged_out = loop {
+                    tokio::select! {
+                        paged_out = &mut paging => break paged_out.ok().flatten(),
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {
+                            Self::freeze_if_tight(&desktops, threshold);
+                        }
+                    }
+                };
+                // One that was frozen for want of RAM stays so until a call needs it or
+                // the host is relieved.
+                if !frozen_before
+                    && HostMemory::read().is_none_or(|host| host.level() < Level::Tight)
+                {
+                    desktop.service.saver.wake(&desktop.directory);
+                }
+                eprintln!(
+                    "memory: paged {} MiB of {} out in {} s; before that it was idle for {} s and the {}",
+                    paged_out.unwrap_or(0) >> 20,
+                    desktop.id,
+                    started.elapsed().as_secs(),
+                    desktop.idle.as_secs(),
+                    host.describe()
+                );
+            }
+            let Some(host) = HostMemory::read().filter(|host| host.level() == Level::Exhausted)
+            else {
+                exhausted_since = None;
+                continue;
+            };
+            let since = *exhausted_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= memory_pressure::EXHAUSTED_BEFORE_STOP
+                && turn.may_stop()
+                && let Some(largest) = desktops
+                    .iter()
+                    .filter(|desktop| desktop.service.unused_for(threshold))
+                    .max_by_key(|desktop| desktop.resident)
+                && largest.service.stop_for_memory(host, threshold).await
+            {
+                turn.stopped();
+                exhausted_since = None;
+            }
+        }
+    }
+    /// While the host is nearly out of RAM, freeze those of `desktops` that nobody uses.
+    fn freeze_if_tight(desktops: &[MemoryDesktop], idle: Duration) {
+        let Some(host) = memory_pressure::HostMemory::read()
+            .filter(|host| host.level() >= memory_pressure::Level::Tight)
+        else {
+            return;
+        };
+        for desktop in desktops {
+            if !memory_pressure::frozen(&desktop.directory) && Self::freeze(desktop, idle) {
+                eprintln!("memory: froze {}: the {}", desktop.id, host.describe());
+            }
+        }
+    }
+    /// Freeze a desktop that nobody has used for `idle`. Whether it is frozen now.
+    fn freeze(desktop: &MemoryDesktop, idle: Duration) -> bool {
+        // Held over the freeze: a teardown, which resumes the desktop first, cannot pass
+        // in between.
+        desktop.service.session.try_read().is_ok_and(|running| {
+            running
+                .as_ref()
+                .is_some_and(|session| desktop.service.unused(session, idle))
+                && desktop.service.saver.freeze(&desktop.directory)
+        })
+    }
+    /// The running desktops, longest idle first, with their CPU use looked at.
+    fn desktops_by_idle_time(&self) -> Vec<MemoryDesktop> {
+        let mut desktops = Vec::new();
+        for (id, service) in self.entries().unwrap_or_default() {
+            // A desktop whose lock is taken is being started, used or stopped.
+            let Ok(guard) = service.session.try_read() else {
+                continue;
+            };
+            let Some(session) = guard.as_ref() else {
+                continue;
+            };
+            let pid = session.sandbox_child.id();
+            let Some(directory) = session_scope_cgroup_directory(pid, &session.scope.unit) else {
+                continue;
+            };
+            service.saver.watch_cpu(&directory);
+            let desktop = MemoryDesktop {
+                id,
+                idle: session.last_activity.elapsed(),
+                resident: session
+                    .scope
+                    .memory_snapshot(pid)
+                    .map_or(0, |memory| memory.current),
+                directory,
+                service: service.clone(),
+            };
+            desktops.push(desktop);
+        }
+        desktops.sort_by_key(|desktop| std::cmp::Reverse(desktop.idle));
+        desktops
+    }
+    /// Expires idle desktops and, on a host short of RAM, makes room with them.
+    async fn look_after(self) {
+        tokio::join!(self.clone().reap(), self.relieve_host());
     }
     async fn reap(self) {
         loop {
@@ -28694,6 +29003,15 @@ const IMPLICIT_SESSION_FIELDS: &[&str] = &[
     "placement",
     "warning",
 ];
+
+/// A running desktop as [`SessionRouter::relieve_host`] sees it.
+struct MemoryDesktop {
+    id: String,
+    service: KwinMcp,
+    directory: PathBuf,
+    idle: Duration,
+    resident: u64,
+}
 
 impl SessionRouter {
     /// Sessions this server uses without holding their desktop: started on
@@ -29017,6 +29335,10 @@ impl SessionRouter {
             ));
         }
         let (id, session) = self.resolve(&mut request)?;
+        // Counted before the desktop is resumed, so it is not frozen again until
+        // the call has ended.
+        let _call = session.saver.call();
+        session.wake().await;
         let start = request.name == "session_start";
         let stop = request.name == "session_stop";
         if !start
@@ -30334,7 +30656,7 @@ async fn serve_listener_peer(
         }
     };
     eprintln!("listen: {address} connected");
-    let reaper = tokio::spawn(router.clone().reap());
+    let reaper = tokio::spawn(router.clone().look_after());
     let served = tokio::select! {
         served = router.clone().serve(transport) => Some(served),
         _ = stop.changed() => None,
@@ -30495,7 +30817,7 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
         service.peer().clone(),
     ));
     let cancellation = service.cancellation_token();
-    let reaper = tokio::spawn(shutdown.clone().reap());
+    let reaper = tokio::spawn(shutdown.clone().look_after());
     signal_sender::watch();
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -31029,6 +31351,20 @@ mod memory_limit_tests {
     }
 
     #[test]
+    fn idle_desktops_make_room_after_a_minute_unless_told_otherwise() -> Result<(), String> {
+        let idle = |values: &[&str]| {
+            parse_cli_args_from(values.iter().map(|value| (*value).to_owned()))
+                .map(|config| config.idle_reclaim.map(|idle| idle.as_secs()))
+        };
+        assert_eq!(idle(&[])?, Some(60));
+        assert_eq!(idle(&["--idle-reclaim", "15"])?, Some(15));
+        assert_eq!(idle(&["--idle-reclaim", "0"])?, None);
+        assert!(idle(&["--idle-reclaim"]).is_err());
+        assert!(idle(&["--idle-reclaim", "soon"]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn memory_limits_reject_zero_hard_limit_missing_values_and_overflow() {
         for values in [
             vec!["--memory-max", "0"],
@@ -31387,6 +31723,7 @@ mod instructions_tests {
                 memory_high: None,
                 memory_max: 0,
                 memory_swap_max: 0,
+                idle_reclaim: None,
                 viewer_frameless: false,
             });
             let text = server.get_info().instructions.unwrap_or_default();
@@ -32060,6 +32397,7 @@ mod startup_report_tests {
             memory_high: None,
             memory_max: 0,
             memory_swap_max: 0,
+            idle_reclaim: None,
             viewer_frameless: false,
         })
     }
@@ -33310,7 +33648,7 @@ mod session_memory_warning_tests {
     use super::{
         BYTES_PER_GIB, CallToolResult, Content, McpError, SessionMemorySnapshot,
         SessionMemoryWarning, attach_memory_snapshot_to_failure, attach_memory_warning_to_result,
-        parse_memory_event, parse_pressure_avg10,
+        parse_keyed_value, parse_pressure_avg10,
     };
 
     #[test]
@@ -33505,10 +33843,10 @@ mod session_memory_warning_tests {
         assert_eq!(parse_pressure_avg10(pressure, "full"), Some(67.18));
         assert_eq!(parse_pressure_avg10(pressure, "some"), Some(99.0));
         assert_eq!(
-            parse_memory_event("low 0\nhigh 540602\nmax 1\n", "high"),
+            parse_keyed_value("low 0\nhigh 540602\nmax 1\n", "high"),
             Some(540602)
         );
-        assert_eq!(parse_memory_event("low 0\nhigh 0\n", "oom_kill"), None);
+        assert_eq!(parse_keyed_value("low 0\nhigh 0\n", "oom_kill"), None);
     }
 
     #[test]

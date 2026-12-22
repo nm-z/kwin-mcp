@@ -619,6 +619,46 @@ stopped), not that the desktop finished. `scope_properties` holds only
 `LoadState` once systemd has forgotten the scope: its other properties would be
 defaults, and `Result=success` among them says nothing.
 
+### When the host runs short of RAM
+
+A desktop far below its own limits still ends when the whole machine runs out of
+RAM: tasks wait while the kernel swaps, and a memory watchdog or the kernel's OOM
+killer then ends whole sessions, idle ones included. Each server therefore looks at
+the host once a second and makes room with its own idle desktops first (#1066):
+
+| Host | What happens |
+|------|--------------|
+| any, for a desktop idle ten times as long as needed (10 minutes by default) | It is paged out to swap once, so that a sudden job finds the RAM free. It runs on afterwards. |
+| under 25% of RAM available | Every idle desktop is paged out once, the longest idle first and one at a time, until enough is available. It runs on afterwards. |
+| under 10%, or under 25% with tasks waiting on memory for 10% of the last 10 s | Idle desktops are also frozen, so their timers do not bring the pages back. |
+| under 5%, and under 5% of swap free, for 10 s | One idle desktop, the largest, is stopped; at most one on the machine in 30 s. |
+
+A desktop is idle when it has had no tool call for `--idle-reclaim SECONDS` (default
+60; 0 turns all of this off), has no open viewer, and used less than a tenth of a CPU
+core over the last 5 s. The next tool call for a frozen desktop resumes it before
+anything else happens; so does 35% of the RAM being available again. A download or a
+connection in a frozen desktop stands still until then, and the other side can close it.
+A desktop is also frozen for the time it is being paged out, seconds to a minute
+depending on the swap device; a tool call ends that at once.
+
+Paging out needs swap: with less than 10% of it free, or none, desktops are only
+frozen. Swap that is compressed RAM (zram) frees less than the desktop's size. The work
+goes through `memory.reclaim`, which the kernel does not count as memory pressure
+(`/proc/pressure/memory`), unlike the same work done while an allocation waits.
+
+This makes a stall less likely; it does not stop a watchdog that ends every session
+when one happens. A job that takes all the RAM within seconds still causes one while the
+desktops have only just become idle, or while they are in use. A server that was itself
+killed takes its sessions with it.
+
+`session_list` shows for each running desktop, under `memory`, its anonymous, file,
+shared and unreclaimable bytes and, in `parts`, the anonymous and swapped bytes of
+the browser, the compositor and everything else; `viewer_memory` for an open viewer;
+and `memory_saver` with whether it is frozen and what was last paged out.
+`server_memory` is this server's own, screen captures included. A desktop that was
+stopped for its RAM is listed as `dead` with the reason `host_memory_exhausted` and
+what the host looked like. The server's stderr has a line for each of these actions.
+
 `session_stop` answers within 30 seconds. It normally takes a fraction of a
 second; a stop that took over 2 seconds returns `stages`, the time of each
 teardown stage, and names the slowest in its text. The graceful part (KWin

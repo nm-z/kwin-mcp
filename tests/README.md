@@ -47,6 +47,17 @@ through ordinary HTML form POSTs to a local Ruby fixture. It also verifies that
 a generated-secret selection returns only protected/unverified paste metadata.
 The fixture submits no external form and cleans up its own desktop.
 
+`tests/memory_pressure_e2e.rs` checks that an idle desktop outlives a memory stall
+(#1066). A Chrome tab holds hundreds of MiB and a draft; a job outside the session then
+takes more RAM than is free, while a watchdog ends every session after 1 s of stall in
+2 s. The three cases are a host low on RAM, a host with RAM to spare, and one so short
+of it that the desktop is frozen. They refuse to run on a machine with 6 GiB of RAM or
+more: boot a virtual machine with 2432 MiB, 4 GiB of swap on a disk held to 200 MB/s,
+KWin, Chrome, a compiler and passwordless sudo, and run the test binary there as the
+user of a systemd session, with `--test-threads=1`. With the server of 3a7f43a and
+`KWIN_MCP_E2E_EXPECT=ended` they check that the same job ended the desktop before. No
+case covers the stop of a desktop on an exhausted host, or several servers on one host.
+
 The Rust lifecycle harness and Ruby fixtures use `KWIN_MCP_TEST_TMPDIR`,
 then `TMPDIR`, then `/var/tmp` as the fixture parent. The lifecycle harness
 creates a unique private HOME there and removes it when the client is dropped.
