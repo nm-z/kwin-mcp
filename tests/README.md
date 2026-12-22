@@ -19,6 +19,14 @@ page read returns no password value, cookie, storage or script text; without
 CDP it checks the AT-SPI targets and the `cdp_unavailable` refusal; the third
 case types over the name in Chrome's save dialog with `replace=true`.
 
+`tests/host_browser_profile_e2e.rs` checks both kinds of session (#1070) on a
+made-up host profile in a private HOME: Chrome visits a local page there that sets
+a cookie and a Local Storage key, and marker files stand in for other browsers.
+The default session must find neither, keep nothing for the next one and leave the
+host files byte-identical; a session with `host_browser_profile` must open the page
+signed in. A third case needs no desktop and reads the texts a client gets. Run it
+the same way.
+
 `remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
 gives a server a list of three machines (itself, a listener on loopback, and a
 port nobody listens on) and a script in place of the ranking command. It checks
@@ -243,9 +251,10 @@ fails against a server built before its fix (`KWIN_MCP_E2E_SERVER`):
   secret-tool.
 - `only_the_browser_key_is_copied`: KWallet's own services, gnome-keyring and
   Chrome run on a private bus with a private HOME and hold made-up values. After
-  that Chrome signed in to a local site, a session is given the browser's storage
+  that Chrome signed in to a local site, a session on empty profiles is given
+  nothing. One with `host_browser_profile: true` is given the browser's storage
   key and no other item or file of the wallet and the keyring, and its Chrome is
-  signed in to the site. A session started with `host_secrets: true` gets the
+  signed in to the site. One with `host_secrets: true` as well gets the
   items. `only_the_browser_key_is_copied_without_kwalletd` reads the wallet from
   `ksecretd`. A failure names the kind of item, not its value. Needs Xvfb,
   kwalletd6, ksecretd, gnome-keyring-daemon and secret-tool.

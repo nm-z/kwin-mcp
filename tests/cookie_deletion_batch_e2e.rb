@@ -86,7 +86,7 @@ Dir.mktmpdir('kmcb-',FixturePaths.root) do |root|
     begin
       rpc.call('initialize',protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'cookie-batch-proof',version:'1'})
       input.puts(JSON.generate(jsonrpc:'2.0',method:'notifications/initialized'));input.flush
-      started = rpc.call('tools/call',name:'session_start',arguments:{width:800,height:600}).fetch('structuredContent')
+      started = rpc.call('tools/call',name:'session_start',arguments:{width:800,height:600,host_browser_profile:true}).fetch('structuredContent')
       session = started.fetch('session_id')
       workdir = started.fetch('workdir')
       raise 'real compositor socket missing' unless File.socket?(File.join(workdir,'wayland-0'))

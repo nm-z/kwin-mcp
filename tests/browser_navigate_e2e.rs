@@ -291,7 +291,12 @@ impl Wire {
             json!({"jsonrpc":"2.0", "method":"notifications/initialized"})
         )
         .expect("initialized");
-        let started = wire.tool("session_start", json!({"width":1280, "height":720}));
+        // Only a case that filled a Chrome profile in its HOME asks for the copy.
+        let seeded = wire.home.join(".config/google-chrome").is_dir();
+        let started = wire.tool(
+            "session_start",
+            json!({"width":1280, "height":720, "host_browser_profile":seeded}),
+        );
         let content = &started["result"]["structuredContent"];
         wire.session = content["session_id"]
             .as_str()
