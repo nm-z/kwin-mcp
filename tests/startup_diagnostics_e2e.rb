@@ -101,7 +101,7 @@ Dir.mktmpdir('kw450-', FixturePaths.root) do |root|
             raise 'stopped process survived cleanup' if File.exist?("/proc/#{owned_pid}")
             raise "startup timeout was unbounded: #{elapsed}" unless elapsed < 45
             diagnostics = response.fetch('error').fetch('data')
-            raise 'owned stderr path retained' if File.exist?(diagnostics.fetch('sandbox_stderr_path'))
+            raise 'an empty log has a path' unless diagnostics.fetch('sandbox_stderr_path').nil?
           end
         else
           raise "startup did not fail: #{response}" unless response['error']
@@ -113,7 +113,9 @@ Dir.mktmpdir('kw450-', FixturePaths.root) do |root|
             raise 'wrong truncation flag' unless diagnostics['sandbox_stderr_truncated'] == (mode=='noisy')
             raise 'lossy UTF-8 tail missing' if mode=='noisy' && !tail.include?("kw450-tail\uFFFD")
             raise 'response omitted diagnostic text' unless response['error']['message'].include?('sandbox stderr')
-            raise 'removed log was not preserved in response' if File.exist?(diagnostics.fetch('sandbox_stderr_path'))
+            log = File.binread(diagnostics.fetch('sandbox_stderr_path'))
+            raise 'the kept log lacks its start or its end' unless log.include?('Failed to start message bus:') && (mode!='noisy' || log.include?('x'*131072))
+            raise 'the server log names no reason' unless File.binread(errors.path).include?('Failed to start message bus:')
             raise "early failure waited for the marker timeout: #{elapsed}" unless elapsed < 12
           end
         end
