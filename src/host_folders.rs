@@ -21,13 +21,23 @@
 //!   show an empty HOME, and a folder of `host_write_paths`;
 //! - an entry that is gone gets no mask, and every entry that is there gets one.
 //!
-//! What the host removes from then on ends nothing either. The kernel drops the
-//! mask of a removed entry with the entry. A removed folder can no longer be
-//! mounted by its own path, but it is still copied with the mounts around it, so
-//! bwrap binds the directory of the stage that holds the folders and not each
-//! folder. bwrap also sets its flags on each mount below a bind, by path, and
-//! ends when one is gone by then; it passes over mounts that have the flags
-//! already, and these have them.
+//! From then on until bwrap has bound them, a few milliseconds, the host may
+//! still remove something. The kernel drops the mask of a removed entry with the
+//! entry. A removed folder can still be the lower layer of an overlay. It can no
+//! longer be mounted by its own path, but it is copied with the mounts around it,
+//! so bwrap binds the directory of the stage that holds the folders of sockets,
+//! and the one of databases, and not each folder. Only a folder of
+//! `host_write_paths` and a mount below HOME with a mask in it have to be bound
+//! alone, and bwrap ends when one of them is removed in that time.
+//!
+//! bwrap also sets its flags on each mount below a bind, by path, and ends when
+//! one is gone by then. It passes over mounts that have the flags already, and
+//! these have them.
+//!
+//! The host's root is copied before the stage is mounted, and bwrap binds that
+//! copy and not `/`: the mounts of the stage would otherwise be in the session a
+//! second time, one for each folder of a HOME with mounts below it (#1094), and
+//! would show there what the session hides.
 //!
 //! The process keeps its PID when it becomes bwrap, so the session's process
 //! tree is the one it has without this step.
@@ -55,6 +65,8 @@ const SAME_AS: &str = "--same-as";
 
 /// The session's directory on which the stage is mounted.
 pub const STAGE: &str = "host-folders";
+/// Where the stage holds the host's root, without the stage in it.
+pub const ROOT: &str = "root";
 /// Where the stage holds the lower layers of overlays, by their number.
 pub const LAYERS: &str = "layers";
 /// The mounts below HOME that a session shows with a mask in them.
@@ -222,8 +234,8 @@ fn hold(invocation: &Invocation) -> anyhow::Result<()> {
         None::<&str>,
     )
     .context("detach the mounts from the host's")?;
-    // All of them before the stage is mounted, which lies in one of them where
-    // the session's files are below HOME.
+    // The root and all folders before the stage is mounted, which lies in them.
+    let root = mount_calls::detached(Path::new("/"), true).context("copy the host's root")?;
     let mut held = Vec::new();
     for folder in &invocation.folders {
         held.push((folder, take(folder)?));
@@ -236,10 +248,15 @@ fn hold(invocation: &Invocation) -> anyhow::Result<()> {
         Some("mode=0755"),
     )
     .with_context(|| format!("mount a tmpfs on {}", stage.display()))?;
-    let empty = stage.join(EMPTY);
-    for directory in [&empty, &stage.join(DATABASES), &stage.join(SOCKETS)] {
-        std::fs::create_dir(directory).with_context(|| format!("make {}", directory.display()))?;
+    for name in [EMPTY, ROOT, DATABASES, SOCKETS] {
+        let directory = stage.join(name);
+        std::fs::create_dir(&directory).with_context(|| format!("make {}", directory.display()))?;
     }
+    let empty = stage.join(EMPTY);
+    restrict(&root, true);
+    mount_calls::handle(&stage.join(ROOT))
+        .and_then(|target| mount_calls::attach(&root, &target))
+        .context("mount the copy of the host's root")?;
     for (folder, tree) in held {
         let place = stage.join(&folder.place);
         std::fs::create_dir_all(&place).with_context(|| format!("make {}", place.display()))?;

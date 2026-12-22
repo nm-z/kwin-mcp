@@ -81,8 +81,9 @@ impl Lab {
             .args(folders.iter().map(place))
             .args(["--", "sh", "-c", &wait, "sh", "bwrap"])
             .args(["--unshare-user", "--unshare-pid", "--die-with-parent"])
-            .args(["--ro-bind", "/", "/", "--tmpfs", "/run", "--tmpfs"])
-            .arg(self.twin("stage"))
+            .arg("--ro-bind")
+            .arg(self.twin("stage/root"))
+            .args(["/", "--tmpfs", "/run"])
             .args(binds.iter().map(place))
             .args(["--dev", "/dev", "--proc", "/proc", "--"])
             .args(["sh", "-c", &place(&script)])
@@ -179,7 +180,8 @@ fn starts_without_what_the_host_removed(late: bool) {
         ],
         "cd {lab}/home && cat kept && echo && echo new > kept && echo new > lock/new && ls lock \
          && cd /run/sockets && stat -c '%F, %n' * */* \
-         && echo \"in the mask and the stage: $(ls -A 1/secret)$(ls -A {stage})\"; \
+         && echo \"in the mask and the stage: $(ls -A 1/secret)$(ls -A {stage})\" \
+         && echo \"mounts of the stage: $(cut -d ' ' -f 5 /proc/self/mountinfo | grep -c {stage})\"; \
          touch 1/new 1/secret/new; exit 0",
         late,
         || {
@@ -193,11 +195,11 @@ fn starts_without_what_the_host_removed(late: bool) {
     let stderr = text(&output.stderr);
     assert!(output.status.success(), "{}: {stderr}", output.status);
     // The two folders that are gone are there and empty, the masks of the two
-    // entries that stay are there, and the stage itself is empty.
+    // entries that stay are there, and nothing of the stage itself is.
     let expected = "home/kept\nnew\n\
          directory, 0\ndirectory, 1\ndirectory, 2\n\
          character special file, 1/desktop\nregular file, 1/plain\ndirectory, 1/secret\n\
-         in the mask and the stage: \n";
+         in the mask and the stage: \nmounts of the stage: 0\n";
     assert_eq!(text(&output.stdout), expected, "{stderr}");
     assert_eq!(
         stderr.matches("Read-only file system").count(),
