@@ -29,3 +29,15 @@ programs:
 check:
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets
+
+# The cases of #1127, and nothing else.
+.PHONY: some
+some:
+	cargo test --locked --no-run --test viewer_target_e2e --test session_end_reports_e2e --message-format=json-render-diagnostics > /build/built.json
+	mkdir -p $(to)/tests $(to)/target/debug $(to)/target/tmp $(to)/source
+	jq -r 'select(.reason == "compiler-artifact" and .executable != null) | [.executable, (if .target.kind == ["test"] then "tests/" else "target/debug/" end) + .target.name] | @tsv' /build/built.json \
+		| while read -r program name; do cp "$$program" "$(to)/$$name"; done
+	git archive HEAD | tar -x -C $(to)/source
+	printf '%s\n' viewer_target_e2e::a_clipboard_write_reaches_a_desktop_that_was_started_again \
+		session_end_reports_e2e::a_server_re_executes_after_the_desktop_of_its_clipboard_ended \
+		viewer_target_e2e::a_viewer_opens_although_the_clipboard_cannot_be_filled > /build/cases

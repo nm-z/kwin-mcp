@@ -1,0 +1,105 @@
+# Runs the cases of #1127 with the program of #1101 before the change, and with the
+# change, and clippy and fmt of the change. Only for this branch.
+name: dead clipboard
+on:
+  push:
+    branches: [measure/dead-clipboard-1127]
+permissions:
+  contents: read
+concurrency:
+  group: dead-clipboard
+  cancel-in-progress: true
+jobs:
+  machine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - id: kept
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: machine
+          key: machine-${{ hashFiles('source/ci/Dockerfile', 'source/ci/guest/**') }}
+          lookup-only: true
+      - if: steps.kept.outputs.cache-hit != 'true'
+        run: make -f source/ci/Makefile machine
+
+  programs:
+    name: programs ${{ matrix.side }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        side: [before, after]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - if: matrix.side == 'before'
+        run: |
+          git -C source fetch --quiet --depth 1 origin 0aebb696e012e025b3ed0ee6dba8d559e81db490
+          git -C source checkout --quiet FETCH_HEAD -- src
+      - run: git -C source status --short
+      - id: builder
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: builder.tar.zst
+          key: builder-${{ hashFiles('source/ci/Dockerfile') }}
+      - if: steps.builder.outputs.cache-hit != 'true'
+        run: make -f source/ci/Makefile builder
+      - run: make -f source/ci/Makefile some
+      # Only the changed program knows this result.
+      - run: grep --count "cannot reach the " programs/target/debug/kwin-mcp | grep --line-regexp '${{ matrix.side == 'before' && '0' || '[1-9][0-9]*' }}'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-${{ matrix.side }}
+          path: |
+            programs.tar.zst
+            cases
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  cases:
+    name: ${{ matrix.side }} ${{ matrix.shard }}
+    needs: [machine, programs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: machine
+          key: machine-${{ hashFiles('source/ci/Dockerfile', 'source/ci/guest/**') }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: 'programs-${{ matrix.side }}'}
+      - run: make -f source/ci/Makefile disk
+      - run: make -f source/ci/Makefile run SHARD=${{ matrix.shard }} SHARDS=3
+      # A case that passed leaves its files in ran/, any other one in failed/.
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ran-${{ matrix.side }}-${{ matrix.shard }}
+          path: |
+            results-*.tsv
+            ran
+            failed
+          retention-days: 14
+          overwrite: true
+
+  check:
+    name: clippy and fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - run: make -f source/ci/Makefile builder
+      - run: make -f source/ci/Makefile check

@@ -78,3 +78,9 @@ $(mine):
 	@awk -v name='$(case)' -f source/ci/judge.awk $@/result $@/log > $@/line
 	@cat $@/line | tee -a results-$(SHARD).tsv
 	@grep -q '^ok' $@/line || { mkdir -p $(patsubst ran%,failed%,$(@D)); mv $@ $(patsubst ran%,failed%,$@); }
+
+.PHONY: some
+some:
+	$(IN_BUILDER) some
+	tar -c -C programs . | zstd -q -T0 -3 -o programs.tar.zst
+	ls -la programs.tar.zst
