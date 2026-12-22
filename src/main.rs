@@ -38612,6 +38612,7 @@ mod ui_match_context_tests {
             ..chrome_window("menu", "", false)
         };
         let submenu = WindowSnapshot {
+            id: "submenu".to_owned(),
             transient_for: Some("menu".to_owned()),
             x: 1181.0,
             y: 281.0,
