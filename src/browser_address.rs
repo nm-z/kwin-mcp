@@ -29,8 +29,8 @@ pub const ADDRESS_BAR_CLASS: &str = "OmniboxViewViews";
 const ERROR_PAGE_SCHEME: &str = "chrome-error:";
 /// How long the browser may leave one question unanswered, whatever it is about. The
 /// search for the address bar asks about 200 and has no limit of its own: a slow browser
-/// answers each, in a session with 15 % of a processor within 0.6 s, and a limit on the
-/// whole search gave it up while it was answering (#1109). When the browser ends, so
+/// answers each, in a session with 15 % of a processor within a second, and a limit on
+/// the whole search gave it up while it was answering (#1109). When the browser ends, so
 /// does the wait, as the bus then answers for it.
 const UI_ANSWER_LIMIT: Duration = Duration::from_secs(10);
 const UI_SURVEY_NODES: usize = 4000;
