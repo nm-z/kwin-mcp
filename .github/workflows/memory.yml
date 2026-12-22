@@ -1,0 +1,92 @@
+# Builds the commit once and runs clippy, fmt, the unit tests and every desktop case, each
+# case in a virtual machine of its own. source/ci/Makefile says how.
+name: memory cases
+on:
+  push:
+    branches: [measure/memory-1066]
+permissions:
+  contents: read
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  machine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - id: kept
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: machine
+          key: machine-${{ hashFiles('source/ci/Dockerfile', 'source/ci/guest/**') }}
+          lookup-only: true
+      - if: steps.kept.outputs.cache-hit != 'true'
+        run: make -f source/ci/Makefile machine
+
+  programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - id: builder
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: builder.tar.zst
+          key: builder-${{ hashFiles('source/ci/Dockerfile') }}
+      - if: steps.builder.outputs.cache-hit != 'true'
+        run: make -f source/ci/Makefile builder
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo
+            target
+          key: programs-${{ hashFiles('source/Cargo.lock', 'source/ci/Dockerfile', 'source/ci/build.mk') }}
+      - run: make -f source/ci/Makefile programs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: |
+            programs.tar.zst
+            cases
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  cases:
+    name: cases ${{ matrix.shard }}
+    needs: [machine, programs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: machine
+          key: machine-${{ hashFiles('source/ci/Dockerfile', 'source/ci/guest/**') }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs}
+      - run: make -f source/ci/Makefile disk
+      - run: make -f source/ci/Makefile --keep-going run SHARD=1 SHARDS=1 CASES=memory_pressure
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-${{ matrix.shard }}
+          path: |
+            results-*.tsv
+            failed
+            ran/**/log
+            ran/**/console
+            ran/**/evidence
+            ran/**/journal
+          retention-days: 14
+          overwrite: true
+
