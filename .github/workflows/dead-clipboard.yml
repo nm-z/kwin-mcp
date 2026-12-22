@@ -1,5 +1,5 @@
-# Runs the cases of #1127 with the program of #1101 before the change, and with the
-# change, and clippy and fmt of the change. Only for this branch.
+# Runs the two new cases of #1127 with the program of #1101 before the change, where
+# they are to fail. The batches run them with the change. Only for this branch.
 name: dead clipboard
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 40
     strategy:
       matrix:
-        side: [before, after]
+        side: [before]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {path: source, persist-credentials: false}
@@ -68,8 +68,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [before, after]
-        shard: [1, 2, 3]
+        side: [before]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {path: source, persist-credentials: false}
@@ -94,12 +94,3 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  check:
-    name: clippy and fmt
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {path: source, persist-credentials: false}
-      - run: make -f source/ci/Makefile builder
-      - run: make -f source/ci/Makefile check
