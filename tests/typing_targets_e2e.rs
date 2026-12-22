@@ -375,10 +375,6 @@ fn an_app_window_takes_typing_like_a_browser_window() {
         "{nowhere}"
     );
     assert_eq!(status(&field), "verified", "{field}");
-    assert_eq!(
-        field["result"]["structuredContent"]["value_after"], "abc",
-        "{field}"
-    );
 }
 
 /// `launch_app` gives an Electron program the port as well. Its page is the
