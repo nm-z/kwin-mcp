@@ -81,7 +81,7 @@ class GeminiInputDeliveryProbe
         clientInfo: { name: 'gemini-input-delivery-e2e', version: '1' })
     @input.puts(JSON.generate(jsonrpc: '2.0', method: 'notifications/initialized'))
     @input.flush
-    start = success(call('session_start', width: 1280, height: 900,
+    start = success(call('session_start', width: 1280, height: 900, host_browser_profile: true,
                          memory_high: 2, memory_max: 4, memory_swap_max: 2))
     @session_id = start.fetch('session_id')
     success(call('launch_app', command: 'google-chrome --no-first-run --no-default-browser-check --new-window https://gemini.google.com/app'))

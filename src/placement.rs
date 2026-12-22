@@ -35,8 +35,9 @@ const PLACE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Exit status of the command when no machine has room.
 const NO_ROOM: i32 = 3;
 /// `session_start` arguments that name something only this machine has: a file
-/// or directory of it, its user's stored secrets, a key plugged into it.
+/// or directory of it, its user's sign-ins and stored secrets, a key plugged into it.
 const NEEDS_THIS_MACHINE: &[&str] = &[
+    "host_browser_profile",
     "host_secrets",
     "host_write_paths",
     "writable_paths",
@@ -305,6 +306,10 @@ mod tests {
         assert_eq!(
             needs(serde_json::json!({"host_secrets": false, "security_keys": []})),
             None
+        );
+        assert_eq!(
+            needs(serde_json::json!({"host_browser_profile": true})),
+            Some("host_browser_profile")
         );
         assert_eq!(
             needs(serde_json::json!({"host_secrets": true})),

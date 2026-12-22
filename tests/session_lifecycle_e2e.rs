@@ -461,6 +461,19 @@ fn initialize(client: &mut RpcClient) {
     client.notify("notifications/initialized", json!({}));
 }
 
+/// Takes a screenshot and waits as long as an agent needs to look at it:
+/// viewer_open opens a new viewer only then (#1063). The whole screen, since a
+/// session without a window has no other.
+fn look(client: &mut RpcClient, mut arguments: Value) {
+    arguments["full"] = json!(true);
+    let shot = call_tool(client, LOOK_REQUEST, "screenshot", arguments);
+    assert!(shot["error"].is_null(), "{shot}");
+    thread::sleep(Duration::from_millis(1200));
+}
+
+/// Apart from the request numbers the tests count themselves.
+const LOOK_REQUEST: u64 = 1_063_000;
+
 fn call_tool(client: &mut RpcClient, id: u64, name: &str, arguments: Value) -> Value {
     let selected = arguments["session_id"].as_str().map(str::to_owned);
     client.send(
@@ -2095,6 +2108,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
         .as_str()
         .expect("session id");
     let session_dir = workdir(&started);
+    look(&mut client, json!({"session_id":session_id}));
     let opened = call_tool(
         &mut client,
         3,
@@ -2914,6 +2928,7 @@ fn viewer_opens_on_demand_and_closes_without_stopping_session() {
         !captured["result"]["isError"].as_bool().unwrap_or(false),
         "session screenshot before viewer_open failed: {captured}"
     );
+    thread::sleep(Duration::from_millis(1200));
     let opened = call_tool(&mut client, 5, "viewer_open", json!({}));
     let viewer = &opened["result"]["structuredContent"]["viewer"];
     let log_path = opened["result"]["structuredContent"]["viewer"]["log"]
@@ -2985,6 +3000,7 @@ fn viewer_opens_on_demand_and_closes_without_stopping_session() {
         "host window close left the viewer window visible"
     );
 
+    look(&mut client, json!({}));
     let reopened = call_tool(&mut client, 7, "viewer_open", json!({}));
     assert_eq!(
         reopened["result"]["structuredContent"]["status"],
@@ -3060,6 +3076,7 @@ fn viewer_opens_on_demand_and_closes_without_stopping_session() {
     let content = &started["result"]["structuredContent"];
     assert_eq!(content["status"], json!("started"), "{started}");
     assert_eq!(content["viewer"]["state"], json!("closed"), "{started}");
+    look(&mut client, json!({}));
     let opened = call_tool(&mut client, 3, "viewer_open", json!({}));
     let content = &opened["result"]["structuredContent"];
     assert_eq!(content["status"], json!("unavailable"), "{opened}");
@@ -3356,7 +3373,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let first_workdir = workdir(&started);
     let created = client.home.join(".config/google-chrome/Default/Cookies");
@@ -3440,7 +3457,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         5,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let second_workdir = workdir(&started);
     let exported = client.home.join("merged-cookies.sqlite");
@@ -3511,7 +3528,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         8,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let third_workdir = workdir(&started);
     let migrate_schema = "ALTER TABLE cookies ADD COLUMN source_scheme INTEGER NOT NULL DEFAULT 0; UPDATE cookies SET source_scheme=1;";
@@ -3561,7 +3578,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         11,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let startup_cookie_errors = started["result"]["structuredContent"]["cookie_errors"]
         .as_array()
@@ -3592,7 +3609,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         13,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let fifth_workdir = workdir(&started);
     let refreshed = client.home.join("refreshed-host-cookie.sqlite");
@@ -3630,7 +3647,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         16,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let sixth_workdir = workdir(&started);
     let cookie_state = client.home.join(".local/state/kwin-mcp/browser-cookies");
@@ -3730,7 +3747,7 @@ fn browser_cookies_snapshot_concurrent_wal_commits_and_checkpoints() {
             &mut client,
             10 + cycle * 10,
             "session_start",
-            json!({"width":800,"height":600}),
+            json!({"width":800,"height":600,"host_browser_profile":true}),
         );
         let session_workdir = workdir(&started);
         let exported = client.home.join(format!("wal-snapshot-{cycle}.sqlite"));
@@ -3791,7 +3808,7 @@ fn browser_cookies_snapshot_concurrent_wal_commits_and_checkpoints() {
         &mut client,
         60,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let session_workdir = workdir(&started);
     call_tool(&mut client, 61, "session_stop", json!({}));
@@ -3845,14 +3862,14 @@ fn browser_cookie_deletion_survives_stale_sessions_and_expiry_is_pruned() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let a_id = session_handle(&a);
     let b = call_tool(
         &mut client,
         3,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let b_id = session_handle(&b);
     let quoted_database = shlex::try_quote(&database.display().to_string())
@@ -3929,7 +3946,7 @@ fn browser_cookie_deletion_survives_stale_sessions_and_expiry_is_pruned() {
         &mut client,
         9,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let c_id = session_handle(&c);
     let exported = client.home.join("after-deletion.sqlite");
@@ -3981,7 +3998,7 @@ fn browser_cookie_deletion_survives_stale_sessions_and_expiry_is_pruned() {
         &mut client,
         13,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let d_id = session_handle(&d);
     let recreated_copy = client.home.join("recreated-cookie.sqlite");
@@ -4113,7 +4130,7 @@ fn session_reads_host_live_sqlite_through_read_only_mounts() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let workdir = workdir(&started);
     let report = workdir.join("sqlite-check.txt");
@@ -5252,11 +5269,11 @@ fn session_kwallet_is_session_local_and_never_opens_host_handles() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     assert_eq!(
         started["result"]["structuredContent"]["wallet"]["mode"],
-        json!("session-local copy"),
+        json!("browser keys only"),
         "{started}"
     );
     let workdir = workdir(&started);
@@ -7075,6 +7092,7 @@ fn live_session_tools_are_forwarded_to_the_owner_process() {
             .is_some_and(|windows| windows.iter().any(|window| window["id"] == window_id)),
         "{windows}"
     );
+    look(&mut caller, json!({"session_id":session_id}));
     let opened = call_tool(
         &mut caller,
         4,
@@ -9849,6 +9867,7 @@ fn viewer_displays_current_pixels_after_a_second_fresh_session() {
             thread::sleep(FRAME_POLL_INTERVAL);
         }
 
+        thread::sleep(Duration::from_millis(1200));
         let open_request = request;
         request += 1;
         client.send(
@@ -10032,6 +10051,7 @@ fn viewer_titles_identify_sessions_and_update_reasons_in_private_desktop() {
         );
     }
     let reason = "tick \"I am human\", then Continue shopping";
+    look(&mut client, json!({"session_id":a_id}));
     let first = call_tool(
         &mut client,
         6,
@@ -10042,6 +10062,7 @@ fn viewer_titles_identify_sessions_and_update_reasons_in_private_desktop() {
         first["result"]["structuredContent"]["viewer"]["state"], "unavailable",
         "{first}"
     );
+    look(&mut client, json!({"session_id":b_id}));
     let second = call_tool(&mut client, 7, "viewer_open", json!({"session_id":b_id}));
     assert_ne!(
         second["result"]["structuredContent"]["viewer"]["state"], "unavailable",
@@ -10227,6 +10248,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+    look(&mut client, json!({"session_id":session}));
     let policy = child_named_process(client.child.id(), "wireplumber");
     let resume = ResumeProcess(nix::unistd::Pid::from_raw(policy));
     nix::sys::signal::kill(resume.0, nix::sys::signal::Signal::SIGSTOP)
@@ -10333,6 +10355,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
             .contains(stage)
     );
     drop(resume);
+    look(&mut client, json!({"session_id":session}));
     let ready = call_tool(
         &mut client,
         5,
@@ -10520,6 +10543,7 @@ fn clipboard_tools_separate_desktops_and_keep_generated_values_out_of_responses(
         "launch_app",
         json!({"session_id":id,"command":format!("kdialog --title 'Viewer clipboard' --inputbox 'Paste through viewer' > {}/viewer.txt",dir.display())}),
     );
+    look(&mut client, json!({"session_id":id}));
     let viewer = run(
         &mut client,
         "viewer_open",
@@ -11038,6 +11062,7 @@ fn viewer_reuses_and_reopens_after_presenting_a_frame() {
             thread::sleep(POLL_INTERVAL);
         }
 
+        thread::sleep(Duration::from_millis(1200));
         let opened = tool(
             &mut client,
             &mut request,

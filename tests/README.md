@@ -19,12 +19,33 @@ page read returns no password value, cookie, storage or script text; without
 CDP it checks the AT-SPI targets and the `cdp_unavailable` refusal; the third
 case types over the name in Chrome's save dialog with `replace=true`.
 
+`tests/host_browser_profile_e2e.rs` checks both kinds of session (#1070) on a
+made-up host profile in a private HOME: Chrome visits a local page there that sets
+a cookie and a Local Storage key, and marker files stand in for other browsers.
+The default session must find neither, keep nothing for the next one and leave the
+host files byte-identical; a session with `host_browser_profile` must open the page
+signed in. A third case needs no desktop and reads the texts a client gets. Run it
+the same way.
+
 `remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
 gives a server a list of three machines (itself, a listener on loopback, and a
 port nobody listens on) and a script in place of the ranking command. It checks
 where each session runs, what `placement` says, that every place taken is given
 back, that nothing starts when no machine has room, and that a server without the
 list never runs the command.
+
+`tests/paste_verification_e2e.rs` pastes into Chrome.
+`a_paste_of_any_size_arrives_whole_and_is_verified_without_a_wait` pastes 100,
+10,000 and 100,000 characters of numbered lines at once into a textarea, a
+rich-text box and an editor that makes a paragraph of each line, and the page says
+whether it holds every line in order. With `verify: false` the call returns
+without reading the field.
+`a_paste_into_a_long_rich_text_box_is_verified_without_a_wait`
+fills an editor with 1,000 paragraphs (about 42,000 characters): pieces of 3,000
+characters are verified, and one check asks the application at most three times per
+paragraph. In an editor with 21,000
+paragraphs the result is unverified and says why, after one read at most. The
+counts come from the server's log; the times are printed and are no condition. `KWIN_MCP_E2E_SERVER` runs it against another server.
 
 `remote_session_e2e::a_listener_on_a_network_follows_the_address_of_its_machine`
 starts `--listen 10.78.0.0/24` in a network namespace of its own, without an
@@ -47,6 +68,25 @@ Edge case runs when `microsoft-edge-stable` is on PATH or `KWIN_MCP_E2E_EDGE`
 names an Edge launcher (an unpacked `.deb`'s `opt/microsoft/msedge/microsoft-edge`
 on a path a session sees, such as under `/var/tmp`), and reports itself skipped
 otherwise.
+
+`tests/caption_titles_e2e.rs` opens made-up PDFs and pages from 127.0.0.1 whose
+titles hold characters that KWin's caption lacks (#1068) or are longer than the
+caption (#1072), in a Wayland and in an X11 Chrome window, and checks that
+`browser_eval`, `browser_read` and the address bar route of `browser_navigate`
+reach the showing tab, and that two windows with one caption are refused. It is
+run the same way.
+
+`tests/kwin_discovery_e2e.rs` covers `session_start` between KWin's ready
+Wayland socket and its input interface (#1067). A stand-in `kwin_wayland` ends,
+does not finish starting, does not answer, answers slowly or lacks its input
+plugin there, and the installed KWin is stopped or killed at its socket. For a
+hung graphics card the stand-in waits in the kernel's graphics code on the real
+render nodes, for work that is never submitted: on one of two, where the
+installed KWin then starts on the other, and on all of them. The installed KWin
+also runs without a renderer, as it does where no render device is usable. A card
+that is really lost is not covered: its wait may ignore SIGKILL, and the test of
+the check for it reads a made-up sysfs tree. Run it with
+`cargo test --test kwin_discovery_e2e -- --ignored`.
 
 `ruby tests/native_paste_e2e.rb /path/to/kwin-mcp /absolute/evidence` exercises
 native Ctrl+V and Shift+Insert through a fresh stdio/KWin/Chrome session. It checks
@@ -223,9 +263,10 @@ fails against a server built before its fix (`KWIN_MCP_E2E_SERVER`):
   secret-tool.
 - `only_the_browser_key_is_copied`: KWallet's own services, gnome-keyring and
   Chrome run on a private bus with a private HOME and hold made-up values. After
-  that Chrome signed in to a local site, a session is given the browser's storage
+  that Chrome signed in to a local site, a session on empty profiles is given
+  nothing. One with `host_browser_profile: true` is given the browser's storage
   key and no other item or file of the wallet and the keyring, and its Chrome is
-  signed in to the site. A session started with `host_secrets: true` gets the
+  signed in to the site. One with `host_secrets: true` as well gets the
   items. `only_the_browser_key_is_copied_without_kwalletd` reads the wallet from
   `ksecretd`. A failure names the kind of item, not its value. Needs Xvfb,
   kwalletd6, ksecretd, gnome-keyring-daemon and secret-tool.

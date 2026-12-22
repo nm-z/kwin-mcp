@@ -68,6 +68,8 @@ Dir.mktmpdir('kmvup-',FixturePaths.root) do |root|
     started=inner.ok(inner.call('session_start',width:640,height:480))
     id=started.fetch('session_id');workdir=started.fetch('workdir')
     inner.ok(inner.call('launch_app',session_id:id,command:'kdialog --title viewer-upgrade-field --inputbox Input > "$HOME/field.txt"'))
+    # A new viewer opens only for an agent that has looked at a screenshot (#1063).
+    inner.ok(inner.call('screenshot',session_id:id));sleep 1.2
     viewer=inner.ok(inner.call('viewer_open',session_id:id,reason:'Inspect the owned input field')).fetch('viewer')
     raise viewer.inspect unless viewer['state']=='ready'
     paused=Integer(viewer.fetch('pid'));Process.kill('STOP',paused)
@@ -89,6 +91,7 @@ Dir.mktmpdir('kmvup-',FixturePaths.root) do |root|
     end
     capture=inner.ok(inner.call('screenshot',session_id:id))
     FileUtils.cp(capture.fetch('path'),File.join(proof,'after-admission.png'))
+    sleep 1.2
     reopened=inner.ok(inner.call('viewer_open',session_id:id,reason:'Inspect refreshed viewer')).fetch('viewer')
     raise reopened.inspect unless reopened['state']=='ready' && reopened.fetch('pid')!=paused
     raise 'stale viewer not reaped' if File.exist?("/proc/#{paused}")

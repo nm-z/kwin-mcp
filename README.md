@@ -6,9 +6,9 @@ MCP server for KWin Wayland GUI automation. Single-binary Rust using `rmcp` + `r
 
 | Tool | Description |
 |---|---|
-| `session_start` | Start an isolated KDE Wayland session without opening a host viewer. Must be called first. Returns `host_shared_dir`, the one `/tmp` directory shared with the host. |
+| `session_start` | Start an isolated KDE Wayland session without opening a host viewer. Must be called first. Browsers start on empty profiles; `host_browser_profile: true` gives them copies of the host's (see [Browser profiles](#browser-profiles)). Returns `host_shared_dir`, the one `/tmp` directory shared with the host. |
 | `session_stop` | Tear down the session and all container processes. |
-| `viewer_open` | Open the live host viewer for the current session (reports ready, starting, or unavailable with the reason). |
+| `viewer_open` | Open the live host viewer for the current session, after a screenshot the agent has looked at (reports ready, starting, not_opened, or unavailable with the reason). |
 | `viewer_close` | Close the host viewer without stopping the isolated session. |
 | `screenshot` | Capture the active window as PNG. |
 | `window_list` | List all isolated-session windows, including hidden prompts and modal relationships. `showing_desktop: true` (with `hidden: true` on each window) means KDE show desktop (`super+d`) hides them without minimizing them; `screenshot` and `keyboard_type` warn about the same state. |
@@ -161,9 +161,9 @@ google-chrome-stable --profile-directory="Profile 2" https://example.com/
 google-chrome-stable --user-data-dir="$HOME/.cache/kwin-mcp/cdp-profile" https://example.com/
 ```
 
-The first two run on the session's copy of your signed-in Chrome profile (the `launch_app` description lists its profile directories), the third on a profile of its own. With two or more profiles Chrome can open its profile picker in place of the address, a window that shows no page, so `browser_navigate` and `browser_read` found no tab (#976). The browser wrapper therefore adds `--profile-directory` when the command names neither it nor `--user-data-dir`: the profile Local State names as `profile.last_used`, else the one active last, read when the session starts. The same goes for Chromium, Brave, Edge and Vivaldi. When the active window's caption is a browser's name alone, the errors of those tools say it is likely the picker. Browsing with those sign-ins is what the copy is for, and the server instructions and the `launch_app` description say so in one sentence each: an agent that read only cautions about cookies took the profile for off limits (#962). The session's cookies and site storage carry to the next session through kwin-mcp's state, and the host profile is never written (see Browser cookie continuity and Browser page storage continuity). The session assigns the CDP port. Do not pass `--remote-debugging-port`; if supplied, `launch_app` replaces it with the session port. A successful connection returns `cdp_port` in the structured result, and that port is forwarded to the host on `127.0.0.1`. For a session started with `host`, `cdp_port` is a port of the caller's own `127.0.0.1` too (#961): the caller's server listens there, the same number as on the session's machine when it is free, and carries each connection over a WebSocket of its own to the listener (path `/cdp`, the shared secret, the port in a header), which joins it to that port of its loopback; `cdp_forwarded_from` names the host and its port. The listener joins a peer only to the CDP port of one of its live sessions, never to another service on its loopback. The forward ends with the session and is kept, on the same port, when the caller's server re-executes itself; `browser_navigate`, `browser_read` and `browser_eval` do not need it, since the listener reaches its own port.
+The first two run on the browser's default data directory, which is empty unless the session was started with `host_browser_profile: true` (see [Browser profiles](#browser-profiles)); then it is a copy of the host's Chrome profiles, whose directories `session_start` lists as `chrome_profiles`. The third runs on a profile of its own. With two or more profiles Chrome can open its profile picker in place of the address, a window that shows no page, so `browser_navigate` and `browser_read` found no tab (#976). The browser wrapper therefore adds `--profile-directory` when the command names neither it nor `--user-data-dir`: the profile Local State names as `profile.last_used`, else the one active last, read when the session starts. The same goes for Chromium, Brave, Edge and Vivaldi. When the active window's caption is a browser's name alone, the errors of those tools say it is likely the picker. Browsing with the copy's sign-ins is what it is for, and the server instructions and the descriptions of `session_start` and `launch_app` say so: an agent that read only cautions about cookies took the profile for off limits (#962). Such a session's cookies and site storage carry to the next one through kwin-mcp's state, and the host profile is never written (see Browser cookie continuity and Browser page storage continuity). The session assigns the CDP port. Do not pass `--remote-debugging-port`; if supplied, `launch_app` replaces it with the session port. A successful connection returns `cdp_port` in the structured result, and that port is forwarded to the host on `127.0.0.1`. For a session started with `host`, `cdp_port` is a port of the caller's own `127.0.0.1` too (#961): the caller's server listens there, the same number as on the session's machine when it is free, and carries each connection over a WebSocket of its own to the listener (path `/cdp`, the shared secret, the port in a header), which joins it to that port of its loopback; `cdp_forwarded_from` names the host and its port. The listener joins a peer only to the CDP port of one of its live sessions, never to another service on its loopback. The forward ends with the session and is kept, on the same port, when the caller's server re-executes itself; `browser_navigate`, `browser_read` and `browser_eval` do not need it, since the listener reaches its own port.
 
-The port is forwarded to the host's `127.0.0.1` without authentication, so any program running as you can drive that browser, its signed-in profile included; pass `cdp: false` to `launch_app` to start a browser without a port (`browser_navigate` then goes through the address bar).
+The port is forwarded to the host's `127.0.0.1` without authentication, so any program running as you can drive that browser, a copied profile's sign-ins included; pass `cdp: false` to `launch_app` to start a browser without a port (`browser_navigate` then goes through the address bar).
 
 Chrome 136 and later, and Edge, [ignore remote-debugging switches for the default data directory](https://developer.chrome.com/blog/remote-debugging-port). They decide what is the default by comparing the directory they run on, resolved, with the path they derive from `CHROME_CONFIG_HOME`, as text. So for `google-chrome`, `google-chrome-stable`, `microsoft-edge`, `microsoft-edge-stable` and `msedge` started without `--user-data-dir`, the wrapper sets `CHROME_CONFIG_HOME` for that browser process alone to a directory in the session workdir (`browser-config/…`) whose `google-chrome` or `microsoft-edge` entry is a symlink to the real data directory, and passes the real path as `--user-data-dir`. The browser runs on the same directory as before, with the same lock, cookies, extensions and profiles. Nothing is copied, the session's other programs do not see the variable, and a browser that Chrome itself starts inherits it and reaches the real directories through the same symlinks. The real directory is `${CHROME_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}}/<name>`, resolved; a `--user-data-dir` in a distribution launcher's flags file (Arch's `~/.config/chrome-flags.conf`) is followed instead of doubled. Chromium, Brave and Vivaldi open the port on their default directory by themselves and are started as before, as is a program named `chrome`.
 
@@ -183,7 +183,7 @@ KWin's own menus have no accessibility tree, but each menu and submenu is a `pop
 
 A successful `org.kde.kwin.Script.run` response does not verify the resulting window geometry. Check `window_list` or screenshot metadata before reporting a resize as successful.
 
-`session_start` leaves the host viewer closed. Work without a viewer unless the user must act on the session (for example, Duo, OTP, CAPTCHA, or approval) or asks to watch. Before asking for information, put the relevant form or empty entry on screen, then call `viewer_open` with a short `reason` explaining what the user should do. Never assume the viewer is already open. You can keep your turn open and poll screenshots for completion instead of requiring a chat confirmation. Continue when the screen shows that the step is complete. Viewer input is forwarded immediately. If it arrives during an agent mouse or keyboard operation, the remaining agent operation is cancelled and reports `retry_safe: false` because partial input may already have arrived; inspect the target before retrying. Agent mouse and keyboard calls return a retry-safe error for one second after the latest viewer input; retry after one second without viewer input. The viewer may remain open while agent input resumes, and the user can close it directly. Use `viewer_close` when the user asks. If a Duo push expires, tell the user in one line and leave the page on the resend option so they can retry; continue when the page advances. `session_start` reports the viewer as `closed`; `viewer_open` reports `ready` after the host renderer successfully submits the first PipeWire frame for presentation, or `unavailable` with a reason (for example, no active host Wayland session when serving over SSH). This reports renderer submission, not compositor acknowledgement. The old `--no-viewer` argument remains accepted for existing server commands.
+`session_start` leaves the host viewer closed. Work without a viewer unless the user must act on the session (for example, Duo, OTP, CAPTCHA, or approval) or asks to watch. Before asking for information, put the relevant form or empty entry on screen, take a screenshot and look at it, then call `viewer_open` with a short `reason` explaining what the user should do. A new viewer opens only when the last call to the session was a successful `screenshot` whose result was sent at least one second before `viewer_open` arrived; a call sent together with the screenshot was written before its image could be read. Otherwise the result is `not_opened` with `retry_safe: true` and the reason, and no window opens. A refused call does not count as the last one, so it can be repeated after looking at the image. A viewer that is already open stays open. Never assume the viewer is already open. You can keep your turn open and poll screenshots for completion instead of requiring a chat confirmation. Continue when the screen shows that the step is complete. Viewer input is forwarded immediately. If it arrives during an agent mouse or keyboard operation, the remaining agent operation is cancelled and reports `retry_safe: false` because partial input may already have arrived; inspect the target before retrying. Agent mouse and keyboard calls return a retry-safe error for one second after the latest viewer input; retry after one second without viewer input. The viewer may remain open while agent input resumes, and the user can close it directly. Use `viewer_close` when the user asks. If a Duo push expires, tell the user in one line and leave the page on the resend option so they can retry; continue when the page advances. `session_start` reports the viewer as `closed`; `viewer_open` reports `ready` after the host renderer successfully submits the first PipeWire frame for presentation, or `unavailable` with a reason (for example, no active host Wayland session when serving over SSH). This reports renderer submission, not compositor acknowledgement. The old `--no-viewer` argument remains accepted for existing server commands.
 
 **Starting kwin-mcp from a sandboxed client.** A client that runs inside its own sandbox (for example a Codex worker under `bwrap`) starts the server with `NoNewPrivs=1`, as does anything that client starts in turn (a mux, its shims, a test runner). `session_start` works there: the server starts the session's namespaces in an order that needs no privilege from `exec` (see `src/netns_holder.rs`), inside the client's sandbox, with the same scope, limits and teardown. The session is built on what that sandbox sees, not on the host outside it. `session_start` still fails with `setting up uid map: Operation not permitted` or `cannot create the session's user and network namespaces` when the client's sandbox forbids nested user namespaces altogether (`bwrap --disable-userns`, a seccomp filter, `user.max_user_namespaces=0`); the error reports the settings it saw. Start the server outside such a sandbox: set the client's server command to `systemd-run --user --quiet --wait --pipe --collect /path/to/kwin-mcp --width 1920 --height 1080 …` (`--pipe` keeps the stdio transport; the unit runs from the user manager).
 
@@ -219,7 +219,9 @@ Without `host`, or with `host: "local"`, the session runs on this machine.
 
 **Shared secret.** Both sides read `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/remote-secret`: one line of printable ASCII, in a regular file owned by the user with mode 0600. Copy the same file to every machine. The listener refuses to start when the file is missing, empty, or readable by group or others; it accepts only peers whose WebSocket handshake presents the secret (`Authorization: Bearer`, compared in constant time) and answers others with 401. The secret is never logged. The connection is plain `ws://`, so the secret and all session traffic cross the network unencrypted: bind a LAN address and do not expose the port beyond a trusted network.
 
-**Host needs.** A machine that hosts sessions needs `kwin`, `passt` and `bubblewrap`, read/write access to `/dev/uinput` for the listener's user, and a DRM device under `/dev/dri`. On a compute-only GPU host with no DRM driver loaded (NVIDIA without `nvidia-drm`), KWin composites with QPainter and screen capture is cancelled; `session_start` then returns `graphics_warning`. Load the software device instead: `echo vgem | sudo tee /etc/modules-load.d/vgem.conf`, a udev rule `SUBSYSTEM=="drm", DRIVERS=="vgem", MODE="0666"`, then `sudo modprobe vgem`.
+**Host needs.** A machine that hosts sessions needs `kwin`, `passt` and `bubblewrap`, read/write access to `/dev/uinput` for the listener's user, and a DRM device under `/dev/dri`. On a compute-only GPU host with no DRM driver loaded (NVIDIA without `nvidia-drm`), KWin before 6.8 composites with QPainter and screen capture is cancelled; `session_start` then returns `graphics_warning`. KWin 6.8 does not draw there at all, and `session_start` fails. Load the software device: `echo vgem | sudo tee /etc/modules-load.d/vgem.conf`, a udev rule `SUBSYSTEM=="drm", DRIVERS=="vgem", MODE="0666"`, then `sudo modprobe vgem`.
+
+**A lost graphics card.** A card that dropped off the PCI bus keeps its device nodes, and KWin hangs in the driver when it opens them. `session_start` hides such a card from the session. When KWin stays in one wait of the graphics driver for 15 seconds, or runs but does not draw, the start ends and names the card. If another render device is left (a second card, or the software device `vgem` when it is loaded), the start is made once more on it, within the caller's `startup_timeout_seconds`: the result then has `graphics_retry` with the cause, `graphics_warning` names the hidden card, and later sessions of this server skip it too. If none is left, the error says so. From 6.8 on KWin's virtual desktop needs a render device: without one KWin runs and answers, but crashes when the first program opens a window, so `session_start` does not report such a desktop as started.
 
 **Lifetime.** The listener keeps no session alive by itself. A session it starts belongs to the connection that asked for it: `session_stop` and `--ttl` end it as they do locally, and when that WebSocket drops — the local server's MCP client closed, the local server exited or was killed, or the machine vanished (TCP keepalive notices within about 25 seconds) — the listener stops every session that connection started, as a stdio server does when its client exits. The local server closes its remote connections when its own client closes, even with `--keep-sessions`. An in-place reload of the local server (it re-executes itself when its binary changes, which every install causes) keeps them: once no request to the listener is under way and the control socket stands between two WebSocket messages, the new process image inherits the socket's descriptor and continues on the same TCP connection without a new handshake, so the listener sees no disconnect, the session IDs keep working, `session_list` still shows the sessions with their `host`, and an open viewer window, with its own frame socket, runs on. The listener has no part in this and no grace period. The connections close with the old image as before, and the local server's log says why, when a connection is not between two messages within 2 seconds, when a request to a listener has not returned after 30 seconds, or when the new binary is a build without this handover (an older one installed over a newer one). The descriptor becomes inheritable only in the exec call itself, so no process the server starts ever holds the connection, and a server that exits or is killed hands nothing over. After a drop, calls with the old ID report `remote_connection_lost`, `session_list` shows `connection_lost`, and `session_stop` clears the handle. The next `session_start` with that `host` dials the listener again, also when the drop was the listener's own restart, and a start whose connection ends before the listener answers goes once more on a new connection; the sessions of the ended connection stay `connection_lost` (#960). A peer reaches only the sessions its own connection started; `session_attach` and forwarding to other processes are unavailable over the socket.
 
@@ -368,7 +370,7 @@ not the viewer's host-clipboard paste path.
 
 ## KWallet safety
 
-A session never talks to the host wallet or Secret Service. `session_start` copies the browsers' own storage keys (the `Safe Storage` entries of Chrome, Chromium and Brave; Edge uses Chromium's and Vivaldi Chrome's) from the host KWallet, read-only, because the cookies and saved logins of the copied browser profiles are encrypted with them. No other entry is read ([#1071](https://github.com/nm-z/kwin-mcp/issues/1071)). The session's apps then use a session-local `org.kde.kwalletd6` served from memory; their writes stay in the session and end with it. The result reports `wallet` with `mode` `browser keys only`.
+A session never talks to the host wallet or Secret Service. By default its wallet and its keyring start empty, and `session_start` does not contact the host's services either (`wallet.mode` is `empty`). With `host_browser_profile: true`, `session_start` copies the browsers' own storage keys (the `Safe Storage` entries of Chrome, Chromium and Brave; Edge uses Chromium's and Vivaldi Chrome's) from the host KWallet, read-only, because the cookies and saved logins of the copied browser profiles are encrypted with them. No other entry is read ([#1071](https://github.com/nm-z/kwin-mcp/issues/1071)). The session's apps then use a session-local `org.kde.kwalletd6` served from memory; their writes stay in the session and end with it. The result reports `wallet` with `mode` `browser keys only`.
 
 `session_start` with `host_secrets: true` copies every entry of the wallet and every item of the unlocked keyring collections, for all programs of that session. Use it only for a program that needs a sign-in stored there. The directories `keyrings` and `kwalletd` of the user's data directory, where gnome-keyring and KWallet keep their files, are empty in every session.
 
@@ -789,8 +791,10 @@ the failed session's workdir.
 1. bwrap starts, dbus-daemon creates session bus
 2. Host `proxy_conn` claims `org.kde.KWin`, registers InputDevice objects
 3. Container starts KWin (gets unique name `:1.N`, not the well-known name)
-4. Host discovers KWin's unique name by probing for EIS interface
+4. Host discovers KWin's unique name by asking every connection for the EIS interface
 5. Host `kwin_conn` connects to KWin via unique name for EIS/screenshots/scripting
+
+KWin creates its Wayland socket before it opens the GPU and loads its plugins, so step 4 is where a KWin that dies or blocks in between shows. `session_start` then names the cause: KWin has ended (at once, with its exit status or signal), hangs in the graphics driver, does not draw, has not finished starting, does not answer, or has started without its input interface. The last three come when the time is up, with KWin's process state and kernel wait and what it answered on the session bus. The wait is 30 seconds, or longer when `startup_timeout_seconds` is larger.
 
 This lets KCMs (like Mouse settings) see our virtual devices under `org.kde.KWin`, while the MCP server talks to the real KWin compositor via its unique bus name.
 
@@ -847,7 +851,7 @@ The session and the host share the paths listed here. Other session writes stay 
 - `/sys/fs/cgroup` is read-only in the session, so `mkdir` under it fails with `Read-only file system`. A program that needs a writable delegated cgroup runs on the host, under `systemd-run --user --scope -p Delegate=yes`, and reaches session processes through sockets in `host_shared_dir`.
 - The session has no systemd user manager or user bus: `systemd-run --user` and `systemctl --user` fail with `Failed to connect to user scope bus`. Exposing the host's manager would let session processes start host units, so it stays outside the sandbox. Bound a command inside the session with `timeout` or `prlimit` (the session's own scope already applies `memory_high`/`memory_max`), or run the bounded unit on the host with `systemd-run --user` and connect it to the session through `host_shared_dir`.
 - Session stdout is discarded, except for `launch_app` with `expect_window: false`: that command's stdout goes to `stdout_path`, a `launch-<n>.stdout` file in `host_shared_dir` that the host can read at the same path while the command runs, and the result quotes its last 4 KiB as `stdout_tail` when the command has already exited. Session stderr, including each application's stderr, goes to `sandbox.log` in `${XDG_CACHE_HOME:-~/.cache}/kwin-mcp/<name>/`, a host-only directory.
-- Session apps share the host's network and, with inherited profiles, the user's signed-in accounts. A sync client inside the session (Obsidian Sync, a browser's sync, a cloud-drive app) uploads what it sees in the overlay, and the same account's host client then writes that version to real host files. Because files created or edited on the host after `session_start` can look stale or empty inside the session, such a client can overwrite host data this way (#581). Use `import_file` before opening a host-edited file, start the session after host edits, or keep sync off for vaults and profiles opened in a session.
+- Session apps share the host's network and, with `host_browser_profile`, the user's signed-in accounts. A sync client inside the session (Obsidian Sync, a browser's sync, a cloud-drive app) uploads what it sees in the overlay, and the same account's host client then writes that version to real host files. Because files created or edited on the host after `session_start` can look stale or empty inside the session, such a client can overwrite host data this way (#581). Use `import_file` before opening a host-edited file, start the session after host edits, or keep sync off for vaults and profiles opened in a session.
 - `screenshot` replaces `screenshot.png` in the workdir on every call; pass `save_as` with a new absolute host path to keep a copy. For a session started with `host`, `save_as` is a path of the caller's machine, where the agent reads it (#971): the caller's server asks the listener for the picture inline, writes it there, and returns the image only when `inline` was asked for; the result's `saved_on` names the machine. With `save_as`, the pointer is omitted by default from the saved copy, workdir PNG, and inline image; pass `include_cursor: true` to include it. Without `save_as`, the pointer is included by default. This also applies to region and cursor crops. `export_file` refuses a host directory that does not exist unless `create_parents: true`.
 - `launch_app` with `expect_window: false` returns as soon as a command is submitted, for a command that backgrounds itself or never maps a window. It reports the command shell's PID inside the session (not a host PID) and `exit_status` if the command has already exited. Without it, a command that is still running when `window_timeout_seconds` ends with no new window is reported as an error (`window_outcome: "timeout"`, `reason: "window_not_observed"`, `command_submitted: true`, `retry_safe: false`); the command keeps running, so inspect `window_list` before any retry. A command that exits with status 0 without a window still succeeds with `window_outcome: "exited"`. A window that already existed is attributed to the launch (`window_outcome: "reused_existing"`) only after the command has exited with status 0, the way a second launch hands off to a running instance; while the command is still running, an older window that becomes active (focus returning after another window closed, say) is not its window, and the launch keeps waiting for a new one.
 - `/etc/ssh/ssh_config.d/*.conf` files that ssh would reject inside the sandbox (root-owned, which the sandbox shows with an unmapped owner, or group- or other-writable) are replaced by copies owned by the session user with mode 600. The copies are taken at `session_start`, so host edits to those files apply to the next session.
@@ -934,6 +938,14 @@ that do not need paced character events. Focus the target first. The call writes
 the session clipboard and PRIMARY selection, sends Shift+Insert, and waits for
 KWin to acknowledge the shortcut. Both selections retain the pasted text; the
 host clipboard remains separate.
+
+The call reads the field before and after the paste, and `delivery.status` is
+`verified` when the text is there. In a rich-text editor line breaks and
+spaces are not compared, because the page changes them. A box that
+holds more than 5,000 elements before the paste, or 20,000 after it, is not read;
+the result says so at once. With `verify: false` the call
+returns once KWin has acknowledged the shortcut, for a caller that checks the
+field itself ([#1077](https://github.com/nm-z/kwin-mcp/issues/1077)).
 
 For a terminal command, paste without a trailing newline, inspect the terminal,
 and use `keyboard_key({"key":"Return"})` when you intend to execute it. Pasted
@@ -1081,11 +1093,48 @@ which source produced it.
 
 ## Sessions and reloads
 
+### Browser profiles
+
+By default a session's browsers start on empty profiles, signed in nowhere
+([#1070](https://github.com/nm-z/kwin-mcp/issues/1070)). `session_start` reports
+`"browser_profile": "empty"`. An empty directory on the session's disk covers each
+browser directory the host has:
+
+- the Chromium family's and Opera's configuration directories, the Firefox
+  family's profile directories, and the Flatpak and Snap copies of both
+- their caches
+- the same names under `XDG_CONFIG_HOME`, `CHROME_CONFIG_HOME` and
+  `XDG_CACHE_HOME`
+- a data directory that a launcher's `*flags.conf` names
+
+What sessions on profile copies saved (the next two sections) is hidden as well.
+No file of a host profile is opened, nothing is written back, and what the
+session's browsers write ends with it. A browser that keeps its profile elsewhere
+still shows through the HOME overlay.
+
+A task that needs an existing sign-in or a saved login asks for the copy:
+
+```json
+{"host_browser_profile": true}
+```
+
+The browsers then run on private copies of the host's profiles, and using those
+sign-ins is intended. The result has `"browser_profile": "copy of the host's"` and
+lists Chrome's profiles as `chrome_profiles`. The host profile is only read, but a
+copy still shares its sign-ins with the site: a site that rotates session tokens
+can sign the host browser out after the copy was used there
+([#1032](https://github.com/nm-z/kwin-mcp/issues/1032)). Leave the option out for
+work that needs no sign-in. A session keeps what it started with; to change it,
+start another session.
+
 ### Multiple downloads
 
-In its own copy of each Chromium profile's `Preferences`, a session allows a site to start several downloads (`profile.default_content_setting_values.automatic_downloads` = 1) ([#1007](https://github.com/nm-z/kwin-mcp/issues/1007)). Without that setting, every scripted download after a page's first waited behind Chrome's "Download multiple files" prompt, and no tool reported the prompt. The host profile is not changed. A per-site Block that the user chose on the host still applies.
+In an empty profile, and in its own copy of each Chromium profile's `Preferences`, a session allows a site to start several downloads (`profile.default_content_setting_values.automatic_downloads` = 1) ([#1007](https://github.com/nm-z/kwin-mcp/issues/1007)). Without that setting, every scripted download after a page's first waited behind Chrome's "Download multiple files" prompt, and no tool reported the prompt. The host profile is not changed. A per-site Block that the user chose on the host still applies.
 
 ### Browser cookie continuity
+
+This section and the next are about sessions started with
+`host_browser_profile: true`. Nothing of an empty profile is kept.
 
 **Chrome Sync can lag behind a session.** A copied profile can share the
 host's sync device identity. A save made in the session may reach the
@@ -1485,12 +1534,11 @@ them reached 25%, the error asks the caller to wait 60 s before the next
 calls of a start that can wait in the kernel run on blocking threads, so the
 budget ends on time and the server keeps answering other calls meanwhile.
 
-Every session inherits the host's Chromium profiles and their cookies. When the
-server starts, it reads Chrome's `Local State` and lists each profile's
-directory, name and last use in the `launch_app` description, most recently
-used first, so an agent can pick one with `--profile-directory="DIR"` without
-looking. The list is read once per server process, not per session, and is cut
-to fit the 2048-character description limit.
+Only a session started with `host_browser_profile: true` prepares copies of the
+host's browser profiles. It reads Chrome's `Local State` and returns the
+directory, name and last use of up to 20 profiles as `chrome_profiles`, most
+recently used first, so an agent can pick one with `--profile-directory="DIR"`
+without looking.
 
 Browser preparation timeouts identify the current operation and pathname,
 without printing file contents. Preparation checks its deadline between
@@ -1547,8 +1595,7 @@ host disk or change a user quota.
 `launch_app` without `session_id` on a server that has no session starts a
 default desktop first and launches in it. The result then carries `session_id`,
 `session_started: true`, a `session_note` and the new session's
-`host_shared_dir`, size and wallet state under `session`; `viewer: true` also
-opens the viewer once the launch has its window. The implicit start happens only
+`host_shared_dir`, size and wallet state under `session`. The implicit start happens only
 when the server uses no session at all: with a live session the call runs there
 as before, an unknown `session_id` is still an error, and a server whose only
 sessions are on another machine or attached answers `session_id_required` with

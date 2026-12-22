@@ -300,8 +300,10 @@ mod fuse_bridge {
         Ok(())
     }
 }
+mod graphics_cards;
 mod host_environment;
 mod input_bridge;
+mod kwin_discovery;
 mod loopback_forward;
 mod memory_pressure;
 mod netns_holder;
@@ -1065,6 +1067,18 @@ mod wallet_mediator {
                 "host wallet snapshot did not finish within {} s",
                 SNAPSHOT_BUDGET.as_secs()
             )),
+        }
+    }
+
+    /// The snapshot of a session that is given nothing of the host's wallet: a
+    /// wallet of its own, which starts empty. The host is not contacted.
+    pub fn empty(reason: impl Into<String>) -> Snapshot {
+        Snapshot {
+            wallet: Some(Wallet {
+                name: DEFAULT_WALLET.to_owned(),
+                folders: BTreeMap::new(),
+            }),
+            reason: reason.into(),
         }
     }
 
@@ -2080,9 +2094,6 @@ const DBUS_SOCKET_PATH_MAX: usize = 99;
 // used instead of TMPDIR when TMPDIR would push it past DBUS_SOCKET_PATH_MAX.
 const WORKDIR_LONGEST_SOCKET: &str = "service_bus_socket";
 const SHORT_RUNTIME_ROOT: &str = "/tmp";
-
-// KWin unique-name discovery: per-candidate introspect probe timeout.
-const KWIN_NAME_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 // Default AT-SPI tree deadline and find_ui_elements hard timeout.
 const ATSPI_TRAVERSAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3868,11 +3879,10 @@ async fn wait_for_sandbox_path(
             return Ok(());
         }
         if let Some((exit_file, producer)) = producer_exit
-            && let Ok(status) = std::fs::read_to_string(exit_file)
+            && let Some(exit) = kwin_discovery::recorded_exit(exit_file)
         {
             return Err(format!(
-                "{producer} exited with status {} before creating its {description} at {}",
-                status.trim(),
+                "{producer} {exit} before creating its {description} at {}",
                 path.display()
             ));
         }
@@ -4516,6 +4526,35 @@ struct OverlayMount {
     destination: PathBuf,
 }
 
+impl OverlayMount {
+    /// Makes `layers` hold the layers of a directory that starts empty in the
+    /// session and is written on the session's disk, whatever the host has at
+    /// `destination`.
+    fn empty(layers: &Path, destination: PathBuf) -> anyhow::Result<Self> {
+        let mount = Self {
+            lower: layers.join("lower"),
+            upper: layers.join("upper"),
+            work: layers.join("work"),
+            destination,
+        };
+        for directory in [&mount.lower, &mount.upper, &mount.work] {
+            std::fs::create_dir_all(directory)
+                .map_err(|error| anyhow::anyhow!("create {}: {error}", directory.display()))?;
+        }
+        Ok(mount)
+    }
+
+    fn add_bwrap_args(&self, command: &mut std::process::Command) {
+        command
+            .arg("--overlay-src")
+            .arg(&self.lower)
+            .arg("--overlay")
+            .arg(&self.upper)
+            .arg(&self.work)
+            .arg(&self.destination);
+    }
+}
+
 #[derive(Default)]
 struct SocketLinks(Vec<(PathBuf, PathBuf)>);
 impl Drop for SocketLinks {
@@ -4652,9 +4691,18 @@ fn compact_launch_result(payload: &mut serde_json::Value) {
     );
 }
 
-/// Reported by `session_start` on a host with no DRM device: KWin's virtual
-/// backend then composites with QPainter, where screen capture is cancelled.
-const NO_DRI_WARNING: &str = "this host has no /dev/dri, so KWin composites without OpenGL: screenshot and the viewer do not work. Load a DRM device (sudo modprobe vgem gives a software one) and start a new session.";
+/// What a machine without a usable graphics card needs for a desktop.
+const LOAD_SOFTWARE_DEVICE: &str =
+    "Load a DRM device (sudo modprobe vgem gives a software one) and start a new session.";
+
+/// What `session_start` reports for a session with no DRM device whose KWin
+/// draws all the same: before 6.8 its virtual desktop could composite with
+/// QPainter, where screen capture is cancelled.
+fn software_drawing() -> String {
+    format!(
+        "KWin composites without OpenGL: screenshot and the viewer do not work. {LOAD_SOFTWARE_DEVICE}"
+    )
+}
 
 /// The `session_start` result without its empty fields.
 fn compact_session_result(payload: &mut serde_json::Value) {
@@ -4662,6 +4710,7 @@ fn compact_session_result(payload: &mut serde_json::Value) {
         payload,
         &[
             "runtime_root_fallback",
+            "chrome_profiles",
             "cookie_errors",
             "host_write_paths",
             "host_loopback_warning",
@@ -4777,6 +4826,10 @@ struct OverlayPlan {
     host_runtime: Option<PathBuf>,
     /// Directories the session sees as empty tmpfs; the host copies stay hidden.
     empty_dirs: Vec<PathBuf>,
+    /// The layers on the session's disk that `empty_dirs` entries of the same
+    /// path get instead of a tmpfs: a browser can fill its profile with more
+    /// than belongs in memory.
+    disk_dirs: Vec<OverlayMount>,
     oversized_read_only_files: Vec<PathBuf>,
 }
 
@@ -4828,13 +4881,7 @@ impl OverlayPlan {
             .iter()
             .filter(|overlay| std::fs::symlink_metadata(&overlay.lower).is_ok())
         {
-            command
-                .arg("--overlay-src")
-                .arg(&overlay.lower)
-                .arg("--overlay")
-                .arg(&overlay.upper)
-                .arg(&overlay.work)
-                .arg(&overlay.destination);
+            overlay.add_bwrap_args(command);
         }
         for path in &self.read_only_binds {
             command.arg("--ro-bind-try").arg(path).arg(path);
@@ -4849,7 +4896,16 @@ impl OverlayPlan {
             }
         }
         for path in &self.empty_dirs {
-            command.arg("--tmpfs").arg(path);
+            match self
+                .disk_dirs
+                .iter()
+                .find(|mount| &mount.destination == path)
+            {
+                Some(mount) => mount.add_bwrap_args(command),
+                None => {
+                    command.arg("--tmpfs").arg(path);
+                }
+            }
         }
         for (index, source) in self.sqlite_binds.iter().enumerate() {
             // A hidden ancestor may have been added after alias discovery.
@@ -5570,6 +5626,7 @@ fn prepare_overlay_plan(
             socket_links: SocketLinks::default(),
             host_runtime: None,
             empty_dirs: Vec::new(),
+            disk_dirs: Vec::new(),
             oversized_read_only_files: Vec::new(),
         });
     }
@@ -5629,6 +5686,7 @@ fn prepare_overlay_plan(
         socket_links: SocketLinks::default(),
         host_runtime: None,
         empty_dirs: Vec::new(),
+        disk_dirs: Vec::new(),
         oversized_read_only_files,
     })
 }
@@ -5640,14 +5698,15 @@ type HostWork = Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
 /// canonicalizes the main database symlink before opening its sidecars, so WAL
 /// checkpoint/unlink/recreation uses the host's current directory entries,
 /// rather than pinned file mounts. Sibling HOME files remain privately writable.
+/// `discarded` names the databases that start empty in the session instead.
 fn bind_live_sqlite(
     plan: &mut OverlayPlan,
     target: &Path,
     databases: &[PathBuf],
+    discarded: &[PathBuf],
     writable_paths: &[PathBuf],
     service: &KwinMcp,
 ) -> anyhow::Result<()> {
-    let discarded = discarded_session_databases(target, service)?;
     for database in databases.iter().filter(|database| {
         !discarded.contains(database) && !browser_cookie_database(target, database)
     }) {
@@ -5825,7 +5884,8 @@ fn upper_file(plan: &OverlayPlan, path: &Path) -> anyhow::Result<PathBuf> {
     Ok(upper)
 }
 
-/// Chromium-family config directories whose profiles are copied into sessions.
+/// Chromium-family config directories. A session gets private copies of their
+/// profiles with `host_browser_profile`, and empty directories without it.
 const BROWSER_CONFIG_DIRS: &[&str] = &[
     ".config/google-chrome",
     ".config/google-chrome-beta",
@@ -5835,6 +5895,207 @@ const BROWSER_CONFIG_DIRS: &[&str] = &[
     ".config/microsoft-edge",
     ".config/vivaldi",
 ];
+
+/// Where else browsers keep profiles and what they cached from signed-in
+/// pages. Without `host_browser_profile` a session sees these empty as well;
+/// with it they come through the HOME overlay.
+const OTHER_BROWSER_DIRS: &[&str] = &[
+    ".config/google-chrome-for-testing",
+    ".config/opera",
+    ".mozilla/firefox",
+    ".config/mozilla/firefox",
+    ".floorp",
+    ".librewolf",
+    ".waterfox",
+    ".zen",
+    ".var/app/com.brave.Browser",
+    ".var/app/com.google.Chrome",
+    ".var/app/com.microsoft.Edge",
+    ".var/app/org.chromium.Chromium",
+    ".var/app/org.mozilla.firefox",
+    "snap/chromium",
+    "snap/firefox",
+    ".cache/google-chrome-beta",
+    ".cache/google-chrome-unstable",
+    ".cache/google-chrome-for-testing",
+    ".cache/chromium",
+    ".cache/BraveSoftware/Brave-Browser",
+    ".cache/microsoft-edge",
+    ".cache/vivaldi",
+    ".cache/opera",
+    ".cache/mozilla/firefox",
+    ".cache/floorp",
+    ".cache/librewolf",
+    ".cache/waterfox",
+    ".cache/zen",
+];
+
+/// A host directory with browser profiles or their cache, at the path the
+/// session sees it.
+struct HostBrowserDir {
+    path: PathBuf,
+    /// Whether it is the data directory of a Chromium-family browser.
+    chromium: bool,
+}
+
+/// The browser directories this host has: the names above under HOME and under
+/// the config and cache homes the environment names, and the data directory a
+/// launcher's flags file gives its browser (Arch's `chrome-flags.conf`).
+/// Symlinks are resolved, because a mount has to go where the files are. Only
+/// names are looked up; no file of a profile is opened.
+fn host_browser_dirs(target: &Path) -> Vec<HostBrowserDir> {
+    let homes = |default: &str, variables: &[&str]| -> Vec<PathBuf> {
+        std::iter::once(target.join(default))
+            .chain(
+                variables
+                    .iter()
+                    .filter_map(std::env::var_os)
+                    .map(PathBuf::from)
+                    .filter(|home| home.is_absolute()),
+            )
+            .collect()
+    };
+    let config_homes = homes(".config", &["XDG_CONFIG_HOME", "CHROME_CONFIG_HOME"]);
+    let cache_homes = homes(".cache", &["XDG_CACHE_HOME"]);
+    let places = |directory: &str| -> Vec<PathBuf> {
+        for (prefix, homes) in [(".config/", &config_homes), (".cache/", &cache_homes)] {
+            if let Some(name) = directory.strip_prefix(prefix) {
+                return homes.iter().map(|home| home.join(name)).collect();
+            }
+        }
+        vec![target.join(directory)]
+    };
+    let mut named: Vec<(PathBuf, bool)> = Vec::new();
+    for (directories, chromium) in [(BROWSER_CONFIG_DIRS, true), (OTHER_BROWSER_DIRS, false)] {
+        for directory in directories {
+            named.extend(places(directory).into_iter().map(|path| (path, chromium)));
+        }
+    }
+    named.extend(
+        config_homes
+            .iter()
+            .flat_map(|home| launcher_data_dirs(home))
+            .map(|path| (path, true)),
+    );
+    let home = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let mut found = std::collections::BTreeMap::new();
+    for (path, chromium) in named {
+        let Ok(real) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        let seen = real
+            .strip_prefix(&home)
+            .map_or_else(|_| real.clone(), |relative| target.join(relative));
+        // Hiding HOME itself, or a directory above it, would hide everything.
+        if real.is_dir() && !target.starts_with(&seen) {
+            *found.entry(seen).or_insert(false) |= chromium;
+        }
+    }
+    let mut directories: Vec<HostBrowserDir> = Vec::new();
+    for (path, chromium) in found {
+        // A path sorts after the directories above it, which hide it already.
+        if !directories
+            .iter()
+            .any(|above| path.starts_with(&above.path))
+        {
+            directories.push(HostBrowserDir { path, chromium });
+        }
+    }
+    directories
+}
+
+/// The data directories that launcher flags files in `config_home` pass to
+/// Chromium-family browsers. The browser wrapper follows the same switch.
+fn launcher_data_dirs(config_home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(config_home) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with("flags.conf"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .flat_map(|text| {
+            text.lines()
+                .filter(|line| !line.starts_with('#'))
+                .flat_map(str::split_whitespace)
+                .filter_map(|word| word.strip_prefix("--user-data-dir="))
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        })
+        // A browser that ran there left this file; without it the switch may
+        // name a directory that holds something else.
+        .filter(|path| path.is_absolute() && path.join("Local State").is_file())
+        .collect()
+}
+
+/// The directory in a session's disk twin that holds its empty profiles.
+const EMPTY_PROFILE_DIR: &str = "browser-profiles";
+
+/// Starts a new profile in the Chromium data directory `data`: the one setting
+/// every profile of a session has.
+fn start_profile(data: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let profile = data.join("Default");
+    std::fs::create_dir_all(&profile)?;
+    for directory in [data, profile.as_path()] {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut settings = serde_json::Map::new();
+    allow_automatic_downloads(&mut settings);
+    let preferences = serde_json::json!({"profile": settings});
+    std::fs::write(profile.join("Preferences"), preferences.to_string())?;
+    Ok(())
+}
+
+/// Starts a profile for each Chromium-family browser that never ran on the host:
+/// the session has no copy and no empty directory of it to start one in.
+fn start_missing_profiles(plan: &OverlayPlan, target: &Path) -> anyhow::Result<()> {
+    for config in BROWSER_CONFIG_DIRS {
+        let data = target.join(config);
+        if std::fs::symlink_metadata(&data).is_ok() || plan.upper_path(&data).is_none() {
+            continue;
+        }
+        start_profile(&upper_file(plan, &data)?)?;
+    }
+    Ok(())
+}
+
+/// Where kwin-mcp keeps what sessions on copies of the host profile saved.
+fn saved_browser_state() -> anyhow::Result<[PathBuf; 2]> {
+    Ok([
+        kwin_mcp::browser_cookies::state_root()?,
+        kwin_mcp::page_storage::state_root()?,
+    ])
+}
+
+/// Puts an empty directory on the session's disk over each of the host's
+/// browser `directories` (#1070), so a browser starts signed out and what it
+/// writes ends with the session. What earlier sessions saved from copies of the
+/// host profile is hidden too.
+fn hide_host_browsers(
+    plan: &mut OverlayPlan,
+    target: &Path,
+    directories: &[HostBrowserDir],
+    disk: &Path,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = disk.join(EMPTY_PROFILE_DIR);
+    for (index, directory) in directories.iter().enumerate() {
+        let mount = OverlayMount::empty(&root.join(index.to_string()), directory.path.clone())?;
+        std::fs::set_permissions(&mount.upper, std::fs::Permissions::from_mode(0o700))?;
+        if directory.chromium {
+            start_profile(&mount.upper)?;
+        }
+        plan.empty_dirs.push(directory.path.clone());
+        plan.disk_dirs.push(mount);
+    }
+    for state in saved_browser_state()? {
+        if state.starts_with(target) {
+            plan.empty_dirs.push(state);
+        }
+    }
+    Ok(())
+}
 
 const BROWSER_CACHE_DIR: &str = ".cache/google-chrome";
 
@@ -6070,6 +6331,21 @@ fn is_saved_tabs_dir(name: &std::ffi::OsStr) -> bool {
 const AUTOMATIC_DOWNLOADS: &str = "automatic_downloads";
 const CONTENT_SETTING_ALLOW: i64 = 1;
 
+/// Lets a page start several downloads, unless the user chose otherwise. A page's
+/// second scripted download waits on a "Download multiple files" prompt that no
+/// tool reports (#1007). `settings` is the `profile` object of a session's own
+/// Preferences, so this changes nothing on the host.
+fn allow_automatic_downloads(settings: &mut serde_json::Map<String, serde_json::Value>) {
+    let defaults = settings
+        .entry("default_content_setting_values")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(defaults) = defaults.as_object_mut() {
+        defaults
+            .entry(AUTOMATIC_DOWNLOADS)
+            .or_insert_with(|| serde_json::json!(CONTENT_SETTING_ALLOW));
+    }
+}
+
 fn mark_browser_exits_clean(
     plan: &OverlayPlan,
     target: &Path,
@@ -6124,17 +6400,7 @@ fn mark_browser_exits_clean(
                     serde_json::Value::String("Normal".to_owned()),
                 );
                 profile_prefs.insert("exited_cleanly".to_owned(), serde_json::Value::Bool(true));
-                // A page's second scripted download waits on a "Download multiple
-                // files" prompt that no tool reports (#1007). This copy is the
-                // session's, so allowing it changes nothing on the host.
-                let defaults = profile_prefs
-                    .entry("default_content_setting_values")
-                    .or_insert_with(|| serde_json::json!({}));
-                if let Some(defaults) = defaults.as_object_mut() {
-                    defaults
-                        .entry(AUTOMATIC_DOWNLOADS)
-                        .or_insert_with(|| serde_json::json!(CONTENT_SETTING_ALLOW));
-                }
+                allow_automatic_downloads(profile_prefs);
                 let upper = upper_file(plan, &preferences)?;
                 let temporary = upper.with_file_name(".Preferences.kwin-mcp");
                 std::fs::write(&temporary, serde_json::to_vec(&json)?)?;
@@ -6235,22 +6501,8 @@ fn prepare_service_worker_stores(
             if !std::fs::symlink_metadata(&store).is_ok_and(|metadata| metadata.is_dir()) {
                 continue;
             }
-            let layers = root.join(stores.to_string());
-            let (lower, upper, work) = (
-                layers.join("lower"),
-                layers.join("upper"),
-                layers.join("work"),
-            );
-            for directory in [&lower, &upper, &work] {
-                std::fs::create_dir_all(directory)
-                    .map_err(|error| anyhow::anyhow!("create {}: {error}", directory.display()))?;
-            }
-            plan.overlays.push(OverlayMount {
-                lower,
-                upper,
-                work,
-                destination: store,
-            });
+            plan.overlays
+                .push(OverlayMount::empty(&root.join(stores.to_string()), store)?);
             stores += 1;
         }
     }
@@ -6263,6 +6515,8 @@ struct HostView {
     kdeglobals: String,
     cookie_roots: Vec<kwin_mcp::browser_cookies::CookieRoot>,
     cookie_errors: Vec<String>,
+    /// The Chrome profiles the session has copies of, for `session_start`'s result.
+    chrome_profiles: Vec<String>,
 }
 
 /// Validate explicit host writes on the bounded blocking preparation thread.
@@ -6271,6 +6525,7 @@ fn validate_host_write_paths(
     host_runtime: &Path,
     writable_paths: &[PathBuf],
     paths: &[PathBuf],
+    hidden_browsers: &[HostBrowserDir],
 ) -> anyhow::Result<Vec<PathBuf>> {
     if paths.is_empty() {
         return Ok(Vec::new());
@@ -6283,10 +6538,9 @@ fn validate_host_write_paths(
     let mut private_dirs = vec![
         session_disk_root(),
         host_runtime.to_path_buf(),
-        kwin_mcp::browser_cookies::state_root()?,
-        kwin_mcp::page_storage::state_root()?,
         target.join(BROWSER_CACHE_DIR),
     ];
+    private_dirs.extend(saved_browser_state()?);
     private_dirs.extend(host_secret_stores(target));
     for path in &host_write_paths {
         let relative = path.strip_prefix(target).ok();
@@ -6309,6 +6563,7 @@ fn validate_host_write_paths(
             })
             || private_dirs
                 .iter()
+                .chain(hidden_browsers.iter().map(|directory| &directory.path))
                 .any(|private| path.starts_with(private) || private.starts_with(path))
         {
             anyhow::bail!(
@@ -6344,6 +6599,8 @@ fn validate_host_write_paths(
 struct HostViewOptions {
     /// Bytes the disk-backed HOME overlay needs free before startup.
     disk_min_free: u64,
+    /// Whether the session gets copies of the host's browser profiles.
+    host_browser_profile: bool,
 }
 
 fn prepare_host_view(
@@ -6355,10 +6612,34 @@ fn prepare_host_view(
     service: &KwinMcp,
     options: HostViewOptions,
 ) -> anyhow::Result<HostView> {
-    let HostViewOptions { disk_min_free } = options;
+    let HostViewOptions {
+        disk_min_free,
+        host_browser_profile,
+    } = options;
+    let hidden_browsers = if host_browser_profile {
+        Vec::new()
+    } else {
+        service.host_step("finding the host's browser directories")?;
+        host_browser_dirs(target)
+    };
+    if let Some(path) = writable_paths.iter().find(|path| {
+        hidden_browsers
+            .iter()
+            .any(|directory| path.starts_with(&directory.path))
+    }) {
+        anyhow::bail!(
+            "writable_paths names a path in a host browser profile, which this session does not get; pass host_browser_profile=true as well: {}",
+            path.display()
+        );
+    }
     service.host_step("validating host_write_paths")?;
-    let host_write_paths =
-        validate_host_write_paths(target, host_runtime, writable_paths, host_write_paths)?;
+    let host_write_paths = validate_host_write_paths(
+        target,
+        host_runtime,
+        writable_paths,
+        host_write_paths,
+        &hidden_browsers,
+    )?;
     service.host_step("reading the host mount table (/proc/self/mountinfo)")?;
     test_block_host_scan();
     let mount_inventory = procfs::process::Process::myself()
@@ -6418,6 +6699,14 @@ fn prepare_host_view(
     if disk_root.starts_with(target) {
         overlay_plan.empty_dirs.push(disk_root);
     }
+    let discarded = if host_browser_profile {
+        discarded_session_databases(target, service)?
+    } else {
+        // Before the sockets and databases, which leave out what is hidden.
+        service.host_step("giving the session empty browser profiles")?;
+        hide_host_browsers(&mut overlay_plan, target, &hidden_browsers, &disk)?;
+        Vec::new()
+    };
     overlay_plan.empty_dirs.extend(host_secret_stores(target));
     service.host_step("reading host unix sockets (/proc/net/unix)")?;
     overlay_plan
@@ -6428,6 +6717,7 @@ fn prepare_host_view(
         &mut overlay_plan,
         target,
         &inventory.live_databases,
+        &discarded,
         writable_paths,
         service,
     )?;
@@ -6442,23 +6732,33 @@ fn prepare_host_view(
         overlay_plan.overlays.len(),
         overlay_plan.read_only_binds.len()
     );
-    service.set_start_stage("preparing browser profiles");
-    let discarded = discarded_session_databases(target, service)?;
-    empty_session_databases(&overlay_plan, &discarded, service)?;
-    let (cookie_roots, mut cookie_errors) = prepare_browser_cookies(
-        &mut overlay_plan,
-        target,
-        &disk.join("cookie-baselines"),
-        service,
-    )?;
-    service.host_step("copying browser page storage")?;
-    prepare_page_storage(&mut overlay_plan, target, &disk, &mut cookie_errors)?;
-    service.host_step("giving browser profiles their own service worker stores")?;
-    let stores = prepare_service_worker_stores(&mut overlay_plan, target, &disk)?;
-    eprintln!("session_start: {stores} browser profile(s) get a service worker store of their own");
-    let marked = mark_browser_exits_clean(&overlay_plan, target, service)?;
-    hide_browser_sessions(&mut overlay_plan, target, service)?;
-    eprintln!("session_start: marked {marked} browser profile(s) clean");
+    let mut cookie_roots = Vec::new();
+    let mut cookie_errors = Vec::new();
+    let mut chrome_profiles = Vec::new();
+    if host_browser_profile {
+        service.set_start_stage("preparing browser profiles");
+        empty_session_databases(&overlay_plan, &discarded, service)?;
+        (cookie_roots, cookie_errors) = prepare_browser_cookies(
+            &mut overlay_plan,
+            target,
+            &disk.join("cookie-baselines"),
+            service,
+        )?;
+        service.host_step("copying browser page storage")?;
+        prepare_page_storage(&mut overlay_plan, target, &disk, &mut cookie_errors)?;
+        service.host_step("giving browser profiles their own service worker stores")?;
+        let stores = prepare_service_worker_stores(&mut overlay_plan, target, &disk)?;
+        eprintln!(
+            "session_start: {stores} browser profile(s) get a service worker store of their own"
+        );
+        let marked = mark_browser_exits_clean(&overlay_plan, target, service)?;
+        hide_browser_sessions(&mut overlay_plan, target, service)?;
+        eprintln!("session_start: marked {marked} browser profile(s) clean");
+        service.host_step("listing Chrome's profiles")?;
+        chrome_profiles = host_chrome_profiles();
+    }
+    service.host_step("starting profiles for browsers the host never ran")?;
+    start_missing_profiles(&overlay_plan, target)?;
     let browser_cache = target.join(BROWSER_CACHE_DIR);
     if browser_cache.is_dir() {
         overlay_plan.empty_dirs.push(browser_cache);
@@ -6470,6 +6770,7 @@ fn prepare_host_view(
         kdeglobals,
         cookie_roots,
         cookie_errors,
+        chrome_profiles,
     })
 }
 
@@ -7251,6 +7552,8 @@ struct Session {
     /// None when the session-local wallet holds the host copy. launch_app tells
     /// the agent when a browser starts without it.
     wallet_note: Option<String>,
+    /// Whether the browsers run on copies of the host's profiles.
+    host_browser_profile: bool,
     /// Whether the sandbox has the FUSE bridge; without it launch_app runs
     /// AppImages in extract-and-run mode.
     fuse_enabled: bool,
@@ -7591,7 +7894,8 @@ struct KwinMcp {
     path: PathBuf,
     input_gate: Arc<tokio::sync::Mutex<()>>,
     input_order: Arc<InputOrder>,
-    needs_observation: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a screenshot shows the screen as the last call left it.
+    screen: Arc<std::sync::Mutex<ScreenChanges>>,
     session: Arc<tokio::sync::RwLock<Option<Session>>>,
     /// Cleanup ownership of the session workdir under --autoclean. Claimed
     /// before session_start creates the directory and released only once the
@@ -7612,6 +7916,8 @@ struct KwinMcp {
     startup_sandbox_pid: Arc<std::sync::Mutex<Option<u32>>>,
     startup_snapshot: Arc<std::sync::Mutex<Option<String>>>,
     startup_deadline: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// Graphics cards a KWin of this server could not use; shared by its sessions.
+    unusable_cards: graphics_cards::Unusable,
     /// Workdir of a timed-out start whose blocked host call still owns the
     /// lifecycle gate. Set when that cleanup is deferred and cleared just
     /// before the gate is released.
@@ -8279,6 +8585,14 @@ impl KwinMcp {
         self.viewer_input_pause().await
     }
 
+    /// Why no screenshot shows the screen as it is now, if none does. The
+    /// transport only knows its own client's calls; this also counts those of
+    /// other clients, and a call that still ran when the screenshot was taken.
+    fn screen_unseen(&self) -> Option<String> {
+        let screen = lock_plain(&self.screen);
+        (screen.seen != Some(screen.started)).then(|| "No screenshot was taken after the last call that can change this session's screen had finished.".to_owned())
+    }
+
     fn new(display: DisplayConfig) -> Self {
         Self {
             death: Arc::new(std::sync::Mutex::new(None)),
@@ -8290,7 +8604,7 @@ impl KwinMcp {
             path: session_workdir_path(),
             input_gate: Arc::new(tokio::sync::Mutex::new(())),
             input_order: Arc::new(InputOrder::default()),
-            needs_observation: Arc::default(),
+            screen: Arc::default(),
             workdir: Arc::new(WorkdirOwnership::default()),
             start_gate: Arc::new(tokio::sync::Mutex::new(())),
             start_stage: Arc::new(std::sync::Mutex::new(StartStage {
@@ -8303,6 +8617,7 @@ impl KwinMcp {
             startup_sandbox_pid: Arc::new(std::sync::Mutex::new(None)),
             startup_snapshot: Arc::new(std::sync::Mutex::new(None)),
             startup_deadline: Arc::new(std::sync::Mutex::new(None)),
+            unusable_cards: graphics_cards::Unusable::default(),
             pending_cleanup: Arc::new(std::sync::Mutex::new(None)),
             launches: Arc::default(),
             pending_stop: Arc::default(),
@@ -10104,13 +10419,31 @@ struct ExitingProcess {
     waiting_in: Option<String>,
 }
 
+/// The kernel function a process or thread sleeps in, from its /proc directory;
+/// None when it runs.
+fn kernel_wait(process: &Path) -> Option<String> {
+    std::fs::read_to_string(process.join("wchan"))
+        .ok()
+        .map(|symbol| symbol.trim().to_owned())
+        .filter(|symbol| !symbol.is_empty() && symbol != "0")
+}
+
+/// The state letter of /proc/<pid>/stat in words.
+fn process_state_label(state: char) -> &'static str {
+    match state {
+        'D' => "uninterruptible kernel wait",
+        'Z' => "exited, not yet reaped",
+        'R' => "running",
+        'S' | 'I' => "sleeping",
+        'T' | 't' => "stopped",
+        _ => "exiting",
+    }
+}
+
 impl ExitingProcess {
     fn read(pid: i32) -> Option<Self> {
         let stat = procfs::process::Process::new(pid).ok()?.stat().ok()?;
-        let waiting_in = std::fs::read_to_string(format!("/proc/{pid}/wchan"))
-            .ok()
-            .map(|symbol| symbol.trim().to_owned())
-            .filter(|symbol| !symbol.is_empty() && symbol != "0");
+        let waiting_in = kernel_wait(Path::new(&format!("/proc/{pid}")));
         Some(Self {
             pid,
             name: stat.comm,
@@ -10120,14 +10453,7 @@ impl ExitingProcess {
     }
 
     fn describe(&self) -> String {
-        let state = match self.state {
-            'D' => "uninterruptible kernel wait",
-            'Z' => "exited, not yet reaped",
-            'R' => "running",
-            'S' | 'I' => "sleeping",
-            'T' | 't' => "stopped",
-            _ => "exiting",
-        };
+        let state = process_state_label(self.state);
         match &self.waiting_in {
             Some(symbol) => format!("{}[{}] {state} in {symbol}", self.name, self.pid),
             None => format!("{}[{}] {state}", self.name, self.pid),
@@ -11610,9 +11936,13 @@ fn exit_diagnostics_text(diagnostics: &ExitDiagnostics) -> String {
 /// driver unless the NVIDIA GBM backend is installed; KWin would probe every
 /// such node for seconds and still composite with llvmpipe. Without a render
 /// node KWin falls back to QPainter, which cannot serve screenshots, so one
-/// NVIDIA render node stays when the host has no other.
-fn usable_dri_nodes(nvidia_gbm_installed: bool) -> Option<Vec<PathBuf>> {
-    if nvidia_gbm_installed {
+/// NVIDIA render node stays when the host has no other. The nodes of a hidden
+/// card are never shown: KWin hangs on them (#1067).
+fn usable_dri_nodes(
+    nvidia_gbm_installed: bool,
+    hidden: &graphics_cards::Hidden,
+) -> Option<Vec<PathBuf>> {
+    if nvidia_gbm_installed && hidden.is_empty() {
         return None;
     }
     let entries = std::fs::read_dir("/dev/dri").ok()?;
@@ -11625,19 +11955,19 @@ fn usable_dri_nodes(nvidia_gbm_installed: bool) -> Option<Vec<PathBuf>> {
         if kind.is_dir() {
             continue;
         }
-        if is_nvidia_dri_node(&entry.path()) {
+        if hidden.covers(&entry.path()) {
+            continue;
+        }
+        if !nvidia_gbm_installed && is_nvidia_dri_node(&entry.path()) {
             nvidia.push(entry.path())
         } else {
             other.push(entry.path())
         }
     }
-    if nvidia.is_empty() {
+    if nvidia.is_empty() && hidden.is_empty() {
         return None;
     }
-    let is_render = |node: &PathBuf| {
-        node.file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
-    };
+    let is_render = |node: &PathBuf| graphics_cards::is_render_node(node);
     if !other.iter().any(is_render) {
         nvidia.sort();
         other.extend(nvidia.into_iter().find(is_render));
@@ -11646,14 +11976,7 @@ fn usable_dri_nodes(nvidia_gbm_installed: bool) -> Option<Vec<PathBuf>> {
 }
 
 fn is_nvidia_dri_node(node: &Path) -> bool {
-    let Some(name) = node.file_name() else {
-        return false;
-    };
-    std::fs::read_link(Path::new("/sys/class/drm").join(name).join("device/driver"))
-        .ok()
-        .as_deref()
-        .and_then(Path::file_name)
-        .is_some_and(|driver| driver == "nvidia")
+    graphics_cards::driver(node).is_some_and(|driver| driver == "nvidia")
 }
 
 fn nvidia_gbm_installed() -> bool {
@@ -11988,7 +12311,7 @@ fn profile_picker_hint(caption: &str) -> &'static str {
         "Vivaldi",
     ];
     if PICKER_CAPTIONS.contains(&caption.trim()) {
-        ". A window captioned with the browser's name alone is likely its profile picker, which shows no page: pick a profile in it, or launch the browser with --profile-directory=\"DIR\" (launch_app lists the profiles)"
+        ". A window captioned with the browser's name alone is likely its profile picker, which shows no page: pick a profile in it, or launch the browser with --profile-directory=\"DIR\" (session_start's chrome_profiles lists them)"
     } else {
         ""
     }
@@ -12038,7 +12361,10 @@ fn last_profile_arms(home: &Path) -> String {
         .collect()
 }
 
-fn create_browser_wrappers(workdir: &Path) -> std::io::Result<PathBuf> {
+/// Writes the wrapper and its names into `workdir`. `host_browser_profile` says
+/// whether the session has the host's profiles; without them there is none to
+/// choose among, and the host's Local State is not read.
+fn create_browser_wrappers(workdir: &Path, host_browser_profile: bool) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let bin = workdir.join("browser-bin");
     std::fs::create_dir_all(&bin)?;
@@ -12048,6 +12374,7 @@ fn create_browser_wrappers(workdir: &Path) -> std::io::Result<PathBuf> {
         .filter_map(|directory| directory.strip_prefix(".config/"))
         .collect();
     let last_profiles = std::env::var_os("HOME")
+        .filter(|_| host_browser_profile)
         .map(|home| last_profile_arms(Path::new(&home)))
         .unwrap_or_default();
     // What runs in place of a browser the machine lacks (#986): the wrapped
@@ -13066,7 +13393,7 @@ async fn activate_window(
     Ok(window)
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct WindowGeometry {
     x: f64,
     y: f64,
@@ -13829,7 +14156,8 @@ impl LevelTree {
 
 #[derive(Deserialize, schemars::JsonSchema, Default)]
 struct ScreenshotParams {
-    /// Capture the entire composited display. Mutually exclusive with region and cursor.
+    /// Capture the entire composited display, also when no window is on it.
+    /// Mutually exclusive with region and cursor.
     #[serde(default)]
     full: bool,
     /// Crop region [x1, y1, x2, y2] in window-relative pixels (the same space
@@ -14153,6 +14481,11 @@ struct ViewerOpenParams {
     #[schemars(skip)]
     #[serde(default)]
     frame_ticket: Option<String>,
+    /// Set by the kwin-mcp server the agent calls, never by the agent: why the
+    /// order of its calls allows no new viewer ([`LastCalls::refusal`]).
+    #[schemars(skip)]
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -15162,7 +15495,8 @@ async fn cdp_is_process(browser: &chromiumoxide::Browser, pid: i32) -> bool {
 
 /// The tab of the CDP browser that its window `caption` shows, out of the
 /// browser's `targets`: exactly one tab has the caption's title (the showing
-/// one, if several do). None leaves the address bar to do it.
+/// one, if several do; two windows can each show one, and then neither is
+/// taken). None leaves the address bar to do it.
 async fn cdp_active_tab(
     browser: &chromiumoxide::Browser,
     targets: &[chromiumoxide::cdp::browser_protocol::target::TargetInfo],
@@ -15411,6 +15745,9 @@ struct KeyboardTypeParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct KeyboardPasteParams {
     text: String,
+    /// Set false to return once KWin acknowledges the shortcut, without reading
+    /// the field, when you check the result yourself.
+    verify: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -16012,22 +16349,35 @@ async fn poll_launch_exit_status(path: &Path, timeout: Duration) -> Option<i32> 
     }
 }
 
-/// An isolated profile can still share a server-side session with the host.
-fn browser_launch_warning(wallet_note: Option<String>, command: &str) -> Option<String> {
+/// What a Chromium launch has to say about the profile it runs on: that it is
+/// empty and how to get a signed-in one, or what sharing the host's logins can
+/// do to the host, because a private copy still shares the server-side session.
+fn browser_launch_warning(
+    host_browser_profile: bool,
+    wallet_note: Option<String>,
+    command: &str,
+) -> Option<String> {
     if !launches_chromium(command) {
         return None;
+    }
+    let own_directory = command
+        .split_whitespace()
+        .any(|arg| arg == "--user-data-dir" || arg.starts_with("--user-data-dir="));
+    if !host_browser_profile {
+        // Nothing here is encrypted with the host wallet's key, so a session
+        // without a wallet loses nothing.
+        return (!own_directory).then(|| {
+            "The browser runs on an empty profile, signed in nowhere. If the task needs the host browser's sign-ins or saved logins, start another session with host_browser_profile=true.".to_owned()
+        });
     }
     let mut warning = wallet_note.map(|reason| {
         format!("The session has no wallet ({reason}). To use saved logins, start and unlock the host's KWallet before session_start or sign in inside the session.")
     }).unwrap_or_default();
-    if !command
-        .split_whitespace()
-        .any(|arg| arg == "--user-data-dir" || arg.starts_with("--user-data-dir="))
-    {
+    if !own_directory {
         if !warning.is_empty() {
             warning.push(' ');
         }
-        warning.push_str("Sites that rotate session tokens may sign the host browser out when the session uses a shared login. Use a fresh --user-data-dir to avoid sharing the profile.");
+        warning.push_str("Sites that rotate session tokens may sign the host browser out when the session uses a shared login. For work that needs no sign-in, use a session without host_browser_profile.");
     }
     (!warning.is_empty()).then_some(warning)
 }
@@ -17044,8 +17394,17 @@ enum WindowMode {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct SessionStartParams {
-    /// Startup wall-clock limit in seconds (1..300). Default 20; includes host preparation.
+    /// Startup wall-clock limit in seconds (1..300). Default 60; includes host preparation.
     startup_timeout_seconds: Option<u64>,
+    /// true runs the session's browsers on private copies of the host's browser
+    /// profiles: cookies, site storage, saved logins, extensions. Set it when the
+    /// task needs an existing sign-in or a saved login, for example at a login
+    /// page. Default false: browsers start on empty profiles, signed in nowhere,
+    /// and nothing is read from the host's profiles or saved for later sessions.
+    /// A site that rotates session tokens can sign the host browser out after a
+    /// copy was used there, so leave it false for work that needs no sign-in.
+    #[serde(default)]
+    host_browser_profile: bool,
     /// maximized (default) maximizes every new window when it maps. native
     /// leaves windows at the size their app requests, so a relaunched app
     /// reopens at its own size. Both modes disable window decorations.
@@ -17078,9 +17437,9 @@ struct SessionStartParams {
     host_write_paths: Option<Vec<PathBuf>>,
     /// true copies every unlocked item of the user's KWallet and Secret Service,
     /// secrets included, for all programs of the session. Only for a program that
-    /// needs a sign-in stored there. Default false: the session's keyring starts
-    /// empty and its wallet holds the browsers' own storage keys, which the
-    /// browser profile copy needs.
+    /// needs a sign-in stored there. Default false: the session's keyring and
+    /// wallet start empty; with host_browser_profile the wallet holds the
+    /// browsers' own storage keys, which the profile copies need.
     #[serde(default)]
     host_secrets: bool,
     /// Free space in MiB the disk-backed HOME overlay needs under
@@ -18057,19 +18416,19 @@ impl rmcp::ServerHandler for KwinMcp {
             .with_instructions(format!(
                 "KDE Wayland automation in an isolated desktop. Flow: session_start → launch_app → screenshot → input → screenshot to verify. \
                 Prefer find_ui_elements for named controls, accessibility_tree for structure, browser_read and browser_eval for a browser page with cdp_port, screenshots otherwise. Use window_list and window_activate for hidden windows. \
-                Work without a viewer until the user must see or act (password, OTP, Duo, CAPTCHA, choice, result). Show the relevant entry, then call viewer_open; never assume it is open or stop the session for a handoff. Poll screenshots and continue when the page advances. \
-                Sessions are independent and can run side by side. Each session_start creates a fresh desktop with a new copy of the host profile. If the user signs in to a site on the host after a session started, start another session to get a profile copy with that login; do not stop the old session for this. \
-                launch_app's Chrome runs on a session copy of the account holder's signed-in profile: sites open signed in, and using those sign-ins is intended. \
+                Work without a viewer until the user must see or act (password, OTP, Duo, CAPTCHA, choice, result). Show the entry, screenshot it, then call viewer_open; never assume it is open or stop the session for a handoff. Poll screenshots; continue when the page advances. \
+                Browsers start on empty profiles, signed in nowhere. \
+                When a task needs an existing sign-in or a saved login (a login page, a site behind one), start a session with host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. A host login made later needs another such session; keep the old one. \
                 At browser logins, select saved-credential autofill without reading or typing its value; otherwise show the entry and open the viewer. \
                 Other programs find an empty keyring; session_start host_secrets=true copies the user's. \
-                Clipboards are separate: the viewer copies and pastes with this server's desktop clipboard, which clipboard_write target=host fills; target=session is the agent's. \
+                Clipboards are separate: clipboard_write target=host fills this server's desktop clipboard, which the viewer uses; target=session is the agent's. \
                 Chrome file chooser: click the file input, ctrl+l, type the absolute session path, alt+o; for folders click its top-right button, not alt+o. Enter in the location bar cancels. \
                 Mouse/screenshot coordinates are 1:1 pixels from the active window's top-left. For crop region=[x1,y1,x2,y2], image (px,py) maps to mouse (px+x1,py+y1). \
                 {size_line} Windows auto-maximize unless window_mode=native.",
                 size_line = if self.display.locked {
-                    format!("The virtual display is fixed at {}x{} (server launched with --no-override; session_start size params are ignored).", self.display.width, self.display.height)
+                    format!("The virtual display is fixed at {}x{} (--no-override ignores width/height).", self.display.width, self.display.height)
                 } else {
-                    format!("The virtual display defaults to {}x{}; session_start accepts optional width/height to override it for that session.", self.display.width, self.display.height)
+                    format!("The virtual display defaults to {}x{}; session_start takes width/height.", self.display.width, self.display.height)
                 },
             ))
     }
@@ -18079,7 +18438,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session to get a profile copy with that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick the machine with the most room (see placement in the result); host=local stays here, for this machine's files and logins. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
     )]
     async fn session_start(
         &self,
@@ -18328,7 +18687,8 @@ impl KwinMcp {
         }
         cleanup_stale_session_files(&host_xdg_dir);
         std::fs::create_dir_all(host_xdg_dir.join("tmp")).map_err(|e| ver_err(e.to_string()))?;
-        create_browser_wrappers(&host_xdg_dir)
+        let host_browser_profile = params.host_browser_profile;
+        create_browser_wrappers(&host_xdg_dir, host_browser_profile)
             .map_err(|e| ver_err(format!("browser wrappers: {e}")))?;
         eprintln!(
             "session_start: host_xdg_dir ready path={}",
@@ -18440,7 +18800,10 @@ impl KwinMcp {
                         &writable_paths,
                         &host_write_paths,
                         &view_service,
-                        HostViewOptions { disk_min_free },
+                        HostViewOptions {
+                            disk_min_free,
+                            host_browser_profile,
+                        },
                     )
                 },
             )
@@ -18453,6 +18816,7 @@ impl KwinMcp {
             kdeglobals: mut kdeglobals_content,
             cookie_roots,
             cookie_errors,
+            chrome_profiles,
         } = host_view;
         let ui_regular = qt_font_spec(UI_FONT_FAMILY, UI_FONT_SIZE, FONT_WEIGHT_REGULAR, false);
         let ui_small = qt_font_spec(
@@ -18672,50 +19036,62 @@ impl KwinMcp {
             return cleanup_err(error, &mut startup);
         }
         let wallet_bus_address = format!("unix:path={}", wallet_bus_socket.display());
-        let host_bus = match zbus::connection::Builder::address(host_session_bus.as_str()) {
-            Ok(builder) => builder.build().await,
-            Err(error) => Err(error),
-        };
         // The one and only host contact: a guarded read-only snapshot. The
         // session is then served from memory and never reaches the host wallet.
+        // A session given nothing of the host's has no such contact (#1070).
         let wallet_scope = if host_secrets {
-            wallet_mediator::Scope::Everything
+            Some(wallet_mediator::Scope::Everything)
+        } else if host_browser_profile {
+            Some(wallet_mediator::Scope::BrowserKeys)
         } else {
-            wallet_mediator::Scope::BrowserKeys
+            None
         };
-        let (wallet_snapshot, secret_snapshot) = match host_bus {
-            Ok(host_bus) => {
-                let wallet =
-                    wallet_mediator::snapshot(&host_bus, &host_runtime, wallet_scope).await;
-                // The same rules for the host's Secret Service (see secret_service).
-                let secrets = match std::env::var(secret_service::HOST_ADDRESS_ENV) {
-                    _ if !host_secrets => secret_service::empty(
-                        "the host's keyring is copied only with session_start host_secrets=true",
-                    ),
-                    Ok(address) => match zbus::connection::Builder::address(address.as_str()) {
-                        Ok(builder) => match builder.build().await {
-                            Ok(bus) => secret_service::snapshot(&bus, &host_runtime).await,
+        const NO_KEYRING: &str =
+            "the host's keyring is copied only with session_start host_secrets=true";
+        let (wallet_snapshot, secret_snapshot) = if let Some(wallet_scope) = wallet_scope {
+            let host_bus = match zbus::connection::Builder::address(host_session_bus.as_str()) {
+                Ok(builder) => builder.build().await,
+                Err(error) => Err(error),
+            };
+            match host_bus {
+                Ok(host_bus) => {
+                    let wallet =
+                        wallet_mediator::snapshot(&host_bus, &host_runtime, wallet_scope).await;
+                    // The same rules for the host's Secret Service (see secret_service).
+                    let secrets = match std::env::var(secret_service::HOST_ADDRESS_ENV) {
+                        _ if !host_secrets => secret_service::empty(NO_KEYRING),
+                        Ok(address) => match zbus::connection::Builder::address(address.as_str()) {
+                            Ok(builder) => match builder.build().await {
+                                Ok(bus) => secret_service::snapshot(&bus, &host_runtime).await,
+                                Err(error) => secret_service::empty(format!(
+                                    "{} is unavailable: {error}",
+                                    secret_service::HOST_ADDRESS_ENV
+                                )),
+                            },
                             Err(error) => secret_service::empty(format!(
-                                "{} is unavailable: {error}",
+                                "{} is not a D-Bus address: {error}",
                                 secret_service::HOST_ADDRESS_ENV
                             )),
                         },
-                        Err(error) => secret_service::empty(format!(
-                            "{} is not a D-Bus address: {error}",
-                            secret_service::HOST_ADDRESS_ENV
-                        )),
+                        Err(_) => secret_service::snapshot(&host_bus, &host_runtime).await,
+                    };
+                    (wallet, secrets)
+                }
+                Err(error) => (
+                    wallet_mediator::Snapshot {
+                        wallet: None,
+                        reason: format!("host session bus unavailable: {error}"),
                     },
-                    Err(_) => secret_service::snapshot(&host_bus, &host_runtime).await,
-                };
-                (wallet, secrets)
+                    secret_service::empty(format!("host session bus unavailable: {error}")),
+                ),
             }
-            Err(error) => (
-                wallet_mediator::Snapshot {
-                    wallet: None,
-                    reason: format!("host session bus unavailable: {error}"),
-                },
-                secret_service::empty(format!("host session bus unavailable: {error}")),
-            ),
+        } else {
+            (
+                wallet_mediator::empty(
+                    "the session's wallet starts empty: the host's is read only with session_start host_browser_profile=true or host_secrets=true",
+                ),
+                secret_service::empty(NO_KEYRING),
+            )
         };
         eprintln!("session_start: KWallet: {}", wallet_snapshot.reason);
         eprintln!("session_start: Secret Service: {}", secret_snapshot.reason);
@@ -18974,7 +19350,16 @@ impl KwinMcp {
         let script_directory = session_disk_path(&host_xdg_dir).join(kwin_script::SCRIPT_DIRECTORY);
         let container_script_directory = host_xdg_dir.join(kwin_script::SCRIPT_DIRECTORY);
         cmd.args(["--dev", "/dev"]);
-        let trimmed_dri = usable_dri_nodes(nvidia_gbm_installed());
+        let cards = self.unusable_cards.clone();
+        let hidden_cards = self
+            .host_blocking(
+                &host_work,
+                "checking the graphics cards (/sys/class/drm)",
+                move || cards.hidden(),
+            )
+            .await
+            .map_err(|e| ver_err(format!("graphics card check: {e}")))?;
+        let trimmed_dri = usable_dri_nodes(nvidia_gbm_installed(), &hidden_cards);
         match &trimmed_dri {
             // A compute-only host (NVIDIA without nvidia-drm) has no /dev/dri;
             // KWin then renders in software.
@@ -19355,14 +19740,9 @@ impl KwinMcp {
         }
         eprintln!("session_start: wayland-0 ready");
 
-        // Discover KWin's unique bus name — try each unique name for EIS interface
-        eprintln!("session_start: discovering KWin unique name");
-        let dbus_proxy = zbus::fdo::DBusProxy::new(&kwin_conn)
-            .await
-            .map_err(|e| ver_err(format!("DBus proxy: {e}")))?;
-        let kwin_unique_name;
-        let kwin_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-        // Skip our own connections
+        // The socket exists before KWin has opened the GPU or loaded its
+        // plugins, so everything that can stop KWin there is reported here.
+        self.set_start_stage("waiting for KWin's input interface on the session bus");
         let proxy_unique = proxy_conn
             .unique_name()
             .map(|n| n.to_string())
@@ -19371,51 +19751,106 @@ impl KwinMcp {
             .unique_name()
             .map(|n| n.to_string())
             .unwrap_or_default();
-        loop {
-            let names = dbus_proxy
-                .list_names()
-                .await
-                .map_err(|e| ver_err(format!("ListNames: {e}")))?;
-            let mut found = None;
-            for name in &names {
-                let name_str = name.as_str();
-                if !name_str.starts_with(':') {
-                    continue;
-                }
-                if name_str == proxy_unique || name_str == kwin_conn_unique {
-                    continue;
-                }
-                // Quick probe with timeout — Introspect the EIS path
-                let probe_result = tokio::time::timeout(KWIN_NAME_PROBE_TIMEOUT, async {
-                    let p: zbus::Proxy = zbus::proxy::Builder::new(&kwin_conn)
-                        .destination(name_str)?
-                        .path("/org/kde/KWin/EIS/RemoteDesktop")?
-                        .interface("org.freedesktop.DBus.Introspectable")?
-                        .build()
-                        .await?;
-                    let r: (String,) = p.call("Introspect", &()).await?;
-                    Ok::<String, zbus::Error>(r.0)
+        // A caller that grants a longer start grants KWin that time as well.
+        let discovery_ceiling = params
+            .startup_timeout_seconds
+            .map_or(STARTUP_TIMEOUT, |seconds| {
+                Duration::from_secs(seconds).max(STARTUP_TIMEOUT)
+            });
+        let budget_left = self
+            .startup_deadline
+            .lock()
+            .ok()
+            .and_then(|deadline| *deadline)
+            .map_or(discovery_ceiling, |deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .saturating_sub(kwin_discovery::EXPLANATION_MARGIN)
+            });
+        let kwin_exit_path = host_xdg_dir.join(KWIN_EXIT_FILE);
+        let search = kwin_discovery::Search {
+            connection: &kwin_conn,
+            own_names: [proxy_unique, kwin_conn_unique],
+            sandbox_pid,
+            exit_file: &kwin_exit_path,
+            limit: discovery_ceiling.min(budget_left),
+            poll: STARTUP_POLL,
+        };
+        let discovered = match startup.sandbox_child.as_mut() {
+            Some(sandbox) => search.run(sandbox).await,
+            None => Err("startup sandbox process is unavailable while KWin starts"
+                .to_owned()
+                .into()),
+        };
+        let render_nodes = graphics_cards::render_nodes(trimmed_dri.as_deref());
+        let draws = match &discovered {
+            Ok(name) => kwin_discovery::draws(&kwin_conn, name).await,
+            Err(_) => true,
+        };
+        let discovered = match discovered {
+            Ok(_) if !draws => {
+                let found = if render_nodes.is_empty() {
+                    "it has no render device".to_owned()
+                } else {
+                    format!(
+                        "it cannot use OpenGL on {}",
+                        render_nodes
+                            .iter()
+                            .map(|node| graphics_cards::describe(node))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                Err(kwin_discovery::Failure {
+                    message: format!(
+                        "KWin runs but does not draw, so no window could open: {found}"
+                    ),
+                    cards: Some(
+                        render_nodes
+                            .iter()
+                            .filter(|node| !graphics_cards::draws_in_software(node))
+                            .cloned()
+                            .collect(),
+                    ),
                 })
-                .await;
-                if let Ok(Ok(xml)) = probe_result
-                    && xml.contains("connectToEIS")
-                {
-                    found = Some(name_str.to_owned());
-                    break;
+            }
+            other => other,
+        };
+        let kwin_unique_name = match discovered {
+            Ok(name) => name,
+            Err(kwin_discovery::Failure {
+                message,
+                cards: None,
+            }) => return cleanup_err(message, &mut startup),
+            Err(kwin_discovery::Failure {
+                message,
+                cards: Some(cards),
+            }) => {
+                self.unusable_cards
+                    .add(&cards, "KWin could not use it at an earlier start");
+                // Another device is worth a second attempt; the router makes it.
+                if !cards.is_empty() && render_nodes.iter().any(|node| !cards.contains(node)) {
+                    return cleanup_err(message.clone(), &mut startup).map_err(|mut error| {
+                        error.data = Some(serde_json::json!({
+                            "reason": kwin_discovery::CARD_UNUSABLE,
+                            "cards": cards,
+                            "cause": message,
+                        }));
+                        error
+                    });
                 }
-            }
-            if let Some(name) = found {
-                kwin_unique_name = name;
-                break;
-            }
-            if std::time::Instant::now() >= kwin_deadline {
+                let hidden = hidden_cards
+                    .report()
+                    .map(|report| format!("{report} "))
+                    .unwrap_or_default();
                 return cleanup_err(
-                    "could not discover KWin unique name".to_owned(),
+                    format!(
+                        "{message}. {hidden}No other render device is left. {LOAD_SOFTWARE_DEVICE}"
+                    ),
                     &mut startup,
                 );
             }
-            tokio::time::sleep(STARTUP_POLL).await;
-        }
+        };
         eprintln!("session_start: KWin unique name = {kwin_unique_name}");
 
         if let Err(error) = portal_eis::register(&proxy_conn, &kwin_unique_name).await {
@@ -19543,6 +19978,7 @@ impl KwinMcp {
         let overlay_work_paths = overlay_plan
             .overlays
             .iter()
+            .chain(&overlay_plan.disk_dirs)
             .map(|overlay| overlay.work.join("work"))
             .collect();
         // Keep the startup guard responsible for the sandbox and staged FUSE
@@ -19596,6 +20032,7 @@ impl KwinMcp {
                 .wallet
                 .is_none()
                 .then(|| wallet_snapshot.reason.clone()),
+            host_browser_profile,
         });
         let mut started = serde_json::json!({
             "status": "started",
@@ -19614,6 +20051,8 @@ impl KwinMcp {
             "width": screen_w,
             "height": screen_h,
             "viewer": viewer,
+            "browser_profile": browser_profile_label(host_browser_profile),
+            "chrome_profiles": chrome_profiles,
             "cookie_errors": cookie_errors,
             "host_access": host_access,
             "host_write_paths": host_write_paths,
@@ -19626,8 +20065,9 @@ impl KwinMcp {
             "wallet": {
                 "mode": match (&wallet_snapshot.wallet, wallet_scope) {
                     (None, _) => "disabled",
-                    (Some(_), wallet_mediator::Scope::BrowserKeys) => "browser keys only",
-                    (Some(_), wallet_mediator::Scope::Everything) => "session-local copy",
+                    (Some(_), None) => "empty",
+                    (Some(_), Some(wallet_mediator::Scope::BrowserKeys)) => "browser keys only",
+                    (Some(_), Some(wallet_mediator::Scope::Everything)) => "session-local copy",
                 },
                 "entries": wallet_snapshot.wallet.as_ref().map_or(0, wallet_mediator::Wallet::entry_count),
                 "reason": wallet_snapshot.reason,
@@ -19639,8 +20079,16 @@ impl KwinMcp {
             },
         });
         compact_session_result(&mut started);
-        if let (false, Some(object)) = (Path::new("/dev/dri").is_dir(), started.as_object_mut()) {
-            object.insert("graphics_warning".to_owned(), NO_DRI_WARNING.into());
+        let graphics_warning = if Path::new("/dev/dri").is_dir() {
+            hidden_cards.warning(trimmed_dri.as_deref().unwrap_or_default())
+        } else {
+            Some(format!(
+                "this host has no /dev/dri, so {}",
+                software_drawing()
+            ))
+        };
+        if let (Some(warning), Some(object)) = (graphics_warning, started.as_object_mut()) {
+            object.insert("graphics_warning".to_owned(), warning.into());
         }
         Ok(structured_result(&peer, msg, started).await)
     }
@@ -19735,7 +20183,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "viewer_open",
-        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. After agent input or a launch, inspect the session with screenshot, browser_read, browser_eval, accessibility_tree or find_ui_elements before opening a new viewer, or it returns not_opened. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
+        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. It opens a new viewer only when your last call to this session was a screenshot that succeeded and whose image you have received: call viewer_open in a later response than the screenshot, never in the same one. Otherwise it returns not_opened with the reason, and you can call it again. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
     )]
     async fn viewer_open(
         &self,
@@ -19810,19 +20258,17 @@ impl KwinMcp {
                 )
                 .await);
             }
-            if !running
-                && self
-                    .needs_observation
-                    .load(std::sync::atomic::Ordering::Acquire)
+            let reuse = frames.is_none()
+                && viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer["state"] == "starting");
+            // A ticket comes from the server that already asked without one.
+            if frames.is_none()
+                && !reuse
+                && let Some(reason) = params.refusal.or_else(|| self.screen_unseen())
             {
                 drop(guard);
-                let message = "Inspect the screen after the last input first. Take a screenshot or read the page, then open the viewer only if the user needs to see or act.";
-                return Ok(structured_result(
-                    &peer,
-                    message.to_owned(),
-                    serde_json::json!({"status":"not_opened","retry_safe":true,"reason":message}),
-                )
-                .await);
+                return Ok(viewer_not_opened(&peer, reason).await);
             }
             if remote_window && frames.is_none() {
                 let viewer = serde_json::json!({
@@ -19838,10 +20284,6 @@ impl KwinMcp {
                 )
                 .await);
             }
-            let reuse = frames.is_none()
-                && viewer
-                    .as_ref()
-                    .is_some_and(|viewer| viewer["state"] == "starting");
             let (existing, stale) = if running {
                 let child = sess.viewer_child.take();
                 if reuse { (child, None) } else { (None, child) }
@@ -20556,27 +20998,45 @@ impl KwinMcp {
                 None,
             ));
         }
-        let (win_x, win_y, win_geo) = awaited_active_window_info(&conn, &kwin_unique, &xdg).await?;
-        let windows = window_snapshots(&conn, &kwin_unique, &xdg).await?;
-        let observed = windows
-            .iter()
-            .find(|window| window.id == win_geo.id)
-            .filter(|window| window.active && !window.minimized)
-            .ok_or_else(|| {
-                transient_capture_error(
+        let target = match awaited_active_window_info(&conn, &kwin_unique, &xdg).await {
+            Err(KwinError::Msg(message)) if message.starts_with(NO_ACTIVE_WINDOW) => {
+                if !params.full {
+                    return Err(KwinError::Msg(format!(
+                        "{message}. full=true captures the screen without a window"
+                    ))
+                    .into());
+                }
+                None
+            }
+            found => Some(found?),
+        };
+        // An empty desktop is a target without an ID or a size.
+        let empty = target.is_none();
+        let (win_x, win_y, win_geo) = target.unwrap_or_default();
+        let transient = if empty {
+            false
+        } else {
+            let windows = window_snapshots(&conn, &kwin_unique, &xdg).await?;
+            let observed = windows
+                .iter()
+                .find(|window| window.id == win_geo.id)
+                .filter(|window| window.active && !window.minimized)
+                .ok_or_else(|| {
+                    transient_capture_error(
+                        &win_geo.id,
+                        "capture target changed before dialog classification",
+                    )
+                })?;
+            if [observed.x, observed.y, observed.w, observed.h]
+                != [win_geo.x, win_geo.y, win_geo.w, win_geo.h]
+            {
+                return Err(transient_capture_error(
                     &win_geo.id,
-                    "capture target changed before dialog classification",
-                )
-            })?;
-        if [observed.x, observed.y, observed.w, observed.h]
-            != [win_geo.x, win_geo.y, win_geo.w, win_geo.h]
-        {
-            return Err(transient_capture_error(
-                &win_geo.id,
-                "capture target geometry changed before dialog classification",
-            ));
-        }
-        let transient = observed.dialog || observed.modal || observed.transient;
+                    "capture target geometry changed before dialog classification",
+                ));
+            }
+            observed.dialog || observed.modal || observed.transient
+        };
 
         #[expect(clippy::as_conversions)]
         let (win_w, win_h) = (win_geo.w.round() as i32, win_geo.h.round() as i32);
@@ -20611,8 +21071,13 @@ impl KwinMcp {
         // CaptureScreen returns the composited display, which can change focus
         // while we wait for it to settle. Do not crop or label another window's
         // pixels using the identity and geometry sampled before that wait.
-        let (_, _, observed_window) = active_window_info(&conn, &kwin_unique, &xdg)
-            .await
+        let recheck = match active_window_info(&conn, &kwin_unique, &xdg).await {
+            Err(KwinError::Msg(message)) if empty && message == NO_ACTIVE_WINDOW => {
+                Ok(Default::default())
+            }
+            found => found,
+        };
+        let (_, _, observed_window) = recheck
             .map_err(|error| {
                 McpError::internal_error(
                     format!(
@@ -20788,7 +21253,7 @@ impl KwinMcp {
         let cursor_abs_y = win_geo.cy.round() as i32;
         let crop_ox_i = i32::try_from(cx1).unwrap_or(0);
         let crop_oy_i = i32::try_from(cy1).unwrap_or(0);
-        if include_cursor {
+        if include_cursor && !empty {
             Self::overlay_cursor(
                 &mut out_rgba,
                 out_w,
@@ -20882,6 +21347,9 @@ impl KwinMcp {
             remove_fields(&mut payload, &["include_cursor"]);
         }
         drop_empty_fields(&mut payload, &["saved_as"]);
+        if empty {
+            payload["window"] = serde_json::Value::Null;
+        }
         if params.region.is_some() && (x1 < 0 || y1 < 0 || x2 > win_w || y2 > win_h) {
             payload["extends_outside_window"] = serde_json::json!(true);
         }
@@ -23392,9 +23860,7 @@ impl KwinMcp {
         let verification_started = std::time::Instant::now();
         let mut delivery = tokio::time::timeout(TYPING_VERIFICATION_TIMEOUT, async {
             if params.verify == Some(false) {
-                return input_bridge::TextDelivery::unavailable(
-                    "field read-back was disabled by the caller".to_owned(),
-                );
+                return input_bridge::TextDelivery::not_requested();
             }
             match receipt {
                 Ok(receipt) => receipt.confirm().await,
@@ -23532,6 +23998,9 @@ impl KwinMcp {
         let (mods, main) = parse_combo(KEYBOARD_PASTE_SHORTCUT)?;
         self.touch_activity().await;
         let started = std::time::Instant::now();
+        // Where the time of a slow paste went, for the server's log (#1077).
+        let mut stages: Vec<(&str, std::time::Duration)> = Vec::new();
+        let mut stage = |name| stages.push((name, started.elapsed()));
         let guard = self.session.read().await;
         let sess = guard.as_ref().ok_or_else(|| {
             McpError::internal_error("no session — call session_start first", None)
@@ -23562,6 +24031,7 @@ impl KwinMcp {
             }
             Err(_) => None,
         };
+        stage("window");
         let socket = sess.host_xdg_dir.join("wayland-0");
         let store = self.clipboards.clone();
         let text = params.text;
@@ -23575,10 +24045,13 @@ impl KwinMcp {
         .await
         .map_err(|error| KwinError::Msg(format!("clipboard task failed: {error}")))?
         .map_err(KwinError::from)?;
+        stage("clipboard");
         // Read the focused field before pasting, as the paste shortcut of keyboard_key
         // does, so the field can be read again afterwards and a paste that did not
         // land is told apart from one that did.
+        let verify = params.verify != Some(false);
         let preparation = match &active {
+            _ if !verify => PreparedPaste::NotRequested,
             Some(geometry) => {
                 prepare_paste_text(
                     kwin_mcp::clipboard::ClipboardText::Text(pasted.into_bytes()),
@@ -23592,6 +24065,7 @@ impl KwinMcp {
                 warning: "The active window could not be observed for paste verification. The native shortcut was still submitted.",
             },
         };
+        stage("field read before");
         let mut shortcut_submitted = false;
         let mut submission_complete = false;
         let sent: anyhow::Result<()> = async {
@@ -23629,9 +24103,11 @@ impl KwinMcp {
                 })),
             ));
         }
+        stage("shortcut");
         let mut delivery = finish_prepared_paste(preparation).await;
+        stage("confirmation");
         let dialog = match &active {
-            Some(target) if delivery.status != "verified" => {
+            Some(target) if verify && delivery.status != "verified" => {
                 paste_dialog(
                     &sess.kwin_conn,
                     &sess.kwin_unique_name,
@@ -23647,6 +24123,17 @@ impl KwinMcp {
         }
         drop(guard);
         self.mark_input().await;
+        eprintln!(
+            "keyboard_paste: {length} characters, {}, field read {} times, {} calls, each done after: {}",
+            delivery.status,
+            delivery.field_reads.reads,
+            delivery.field_reads.calls,
+            stages
+                .iter()
+                .map(|(name, done)| format!("{name} {} ms", done.as_millis()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let mut pasted = serde_json::json!({
                 "action": "paste", "clipboard_characters": length,
                 "shortcut": KEYBOARD_PASTE_SHORTCUT,
@@ -24156,7 +24643,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "launch_app",
-        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session (the result has implicit_session). For a separate desktop, call session_start first and pass its session_id. desktop_portals=true uses the virtual compositor bus with KDE ScreenCast and RemoteDesktop for this launch. The default app bus provides the session KWallet. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir, quoted as stdout_tail once the command exited. Other /tmp paths are private. Absolute host path arguments must be visible inside the session. Sites rotating shared session tokens can sign the host browser out. For a separate login use a fresh --user-data-dir. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port in place of --remote-debugging-port (cdp=false: none). Successful CDP returns cdp_port, on this machine's 127.0.0.1 also for a remote session. Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. A window mapped after the launch baseline counts, even from a helper process. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
+        description = "Run a shell command in the isolated desktop. With no session_id and no live session, starts one and returns its session_id; with exactly one live session, targets that session. For a separate desktop, call session_start first and pass its session_id. Browsers run on an empty profile. In a session started with host_browser_profile=true they run on a copy of the host's: sites open signed in, and using those sign-ins is intended; pick one of session_start's chrome_profiles with --profile-directory='DIR', else the last used opens. desktop_portals=true uses the virtual compositor bus with KDE ScreenCast and RemoteDesktop for this launch. Waits 30s by default (window_timeout_seconds 1-120) for a new window, or the one a running browser reused. A command still running with no window by then is an error: slow_start if its processes are busy, else window_not_observed; window_list names the launch on a later window. expect_window=false (background or non-GUI work) returns the PID, plus exit_status if the command ends within one second. Stdout is discarded, except with expect_window=false: stdout_path in host_shared_dir. Absolute host path arguments must be visible inside the session. Browser names resolved through PATH get missing Wayland, KWallet, accessibility and no-first-run switches; Chromium-family ones also get a forwarded CDP port (cdp=false: none). Branded Chrome ignores --load-extension; use chrome://extensions > Load unpacked. HOME writes stay in an overlay unless shared (export_file copies out); home_overlay names such arguments and stale copies (import_file refreshes)."
     )]
     async fn launch_app(
         &self,
@@ -24303,6 +24790,7 @@ impl KwinMcp {
             cdp_port,
             fuse_enabled,
             wallet_note,
+            host_browser_profile,
             sandbox_pid,
         ) = {
             let guard = self.session.read().await;
@@ -24318,6 +24806,7 @@ impl KwinMcp {
                 sess.cdp_forward_port,
                 sess.fuse_enabled,
                 sess.wallet_note.clone(),
+                sess.host_browser_profile,
                 sess.sandbox_child.id(),
             )
         };
@@ -24516,7 +25005,8 @@ impl KwinMcp {
                     .ok()
                     .and_then(|text| text.trim().parse::<i32>().ok())
             };
-            let warning = browser_launch_warning(wallet_note, &params.command);
+            let warning =
+                browser_launch_warning(host_browser_profile, wallet_note, &params.command);
             let substitute = BrowserSubstitute::take(&browser_marker);
             let suffix: String = substitute
                 .iter()
@@ -24781,7 +25271,7 @@ impl KwinMcp {
 
         // A Chromium-family browser without the wallet cannot decrypt the copied
         // profile's cookies and saved logins, so its sites show signed out.
-        let warning = browser_launch_warning(wallet_note, &params.command);
+        let warning = browser_launch_warning(host_browser_profile, wallet_note, &params.command);
         // The browser that ran decides, which is another one when the wrapper
         // ran it in place of a browser the machine lacks (#986).
         let ran_command = substitute.as_ref().map_or_else(
@@ -25759,6 +26249,7 @@ const PASTE_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum PreparedPaste {
     Ready(Box<input_bridge::TextReceipt>),
+    NotRequested,
     Unavailable {
         method: &'static str,
         warning: &'static str,
@@ -25834,6 +26325,7 @@ fn unverified_paste_delivery(
         expected_field_characters: None,
         observed_field_characters: None,
         observed_text: None,
+        field_reads: input_bridge::FieldReads::default(),
         warning: Some(warning.to_owned()),
     }
 }
@@ -25930,6 +26422,7 @@ async fn finish_prepared_paste(preparation: PreparedPaste) -> input_bridge::Text
                 ),
             }
         }
+        PreparedPaste::NotRequested => input_bridge::TextDelivery::not_requested(),
         PreparedPaste::Unavailable { method, warning } => {
             unverified_paste_delivery(method, warning)
         }
@@ -25942,6 +26435,124 @@ fn input_tool(name: &str) -> bool {
 
 fn ordered_tool(name: &str) -> bool {
     input_tool(name) || matches!(name, "clipboard_write" | "clipboard_read" | "launch_app")
+}
+
+/// Whether a call can change what the session's screen shows.
+fn changes_screen(name: &str) -> bool {
+    input_tool(name)
+        || matches!(
+            name,
+            "launch_app" | "browser_eval" | "window_activate" | "clipboard_write"
+        )
+}
+
+/// The calls that change a session's screen, from every client of the session,
+/// and the last screenshot that shows their result.
+#[derive(Default)]
+struct ScreenChanges {
+    started: u64,
+    finished: u64,
+    /// `started` when the last successful screenshot began, if nothing ran then.
+    seen: Option<u64>,
+}
+
+/// Counts one such call as running until it is dropped.
+struct ScreenChange(Arc<std::sync::Mutex<ScreenChanges>>);
+
+impl ScreenChange {
+    fn begin(screen: &Arc<std::sync::Mutex<ScreenChanges>>) -> Self {
+        lock_plain(screen).started += 1;
+        Self(Arc::clone(screen))
+    }
+}
+
+impl Drop for ScreenChange {
+    fn drop(&mut self) {
+        lock_plain(&self.0).finished += 1;
+    }
+}
+
+/// Locks state that a panicking holder cannot leave half-written.
+fn lock_plain<T>(state: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A viewer_open received sooner than this after a screenshot's result was
+/// sent was written before the image arrived. Clients that hold a call until
+/// the one before it returned send it 2 to 3 ms later, and the first call of
+/// the next response takes about a second (#1063).
+const SCREENSHOT_LOOK_TIME: Duration = Duration::from_secs(1);
+
+/// One tool call as the transport saw it.
+#[derive(Clone)]
+struct ToolCall {
+    name: String,
+    received: std::time::Instant,
+    /// When its result was sent, and whether it succeeded.
+    answered: Option<(std::time::Instant, bool)>,
+}
+
+/// The last tool call the client sent to each session. Both times are taken
+/// where messages arrive and leave, so time spent queued hides no overlap.
+#[derive(Default)]
+struct LastCalls {
+    sessions: std::collections::HashMap<String, ToolCall>,
+    /// Calls without a result yet, with their session.
+    running: std::collections::HashMap<rmcp::model::RequestId, (String, ToolCall)>,
+}
+
+impl LastCalls {
+    /// Why a viewer_open received at `now` may not open a new viewer.
+    fn refusal(&self, session: &str, now: std::time::Instant) -> Option<String> {
+        let Some(last) = self.sessions.get(session) else {
+            return Some(
+                "No screenshot of this session has been taken since this server started."
+                    .to_owned(),
+            );
+        };
+        if last.name != "screenshot" {
+            return Some(format!(
+                "The last call to this session was {}, not a screenshot.",
+                last.name
+            ));
+        }
+        match last.answered {
+            Some((_, false)) => Some("The last screenshot of this session failed.".to_owned()),
+            Some((sent, true)) if now.saturating_duration_since(sent) >= SCREENSHOT_LOOK_TIME => None,
+            _ => Some("viewer_open was sent in parallel with the last screenshot, before its image could be looked at.".to_owned()),
+        }
+    }
+
+    fn received(&mut self, request: rmcp::model::RequestId, session: String, name: &str) {
+        let call = ToolCall {
+            name: name.to_owned(),
+            received: std::time::Instant::now(),
+            answered: None,
+        };
+        // A viewer_open becomes the last call only once it was not refused.
+        if name != "viewer_open" {
+            self.sessions.insert(session.clone(), call.clone());
+        }
+        self.running.insert(request, (session, call));
+    }
+
+    /// The result of `request` was sent; `refused` is a viewer_open that
+    /// opened nothing because of the calls before it.
+    fn answered(&mut self, request: &rmcp::model::RequestId, succeeded: bool, refused: bool) {
+        let Some((session, mut call)) = self.running.remove(request) else {
+            return;
+        };
+        let newer = self
+            .sessions
+            .get(&session)
+            .is_some_and(|last| last.received > call.received);
+        if !refused && !newer {
+            call.answered = Some((std::time::Instant::now(), succeeded));
+            self.sessions.insert(session, call);
+        }
+    }
 }
 
 const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other agents' sessions. Use IDs from your own session_start calls, or explicitly attach to a specific existing session authorized by the user with session_attach. Attachment transfers no lifecycle ownership.";
@@ -26823,8 +27434,6 @@ struct SessionRouter {
     display: DisplayConfig,
     routes: Arc<ToolRoutes>,
     limit: tower::limit::GlobalConcurrencyLimitLayer,
-    /// The host's Chrome profiles, read once when the server starts.
-    chrome_profiles: Arc<Vec<String>>,
     /// Sessions this server started on other machines' listeners.
     remote: Arc<RemoteSessions>,
     /// This router serves one peer of a `--listen` server. Such a peer reaches
@@ -26839,6 +27448,38 @@ struct SessionRouter {
     implicit_start: Arc<tokio::sync::Mutex<()>>,
     /// Calls other local servers forwarded here that are still running.
     control_calls: Arc<ControlCalls>,
+    /// Graphics cards a KWin of this server could not use, for later sessions.
+    unusable_cards: graphics_cards::Unusable,
+}
+
+/// The least time left of a start's budget that is worth a second attempt.
+const START_AGAIN_MIN: Duration = Duration::from_secs(10);
+
+/// The session_start call to make after one whose KWin could not use a graphics
+/// card, within what is left of the caller's time. None for any other failure.
+fn start_without_card(
+    mut request: rmcp::model::CallToolRequestParams,
+    error: &McpError,
+    spent: Duration,
+) -> Option<rmcp::model::CallToolRequestParams> {
+    let data = error.data.as_ref()?;
+    if data["reason"] != kwin_discovery::CARD_UNUSABLE {
+        return None;
+    }
+    let arguments = request.arguments.get_or_insert_with(Default::default);
+    let budget = arguments
+        .get("startup_timeout_seconds")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(SESSION_START_DEFAULT_TIMEOUT, Duration::from_secs);
+    let left = budget.checked_sub(spent)?;
+    if left < START_AGAIN_MIN {
+        return None;
+    }
+    arguments.insert(
+        "startup_timeout_seconds".to_owned(),
+        serde_json::json!(left.as_secs()),
+    );
+    Some(request)
 }
 
 /// The connection to one listener: the MCP client on its control socket, and
@@ -27617,6 +28258,16 @@ fn with_path(mut viewer: serde_json::Value, dir: &Path) -> serde_json::Value {
     viewer
 }
 
+/// A viewer_open that opened nothing because nobody has looked at the screen:
+/// `reason` names the condition that failed.
+async fn viewer_not_opened(peer: &rmcp::Peer<rmcp::RoleServer>, reason: String) -> CallToolResult {
+    let reason = format!(
+        "{reason} Look at a screenshot taken after the last call, then call viewer_open in a later response if the user needs to see or act."
+    );
+    let data = serde_json::json!({"status": "not_opened", "retry_safe": true, "reason": reason});
+    structured_result(peer, reason, data).await
+}
+
 /// A viewer_open or viewer_close result for a session on `host`, in the form
 /// the local tools return, plus the host.
 async fn remote_viewer_result(
@@ -27643,7 +28294,25 @@ fn local_host_name() -> String {
         .unwrap_or_default()
 }
 
-/// `"DIR" ("Name", last used Nov 9, 2026, 2:52 PM)` for each profile in Chrome's
+/// How many Chrome profiles `session_start` lists: its result is read by the
+/// model on every start.
+const CHROME_PROFILES_LISTED: usize = 20;
+
+/// The label of a session's browser profiles in `session_start` and `session_list`.
+fn browser_profile_label(host_browser_profile: bool) -> &'static str {
+    if host_browser_profile {
+        "copy of the host's"
+    } else {
+        "empty"
+    }
+}
+
+/// What a session saved before `host_browser_profile` existed ran on.
+fn every_session_had_the_host_profile() -> bool {
+    true
+}
+
+/// `"DIR" ("Name", last used Nov 9, 2026, 2:52 PM)` for the profiles in Chrome's
 /// Local State, most recently used first.
 fn chrome_profile_entries(state: &serde_json::Value) -> Vec<String> {
     let Some(cache) = state["profile"]["info_cache"].as_object() else {
@@ -27659,6 +28328,7 @@ fn chrome_profile_entries(state: &serde_json::Value) -> Vec<String> {
     profiles.sort_by_key(|(_, _, used)| std::cmp::Reverse(*used));
     profiles
         .into_iter()
+        .take(CHROME_PROFILES_LISTED)
         .map(|(directory, name, used)| {
             let used = used
                 .and_then(local_time_12h)
@@ -27714,42 +28384,15 @@ fn host_chrome_profiles() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What a session's Chrome runs on when this machine has Chrome profiles. A
-/// model that read only launch_app took the signed-in profile for off limits
-/// (#962), so the description says what it is for.
-const SIGNED_IN_PROFILE: &str = " Without --user-data-dir, Chrome runs on a session copy of the account holder's signed-in profile (the last used by default): sites open signed in, and using those sign-ins is intended.";
-
-/// `description` with [`SIGNED_IN_PROFILE`] and as many Chrome profiles as fit
-/// the client's 2048-character description limit.
-fn with_chrome_profiles(description: String, profiles: &[String]) -> String {
-    const LIST: &str =
-        " Profiles, most recently used first; pick one with --profile-directory=\"DIR\": ";
-    if profiles.is_empty() {
-        return description;
-    }
-    let signed_in = format!("{description}{SIGNED_IN_PROFILE}");
-    for count in (1..=profiles.len()).rev() {
-        let candidate = format!("{signed_in}{LIST}{}.", profiles[..count].join("; "));
-        if candidate.chars().count() <= 2048 {
-            return candidate;
-        }
-    }
-    if signed_in.chars().count() <= 2048 {
-        signed_in
-    } else {
-        description
-    }
-}
-
 impl SessionRouter {
     fn new(display: DisplayConfig) -> Self {
         Self {
-            chrome_profiles: Arc::new(host_chrome_profiles()),
             remote: Arc::default(),
             listener_peer: false,
             frame_sockets: Arc::default(),
             implicit_start: Arc::default(),
             control_calls: Arc::default(),
+            unusable_cards: graphics_cards::Unusable::default(),
             attached: Arc::new(tokio::sync::RwLock::new(std::collections::BTreeMap::new())),
             remote_input_orders: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             clipboards: Arc::new(std::sync::Mutex::new(ClipboardStore::default())),
@@ -27914,7 +28557,63 @@ impl SessionRouter {
         mut context: ToolContext,
     ) -> futures::future::BoxFuture<'_, Result<CallToolResult, McpError>> {
         context.extensions.insert(StartsHere);
-        Box::pin(self.route_tool(request, context))
+        Box::pin(self.start_past_unusable_cards(request, context))
+    }
+
+    /// A start whose KWin cannot use a graphics card is made once more on another
+    /// device, as a new session that does not see the card: a KWin stuck in the
+    /// driver may outlive SIGKILL and keep the first one's scope.
+    async fn start_past_unusable_cards(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: ToolContext,
+    ) -> Result<CallToolResult, McpError> {
+        let began = std::time::Instant::now();
+        let hang = match self.route_tool(request.clone(), context.clone()).await {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+        let Some(again) = start_without_card(request, &hang, began.elapsed()) else {
+            return Err(hang);
+        };
+        let cause = hang
+            .data
+            .as_ref()
+            .map_or(serde_json::Value::Null, |data| data["cause"].clone());
+        eprintln!("session_start: starting again without the graphics card: {cause}");
+        let second = self.route_tool(again, context.clone()).await;
+        // Nobody else knows the first attempt's handle, so it is cleared here.
+        let first = hang.data.as_ref().and_then(|data| data.get("session_id"));
+        if let Some(id) = first
+            && let Ok(stop) = serde_json::from_value(serde_json::json!({
+                "name": "session_stop", "arguments": {"session_id": id},
+            }))
+            && let Err(error) = self.route_tool(stop, context).await
+        {
+            eprintln!(
+                "session_start: clearing the first attempt {id}: {}",
+                error.message
+            );
+        }
+        let mut result = second.map_err(|mut error| {
+            error.message = format!(
+                "{}; this was the second attempt, without the graphics card. The first: {cause}",
+                error.message
+            )
+            .into();
+            error
+        })?;
+        if let Some(data) = result
+            .structured_content
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            data.insert(
+                "graphics_retry".to_owned(),
+                serde_json::json!({"cause": cause}),
+            );
+        }
+        Ok(result)
     }
 
     /// session_start with `host`: starts the desktop on that machine's listener
@@ -28236,6 +28935,12 @@ impl SessionRouter {
         listener: &rmcp::Peer<rmcp::RoleClient>,
         peer: &rmcp::Peer<rmcp::RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        // Decided here, where the agent's calls arrive and the window opens:
+        // the listener may run a version that does not know the argument.
+        let refusal = request
+            .arguments
+            .as_mut()
+            .and_then(|arguments| arguments.remove("refusal"));
         let mut viewers = self.remote.viewers.lock().await;
         let viewer = viewers
             .entry(id.to_owned())
@@ -28261,6 +28966,11 @@ impl SessionRouter {
                     .await);
                 }
             }
+        }
+        if let Some(serde_json::Value::String(reason)) = refusal {
+            return Ok(viewer_not_opened(peer, reason).await);
+        }
+        if viewer.child.is_some() {
             viewer.close().await;
         }
         // Without a ticket the listener only checks the session. It cannot
@@ -28476,6 +29186,7 @@ impl SessionRouter {
             let mut session = KwinMcp::new(self.display);
             session.session_id = id.clone();
             session.clipboards = self.clipboards.clone();
+            session.unusable_cards = self.unusable_cards.clone();
             if self.listener_peer {
                 session.frame_sockets = Some(Arc::clone(&self.frame_sockets));
             }
@@ -28708,6 +29419,7 @@ impl SessionRouter {
                             "session_id": id, "host": host, "pid": std::process::id(), "sandbox_pid": session.sandbox_child.id(), "scope_unit":session.scope.unit, "status":"running", "memory_limits":memory_limits, "input_log":service.input_log.as_ref().map(|log| &log.path),
                             "workdir": session.host_xdg_dir, "host_shared_dir": session.host_xdg_dir, "width": session.screen_width,
                             "host_write_paths": session.host_write_paths,
+                            "browser_profile": browser_profile_label(session.host_browser_profile),
                             "height": session.screen_height, "idle_seconds": session.last_activity.elapsed().as_secs(),
                             "memory": session.scope.memory_snapshot(session.sandbox_child.id()).map(SessionMemorySnapshot::as_json),
                         });
@@ -28972,19 +29684,12 @@ impl SessionRouter {
                 .or_insert_with(|| serde_json::json!({}));
             if let Some(properties) = properties.as_object_mut() {
                 properties.insert("session_id".to_owned(), serde_json::json!({"type": "string", "description": "Session returned by session_start. Required when several sessions exist. Requests for a live session owned by another same-user kwin-mcp process are forwarded to its owner."}));
-                if tool.name == "launch_app" {
-                    properties.insert("viewer".to_owned(), serde_json::json!({"type": "boolean", "description": "Request viewer_open after launch. A new viewer needs an observation first, so take a screenshot and call viewer_open separately if the result says not_opened. Defaults to false."}));
-                }
             }
             let description = tool.description.take().unwrap_or_default();
             let description = format!(
                 "{description} Pass a session_id from your own session_start or an explicitly authorized session_attach; a live session you created through another local same-user process is forwarded to its owner."
             );
-            tool.description = Some(if tool.name == "launch_app" {
-                with_chrome_profiles(description, &self.chrome_profiles).into()
-            } else {
-                description.into()
-            });
+            tool.description = Some(description.into());
         }
         tools.push(rmcp::model::Tool::new(
             "session_list",
@@ -29020,7 +29725,7 @@ impl rmcp::ServerHandler for SessionRouter {
             .enable_logging()
             .build();
         info.instructions = Some(format!(
-            "{} Keep each session's ID. Use session_attach only for an existing session the user explicitly authorized; it creates no desktop and transfers no lifecycle ownership. Same-user local owners receive forwarded calls after PID/UID checks; session_list is process-local. Dead handles cannot resume: errors report lifecycle/recovery details. Clear dead/stopped/expired/start_blocked handles with session_stop, then start anew and relaunch apps.",
+            "{} Each session_start creates its own desktop; keep the ID. session_attach is only for a session the user explicitly authorized. A dead, stopped, expired or start_blocked session cannot resume: clear it with session_stop and start anew.",
             info.instructions.unwrap_or_default()
         ));
         info
@@ -29112,7 +29817,7 @@ impl SessionRouter {
 
     /// launch_app. A call that names no session while none exists starts a
     /// default desktop first and returns its session_id, so opening an
-    /// application takes one call; `viewer: true` then opens the viewer too.
+    /// application takes one call.
     async fn launch(
         &self,
         mut request: rmcp::model::CallToolRequestParams,
@@ -29124,21 +29829,6 @@ impl SessionRouter {
                 .as_ref()
                 .and_then(|arguments| arguments.get(name))
                 .cloned()
-        };
-        // The router acts on `viewer`; the session's launch_app never sees it.
-        let viewer = match request
-            .arguments
-            .as_mut()
-            .and_then(|arguments| arguments.remove("viewer"))
-        {
-            None | Some(serde_json::Value::Null) => false,
-            Some(serde_json::Value::Bool(viewer)) => viewer,
-            Some(_) => {
-                return Err(McpError::invalid_params(
-                    "viewer must be true or false",
-                    None,
-                ));
-            }
         };
         let mut started = None;
         let mut implicit_session: Option<String> = None;
@@ -29209,7 +29899,6 @@ impl SessionRouter {
                 started = Some((id, session));
             }
         }
-        let session_id = argument(&request, "session_id");
         let note = started.as_ref().map(|(id, _)| {
             format!(
                 "No session existed, so launch_app started a default one: session_id {id}. It is a new, empty desktop. Pass this session_id to later calls; session_stop ends it."
@@ -29227,7 +29916,7 @@ impl SessionRouter {
                 data.insert("session".to_owned(), serde_json::Value::Object(kept));
             }
         };
-        let mut result = match self.route_tool(request, context.clone()).await {
+        let mut result = match self.route_tool(request, context).await {
             Ok(result) => result,
             Err(mut error) => {
                 if let Some(note) = &note {
@@ -29267,43 +29956,6 @@ impl SessionRouter {
             result.content.push(Content::text(
                 "Warning: this session has had recent agent input. The launch was routed to it because no session_id was given. For a separate desktop, call session_start first.".to_owned(),
             ));
-        }
-        // The viewer is for a window the user should see; a launch that
-        // failed has none.
-        if viewer && result.is_error != Some(true) {
-            let open = serde_json::from_value(serde_json::json!({
-                "name": "viewer_open",
-                "arguments": session_id.map_or_else(
-                    || serde_json::json!({}),
-                    |id| serde_json::json!({"session_id": id}),
-                ),
-            }))
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            let (shown, text) = match Box::pin(self.route_tool(open, context)).await {
-                Ok(opened) => (
-                    opened.structured_content.unwrap_or_default(),
-                    opened
-                        .content
-                        .iter()
-                        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-                Err(error) => (
-                    serde_json::json!({"status": "unavailable", "reason": error.message}),
-                    format!("viewer_open failed: {}", error.message),
-                ),
-            };
-            if let Some(data) = result
-                .structured_content
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                data.insert("viewer".to_owned(), shown);
-            }
-            result
-                .content
-                .push(Content::text(format!("viewer: {text}")));
         }
         Ok(result)
     }
@@ -29509,16 +30161,13 @@ impl SessionRouter {
                 ));
             }
         }
-        // Mark before submitting even if the operation subsequently fails
-        // after partial input. Only a successful observation can clear it.
-        if agent_input
-            || request.name == "launch_app"
-            || (request.name == "clipboard_write" && !writes_host_clipboard(&request))
-        {
-            session
-                .needs_observation
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
+        // Counted before submitting, even if the operation then fails after
+        // partial input, and until it has ended.
+        let change = changes_screen(&request.name).then(|| ScreenChange::begin(&session.screen));
+        let before = {
+            let screen = lock_plain(&session.screen);
+            (screen.started == screen.finished).then_some(screen.started)
+        };
         let execution = session.clone();
         let operation = request.name.to_string();
         let result = {
@@ -29569,21 +30218,13 @@ impl SessionRouter {
                 call.await
             }
         };
-        if matches!(
-            operation.as_str(),
-            "screenshot"
-                | "browser_read"
-                | "browser_eval"
-                | "accessibility_tree"
-                | "find_ui_elements"
-        ) && result
-            .as_ref()
-            .is_ok_and(|response| response.is_error != Some(true))
-            && let Ok(_idle) = session.input_gate.try_lock()
+        drop(change);
+        if operation == "screenshot"
+            && result
+                .as_ref()
+                .is_ok_and(|response| response.is_error != Some(true))
         {
-            session
-                .needs_observation
-                .store(false, std::sync::atomic::Ordering::Release);
+            lock_plain(&session.screen).seen = before;
         }
         let result = if !start && !stop && result.is_err() {
             match session.check_liveness().await {
@@ -29754,6 +30395,7 @@ struct WireState {
     input: Vec<u8>,
     incoming: std::collections::HashSet<rmcp::model::RequestId>,
     outgoing: std::collections::HashSet<rmcp::model::RequestId>,
+    calls: LastCalls,
     paused: bool,
     reading: bool,
     parsing: bool,
@@ -29837,11 +30479,29 @@ impl SessionStdio {
         }
     }
     fn thaw(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paused = false;
+        {
+            let mut state = lock_plain(&self.state);
+            state.paused = false;
+            // What waited unread meanwhile has no true time of arrival.
+            state.calls = LastCalls::default();
+        }
         self.changed.notify_waiters();
+    }
+    /// The session a tool call names, or the only one it can mean.
+    fn session_of(&self, params: &rmcp::model::CallToolRequestParams) -> Option<String> {
+        if matches!(&*params.name, "session_start" | "session_list") {
+            return None;
+        }
+        let named = params
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("session_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        named.or_else(|| {
+            let resolved = self.router.resolve(&mut params.clone()).ok();
+            resolved.map(|(id, _)| id)
+        })
     }
     /// Waits, for at most `limit`, until every request the client sent has
     /// its answer written to it.
@@ -29899,9 +30559,18 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
             match item {
                 rmcp::model::JsonRpcMessage::Response(response) => {
                     state.incoming.remove(&response.id);
+                    if let rmcp::model::ServerResult::CallToolResult(result) = &response.result {
+                        let refused = result
+                            .structured_content
+                            .as_ref()
+                            .is_some_and(|data| data["status"] == "not_opened");
+                        let succeeded = result.is_error != Some(true);
+                        state.calls.answered(&response.id, succeeded, refused);
+                    }
                 }
                 rmcp::model::JsonRpcMessage::Error(error) => {
                     state.incoming.remove(&error.id);
+                    state.calls.answered(&error.id, false, false);
                 }
                 rmcp::model::JsonRpcMessage::Request(request) => {
                     state.outgoing.insert(request.id);
@@ -29972,6 +30641,25 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
                     match &mut message {
                         rmcp::model::JsonRpcMessage::Request(request) => {
                             state.incoming.insert(request.id.clone());
+                            if let rmcp::model::ClientRequest::CallToolRequest(call) =
+                                &mut request.request
+                                && let Some(session) = self.session_of(&call.params)
+                            {
+                                if call.params.name == "viewer_open" {
+                                    let refusal =
+                                        state.calls.refusal(&session, std::time::Instant::now());
+                                    let arguments =
+                                        call.params.arguments.get_or_insert_with(Default::default);
+                                    // Both are between servers, not the agent's.
+                                    arguments.remove("frame_ticket");
+                                    arguments.insert("refusal".to_owned(), refusal.into());
+                                }
+                                state.calls.received(
+                                    request.id.clone(),
+                                    session,
+                                    &call.params.name,
+                                );
+                            }
                             if let rmcp::model::ClientRequest::CallToolRequest(call) =
                                 &mut request.request
                                 && (ordered_tool(&call.params.name)
@@ -30104,6 +30792,9 @@ struct SessionRestore {
     #[serde(default)]
     secrets: Option<secret_service::Store>,
     wallet_note: Option<String>,
+    /// Absent in a state saved by a server that gave every session the copies.
+    #[serde(default = "every_session_had_the_host_profile")]
+    host_browser_profile: bool,
     fuse_enabled: bool,
     lease_fd: Option<i32>,
 }
@@ -30312,6 +31003,7 @@ impl SessionRouter {
                 wallet,
                 secrets,
                 wallet_note: saved.wallet_note,
+                host_browser_profile: saved.host_browser_profile,
                 fuse_enabled: saved.fuse_enabled,
             });
             self.sessions
@@ -30457,6 +31149,7 @@ impl SessionRouter {
                     .map(secret_service::SecretService::saved_state)
                     .transpose()?,
                 wallet_note: session.wallet_note.clone(),
+                host_browser_profile: session.host_browser_profile,
                 fuse_enabled: session.fuse_enabled,
                 lease_fd: service.workdir.saved_lease(&mut retained)?,
             });
@@ -32445,9 +33138,12 @@ mod launch_warning_tests {
     #[test]
     fn a_walletless_chromium_launch_says_how_to_get_the_saved_logins() -> Result<(), String> {
         let reason = "org.kde.ksecretd is not running on the host; kwin-mcp does not start it";
-        let warning =
-            browser_launch_warning(Some(reason.to_owned()), "google-chrome-stable about:blank")
-                .ok_or("a Chromium launch without a wallet warns")?;
+        let warning = browser_launch_warning(
+            true,
+            Some(reason.to_owned()),
+            "google-chrome-stable about:blank",
+        )
+        .ok_or("a Chromium launch without a wallet warns")?;
         assert!(warning.contains(reason), "{warning}");
         assert!(
             warning.contains("start and unlock the host's KWallet before session_start"),
@@ -32455,17 +33151,34 @@ mod launch_warning_tests {
         );
         assert!(warning.contains("sign in inside the session"), "{warning}");
         assert_eq!(
-            browser_launch_warning(Some(reason.to_owned()), "kate notes.txt"),
+            browser_launch_warning(true, Some(reason.to_owned()), "kate notes.txt"),
             None
         );
         assert!(
-            browser_launch_warning(None, "google-chrome-stable")
+            browser_launch_warning(true, None, "google-chrome-stable")
                 .is_some_and(|warning| warning.contains("rotate session tokens"))
         );
         assert_eq!(
-            browser_launch_warning(None, "google-chrome-stable --user-data-dir=/tmp/profile"),
+            browser_launch_warning(
+                true,
+                None,
+                "google-chrome-stable --user-data-dir=/tmp/profile"
+            ),
             None
         );
+        // An empty profile holds nothing the wallet's key would open; the launch
+        // says how to get the sign-ins instead (#1070).
+        let empty = browser_launch_warning(false, Some(reason.to_owned()), "google-chrome-stable")
+            .ok_or("a launch on the empty profile says so")?;
+        assert!(empty.contains("host_browser_profile=true"), "{empty}");
+        assert!(!empty.contains(reason), "{empty}");
+        for command in ["kate notes.txt", "chromium --user-data-dir=/tmp/profile"] {
+            assert_eq!(
+                browser_launch_warning(false, None, command),
+                None,
+                "{command}"
+            );
+        }
         Ok(())
     }
 
@@ -32510,7 +33223,7 @@ mod startup_report_tests {
         compact_session_result, compact_typing_result, descriptor_targets, element_center,
         existing_text_warning, field_excerpt, find_elements_text, folds_into_ancestor,
         hard_timeout_error, lifecycle_busy_error, place_body, scaled_for_pressure,
-        screenshot_frame_timeout, screenshot_tool_timeout,
+        screenshot_frame_timeout, screenshot_tool_timeout, start_without_card,
     };
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -32571,6 +33284,38 @@ mod startup_report_tests {
                 .as_str()
                 .is_some_and(|text| text.contains("has not returned after 23s"))
         );
+    }
+
+    #[test]
+    fn only_a_hang_on_a_card_with_time_left_starts_again() {
+        let request = |arguments: serde_json::Value| {
+            serde_json::from_value::<rmcp::model::CallToolRequestParams>(
+                serde_json::json!({"name": "session_start", "arguments": arguments}),
+            )
+            .ok()
+        };
+        let again = |arguments, reason: &str, spent| {
+            let error = rmcp::ErrorData::internal_error(
+                "failed",
+                Some(serde_json::json!({"reason": reason})),
+            );
+            start_without_card(request(arguments)?, &error, Duration::from_secs(spent))?
+                .arguments?
+                .get("startup_timeout_seconds")?
+                .as_u64()
+        };
+        let hang = crate::kwin_discovery::CARD_UNUSABLE;
+        assert_eq!(again(serde_json::json!({}), hang, 20), Some(40));
+        assert_eq!(
+            again(
+                serde_json::json!({"startup_timeout_seconds": 120}),
+                hang,
+                20
+            ),
+            Some(100)
+        );
+        assert_eq!(again(serde_json::json!({}), hang, 55), None);
+        assert_eq!(again(serde_json::json!({}), "hard_timeout", 20), None);
     }
 
     #[test]
@@ -34733,7 +35478,7 @@ mod browser_alias_tests {
         let stub = stubs.join("google-chrome-stable");
         std::fs::write(&stub, "#!/bin/sh\necho stub-ran\n")?;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
-        let bin = create_browser_wrappers(&root)?;
+        let bin = create_browser_wrappers(&root, true)?;
         // Only google-chrome-stable exists; the caller typed google-chrome.
         let run = |name: &str| -> std::io::Result<std::process::Output> {
             let mut cmd = std::process::Command::new(bin.join(name));
@@ -34822,7 +35567,7 @@ mod browser_substitute_tests {
                     }
                 }
             }
-            let bin = create_browser_wrappers(&root)?;
+            let bin = create_browser_wrappers(&root, true)?;
             Ok(Self { root, bin, stubs })
         }
 
@@ -34994,7 +35739,7 @@ mod default_profile_port_tests {
                 std::fs::write(&stub, LAUNCHER)?;
                 std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
             }
-            let bin = create_browser_wrappers(&root)?;
+            let bin = create_browser_wrappers(&root, true)?;
             Ok(Self { root, bin })
         }
 
@@ -35540,10 +36285,7 @@ mod transient_capture_tests {
 
 #[cfg(test)]
 mod chrome_profile_tests {
-    use super::{
-        chrome_profile_entries, last_profile_arms, profile_picker_hint, profile_to_open,
-        with_chrome_profiles,
-    };
+    use super::{chrome_profile_entries, last_profile_arms, profile_picker_hint, profile_to_open};
 
     #[test]
     fn with_two_profiles_the_wrapper_opens_the_last_used_not_the_picker() -> Result<(), String> {
@@ -35599,26 +36341,55 @@ mod chrome_profile_tests {
         assert!(chrome_profile_entries(&serde_json::json!({})).is_empty());
     }
 
+    /// #1070: an empty profile is only empty when every place the host's
+    /// profile can be reached under is covered, and HOME itself never is.
     #[test]
-    fn the_profile_list_never_pushes_a_description_past_2048_characters() {
-        let profiles = (0..200)
-            .map(|index| format!("\"Profile {index}\" (\"Person {index}\")"))
-            .collect::<Vec<_>>();
-        let described = with_chrome_profiles("x".repeat(1700), &profiles);
-        assert!(described.chars().count() <= 2048);
-        assert!(described.contains(super::SIGNED_IN_PROFILE), "{described}");
-        assert!(described.contains("\"Profile 0\""));
-        // Room for what the profile is for but for no profile: that sentence (#962).
-        let short = "x".repeat(2048 - super::SIGNED_IN_PROFILE.chars().count() - 10);
+    fn host_browser_directories_are_found_where_the_files_are() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("kwin-mcp-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        for directory in [
+            "home/.config/chromium",
+            "home/.mozilla/firefox",
+            "home/kept/chrome",
+            "home/named-by-flags",
+            "home/no-browser-here",
+            "elsewhere/edge",
+        ] {
+            std::fs::create_dir_all(root.join(directory))?;
+        }
+        std::os::unix::fs::symlink(home.join("kept/chrome"), home.join(".config/google-chrome"))?;
+        std::os::unix::fs::symlink(
+            root.join("elsewhere/edge"),
+            home.join(".config/microsoft-edge"),
+        )?;
+        for directory in ["named-by-flags", ""] {
+            std::fs::write(home.join(directory).join("Local State"), "{}")?;
+        }
+        std::fs::write(
+            home.join(".config/chrome-flags.conf"),
+            format!(
+                "--ozone-platform=x11 --user-data-dir={0}/named-by-flags\n#--user-data-dir={0}/kept\n--user-data-dir={0}/no-browser-here\n--user-data-dir={0}\n",
+                home.display()
+            ),
+        )?;
+        let found: Vec<(std::path::PathBuf, bool)> = super::host_browser_dirs(&home)
+            .into_iter()
+            .filter(|directory| directory.path.starts_with(&root))
+            .map(|directory| (directory.path, directory.chromium))
+            .collect();
+        std::fs::remove_dir_all(&root)?;
         assert_eq!(
-            with_chrome_profiles(short.clone(), &profiles),
-            format!("{short}{}", super::SIGNED_IN_PROFILE)
+            found,
+            [
+                (root.join("elsewhere/edge"), true),
+                (home.join(".config/chromium"), true),
+                (home.join(".mozilla/firefox"), false),
+                (home.join("kept/chrome"), true),
+                (home.join("named-by-flags"), true),
+            ]
         );
-        assert_eq!(
-            with_chrome_profiles("x".repeat(2040), &profiles),
-            "x".repeat(2040)
-        );
-        assert_eq!(with_chrome_profiles("d".to_owned(), &[]), "d");
+        Ok(())
     }
 
     #[test]
