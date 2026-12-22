@@ -147,12 +147,8 @@ impl Listener {
         }
     }
 
-    /// Waits until the log has `text` so many times.
     fn logs(&self, text: &str, times: usize, within: Duration) {
-        wait_for(text, within, || {
-            let log = std::fs::read_to_string(&self.log).unwrap_or_default();
-            log.matches(text).count() >= times
-        });
+        wait_for_log(&self.log, text, times, within);
     }
 
     /// The disk folders of the desktops this listener has, which a stop removes.
@@ -166,6 +162,44 @@ impl Listener {
             .map(|entry| entry.path())
             .collect()
     }
+}
+
+/// Waits until `log` has `text` so many times.
+fn wait_for_log(log: &Path, text: &str, times: usize, within: Duration) {
+    wait_for(text, within, || {
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        log.matches(text).count() >= times
+    });
+}
+
+/// Puts `image` in the place of the binary `program`, as an install does.
+fn install(program: &Path, image: &[u8], mode: u32) {
+    let new = program.with_extension("new");
+    std::fs::write(&new, image).expect("write the new binary");
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode))
+        .expect("set the mode of the new binary");
+    std::fs::rename(&new, program).expect("install the new binary");
+}
+
+/// The binary under test with these texts spoiled. To a running server it is a
+/// build from before them.
+fn build_without(marks: &[&str]) -> Vec<u8> {
+    let mut image = std::fs::read(binary()).expect("read the binary");
+    for mark in marks {
+        let at = image
+            .windows(mark.len())
+            .position(|window| window == mark.as_bytes())
+            .unwrap_or_else(|| panic!("the binary has no text '{mark}'"));
+        image[at] ^= 0x20;
+    }
+    image
+}
+
+/// Has the server that runs `program` re-execute itself.
+fn touch(program: &Path) {
+    std::fs::File::open(program)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+        .expect("touch the server binary");
 }
 
 /// Waits until `done`.
@@ -195,8 +229,15 @@ impl Drop for Server {
 
 impl Server {
     fn start(home: &Path) -> Self {
+        Self::start_in(home, &[])
+    }
+
+    /// A server with these variables in its environment.
+    fn start_in(home: &Path, environment: &[(&str, &str)]) -> Self {
         let mut command = kwin_mcp(home);
-        command.stderr(log_file(&log_path(home, "server")));
+        command
+            .envs(environment.iter().copied())
+            .stderr(log_file(&log_path(home, "server")));
         Self::start_command(command)
     }
 
@@ -204,6 +245,10 @@ impl Server {
     /// when the copy changes, and logs to `server.log` in `home`. Returns the
     /// copy's path too.
     fn start_copy(home: &Path) -> (Self, PathBuf) {
+        Self::start_copy_in(home, &[])
+    }
+
+    fn start_copy_in(home: &Path, environment: &[(&str, &str)]) -> (Self, PathBuf) {
         let program = home.join("bin/kwin-mcp");
         std::fs::create_dir_all(home.join("bin")).expect("create the private bin directory");
         std::fs::copy(binary(), &program).expect("copy kwin-mcp");
@@ -213,6 +258,7 @@ impl Server {
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env_remove("XDG_CONFIG_HOME")
             .env("KWIN_MCP_BINARY", &program)
+            .envs(environment.iter().copied())
             .stderr(std::fs::File::create(home.join("server.log")).expect("server log"));
         (Self::start_command(command), program)
     }
@@ -665,9 +711,7 @@ fn a_remote_browsers_cdp_port_is_reachable_on_the_callers_loopback() {
     assert!(answer["result"]["product"].is_string(), "{answer}");
 
     // A re-execution, which every install causes, keeps the forward on its port.
-    std::fs::File::open(&program)
-        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
-        .expect("touch the server binary");
+    touch(&program);
     let log = home.join("server.log");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !std::fs::read_to_string(&log)
@@ -1311,7 +1355,7 @@ fn a_start_whose_connection_is_lost_leaves_no_desktop() {
         ],
     );
     let network = Network::to(&listener.address);
-    let mut server = Server::start(&home);
+    let (mut server, program) = Server::start_copy(&home);
     let under_way = "session_start: test delay at after-bwrap";
     let started = "session_start: EIS ready";
     let gone = Duration::from_secs(30);
@@ -1351,6 +1395,19 @@ fn a_start_whose_connection_is_lost_leaves_no_desktop() {
     assert_eq!(listener.desktops(&home).len(), 1);
     network.mend();
     wait_for("the caller to have the desktop stopped", gone, || {
+        listener.desktops(&home).is_empty()
+    });
+
+    // The same, and the caller is replaced before it is back.
+    lose_a_start(4, false);
+    listener.logs(started, 4, Duration::from_secs(30));
+    std::thread::sleep(Duration::from_secs(2));
+    touch(&program);
+    let log = home.join("server.log");
+    wait_for_log(&log, "reload: reattached", 1, Duration::from_secs(60));
+    assert_eq!(listener.desktops(&home).len(), 1);
+    network.mend();
+    wait_for("the next image to have it stopped", gone, || {
         listener.desktops(&home).is_empty()
     });
 
@@ -1437,6 +1494,217 @@ fn a_stop_under_way_is_finished_when_its_caller_comes_back_or_leaves() {
     assert_eq!(whole_stops(&listener.log), 2);
 
     drop(local);
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A listener that keeps the sessions of a lost caller for longer than a test runs.
+fn patient_listener(home: &Path) -> Listener {
+    let keep = [("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", "300")];
+    Listener::start_in(home, &["--autoclean"], &keep)
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, and pasta"]
+fn a_reload_that_fails_keeps_the_sessions() {
+    let home = home_with_secret("failed-reload", Some("failed-reload-secret-0123456789"));
+    let listener = patient_listener(&home);
+    let network = Network::to(&listener.address);
+    let (mut server, program) = Server::start_copy(&home);
+    let (session, sandbox) = server.start_remote(&network.address);
+
+    // It has none of the marks, so the listener hears that this server ends with
+    // its connection, and then the exec fails.
+    install(&program, b"\x7fELF, and no more", 0o644);
+    let log = home.join("server.log");
+    wait_for_log(
+        &log,
+        "reload: re-execution failed",
+        1,
+        Duration::from_secs(60),
+    );
+    let record = record_with_status(&mut server, &session, "running");
+    assert_eq!(record["sandbox_pid"], sandbox, "{record}");
+
+    // It heard since that this server goes on: a lost connection is one again.
+    network.cut(true);
+    record_with_status(&mut server, &session, "reconnecting");
+    network.mend();
+    let record = record_with_status(&mut server, &session, "running");
+    assert_eq!(record["sandbox_pid"], sandbox, "{record}");
+
+    // A file that nothing is written to yet. A shell would execute it and end.
+    install(&program, b"", 0o755);
+    wait_for_log(
+        &log,
+        "reload: re-execution failed",
+        2,
+        Duration::from_secs(60),
+    );
+    let record = record_with_status(&mut server, &session, "running");
+    assert_eq!(record["sandbox_pid"], sandbox, "{record}");
+
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, and pasta"]
+fn an_older_build_takes_no_session_that_it_could_not_come_back_for() {
+    use kwin_mcp::remote::{ADOPTS_CONTROL_MARK, COMES_BACK_MARK};
+    let home = home_with_secret("older", Some("older-secret-0123456789"));
+    let listener = patient_listener(&home);
+    let network = Network::to(&listener.address);
+    let at_once = Duration::from_secs(60);
+
+    // The network is back, and the server has not dialed again when it is replaced.
+    let seldom = [("KWIN_MCP_TEST_REMOTE_RECONNECT_SECONDS", "120")];
+    let (mut server, program) = Server::start_copy_in(&home, &seldom);
+    let (session, sandbox) = server.start_remote(&network.address);
+    network.cut(true);
+    record_with_status(&mut server, &session, "reconnecting");
+    network.mend();
+    install(
+        &program,
+        &build_without(&[ADOPTS_CONTROL_MARK, COMES_BACK_MARK]),
+        0o755,
+    );
+    assert!(
+        exited(sandbox, at_once),
+        "the listener was not told, although it could be reached"
+    );
+    drop(server);
+
+    // A build that goes on with the connection, but does not know the token: its
+    // sessions run on, and end with it however it ends.
+    let (mut server, program) = Server::start_copy(&home);
+    let (session, sandbox) = server.start_remote(&network.address);
+    install(&program, &build_without(&[COMES_BACK_MARK]), 0o755);
+    let log = home.join("server.log");
+    wait_for_log(
+        &log,
+        "reload: kept the connection",
+        1,
+        Duration::from_secs(60),
+    );
+    let record = record_with_status(&mut server, &session, "running");
+    assert_eq!(record["sandbox_pid"], sandbox, "{record}");
+    signal(&server.child, "KILL");
+    assert!(
+        exited(sandbox, at_once),
+        "the sessions of a build without the token wait for it"
+    );
+
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, and pasta"]
+fn a_client_that_leaves_during_a_reload_takes_its_sessions_along() {
+    let home = home_with_secret("left", Some("left-secret-0123456789"));
+    let listener = patient_listener(&home);
+    let (mut server, program) = Server::start_copy(&home);
+    let (_, sandbox) = server.start_remote(&listener.address);
+
+    // The first thing the next image says is for a client that does not read it.
+    let mut nobody = Command::new("true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run true");
+    let stdout = nobody.stdout.take().expect("stdout of true");
+    let stdin = nobody.stdin.take().expect("stdin of true");
+    drop(std::mem::replace(
+        &mut server.stdout,
+        BufReader::new(stdout),
+    ));
+    touch(&program);
+    let log = home.join("server.log");
+    wait_for_log(&log, "reload: re-executing PID", 1, Duration::from_secs(60));
+    drop(std::mem::replace(&mut server.stdin, stdin));
+    nobody.wait().expect("reap true");
+    assert!(
+        exited(sandbox, Duration::from_secs(30)),
+        "the server ended without a goodbye"
+    );
+
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, and pasta"]
+fn a_session_that_was_given_up_is_stopped_at_its_listener() {
+    let home = home_with_secret("given-up", Some("given-up-secret-0123456789"));
+    let listener = patient_listener(&home);
+    let network = Network::to(&listener.address);
+    let mut server = Server::start_in(&home, &[("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", "4")]);
+    let (session, sandbox) = server.start_remote(&network.address);
+    network.cut(true);
+    record_with_status(&mut server, &session, "connection_lost");
+    network.mend();
+    assert!(
+        !exited(sandbox, Duration::from_secs(1)),
+        "the listener does not have the session any more"
+    );
+    let stopped = server.tool("session_stop", json!({"session_id":session}));
+    let answer = &stopped["result"]["structuredContent"];
+    assert_eq!(answer["session_status"], "connection_lost", "{stopped}");
+    assert_eq!(answer["listener_told"], true, "{stopped}");
+    assert!(
+        exited(sandbox, Duration::from_secs(20)),
+        "session_stop did not reach the listener"
+    );
+
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, and pasta"]
+fn a_second_loss_has_a_time_of_its_own() {
+    let home = home_with_secret("twice", Some("twice-secret-0123456789"));
+    let listener = patient_listener(&home);
+    let network = Network::to(&listener.address);
+    // The server dials at 0, 10 and 20 seconds, and gives a loss up after 12.
+    let mut server = Server::start_in(
+        &home,
+        &[
+            ("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", "12"),
+            ("KWIN_MCP_TEST_REMOTE_RECONNECT_SECONDS", "10"),
+        ],
+    );
+    let host = network.address.clone();
+    let (session, sandbox) = server.start_remote(&host);
+    let began = Instant::now();
+    let until = |seconds: u64| {
+        std::thread::sleep(Duration::from_secs(seconds).saturating_sub(began.elapsed()));
+    };
+    network.cut(true);
+    record_with_status(&mut server, &session, "reconnecting");
+    // Between two of these dials another request opens the connection.
+    until(12);
+    network.mend();
+    refused_start(&mut server, &host);
+    record_with_status(&mut server, &session, "running");
+    network.cut(true);
+    record_with_status(&mut server, &session, "reconnecting");
+    // The dial at 20 seconds fails, 20 seconds after the first loss and 8 after
+    // the second one.
+    until(22);
+    let listed = server.tool("session_list", json!({}));
+    let record = &listed["result"]["structuredContent"]["sessions"][0];
+    assert_eq!(record["status"], "reconnecting", "{listed}");
+    network.mend();
+    let record = record_with_status(&mut server, &session, "running");
+    assert_eq!(record["sandbox_pid"], sandbox, "{record}");
+
     drop(server);
     drop(listener);
     let _ = std::fs::remove_dir_all(home);

@@ -41,8 +41,9 @@ const TICKET_HEADER: &str = "x-kwin-mcp-frame-ticket";
 /// keeps the sessions of a caller it lost for whoever presents the token again
 /// (#1082).
 const CALLER_HEADER: &str = "x-kwin-mcp-caller";
-/// Notification of a caller that ends, so that the listener stops its sessions
-/// at once. A connection that ends without it was lost.
+/// Notification of a caller about the end of its connection. With `ends` true the
+/// caller ends with it, and the listener stops its sessions then; `ends` false
+/// takes that back. A connection that ends without it was lost.
 pub const GOODBYE: &str = "notifications/kwin-mcp/goodbye";
 /// Environment variable that hands a viewer the ticket of its frame socket.
 pub const TICKET_ENV: &str = "KWIN_VIEWER_FRAME_TICKET";
@@ -1127,41 +1128,67 @@ where
 
 /// Text that every kwin-mcp binary with [`adopt_control`] contains.
 pub const ADOPTS_CONTROL_MARK: &str = "kwin-mcp continues on inherited control sockets (1)";
+/// Text that every kwin-mcp binary contains which keeps a caller's token: it opens
+/// a lost connection again for its sessions, and says [`GOODBYE`] when it ends.
+pub const COMES_BACK_MARK: &str = "kwin-mcp comes back to a listener with its token (1)";
 
-/// Whether the kwin-mcp binary at `path` continues on an inherited control
-/// socket. One that does not would hold the descriptor open without knowing
-/// it and pass it to every process it starts, and the listener would keep the
-/// sessions for as long as any of them lived. A server asks this of the binary
-/// it is about to re-execute into, which after an install of an older build
-/// is not its own.
-pub fn adopts_control(path: &std::path::Path) -> bool {
+/// What a kwin-mcp binary does with the connections of the server that is about to
+/// re-execute into it, which after an install of an older build is not its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Heir {
+    /// It continues on an inherited control socket. One that does not would hold
+    /// the descriptor open without knowing it and pass it to every process it
+    /// starts, and the listener would keep the sessions as long as any of them lived.
+    pub adopts_control: bool,
+    /// It comes back for sessions whose connection was lost. Those of one that does
+    /// not have to end with their connection.
+    pub comes_back: bool,
+}
+
+impl Heir {
+    /// The binary at `path`. One that cannot be read does neither.
+    pub fn at(path: &std::path::Path) -> Self {
+        let Ok(image) = std::fs::read(path) else {
+            return Self::default();
+        };
+        Self {
+            adopts_control: contains(&image, ADOPTS_CONTROL_MARK),
+            comes_back: contains(&image, COMES_BACK_MARK),
+        }
+    }
+}
+
+fn contains(image: &[u8], mark: &str) -> bool {
     // Opaque to the optimizer, so the text stays whole in the binary.
-    let mark = std::hint::black_box(ADOPTS_CONTROL_MARK).as_bytes();
+    let mark = std::hint::black_box(mark).as_bytes();
     let Some((first, rest)) = mark.split_first() else {
         return false;
     };
-    std::fs::read(path).is_ok_and(|image| {
-        image
-            .iter()
-            .enumerate()
-            .any(|(at, byte)| byte == first && image.get(at + 1..at + mark.len()) == Some(rest))
-    })
+    image
+        .iter()
+        .enumerate()
+        .any(|(at, byte)| byte == first && image.get(at + 1..at + mark.len()) == Some(rest))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Accepted, DEFAULT_PORT, FrameTracker, Secret, accept, adopt_control, adopts_control,
-        authority, connect, constant_time_eq, new_ticket, parse_listen, valid_ticket,
+        Accepted, DEFAULT_PORT, FrameTracker, Heir, Secret, accept, adopt_control, authority,
+        connect, constant_time_eq, new_ticket, parse_listen, valid_ticket,
     };
     use futures::{SinkExt, StreamExt};
 
     #[test]
-    fn only_a_binary_with_this_code_is_taken_to_adopt_control_sockets() -> Result<(), String> {
+    fn only_a_binary_with_this_code_is_taken_to_keep_connections() -> Result<(), String> {
         let own = std::env::current_exe().map_err(|error| error.to_string())?;
-        assert!(adopts_control(&own), "{}", own.display());
-        assert!(!adopts_control(std::path::Path::new("/proc/self/cmdline")));
-        assert!(!adopts_control(&own.with_extension("missing")));
+        let both = Heir {
+            adopts_control: true,
+            comes_back: true,
+        };
+        assert_eq!(Heir::at(&own), both, "{}", own.display());
+        let other = std::path::Path::new("/proc/self/cmdline");
+        assert_eq!(Heir::at(other), Heir::default());
+        assert_eq!(Heir::at(&own.with_extension("missing")), Heir::default());
         Ok(())
     }
 

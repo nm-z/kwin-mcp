@@ -1485,15 +1485,19 @@ fn a_reexecution_into_a_binary_without_the_handover_closes_the_connection() {
     let (session, workdir) = server.start_session(json!({"host":host, "width":1280, "height":720}));
     let sandbox = server.sandbox(&session);
 
-    // The same build without the text that marks the handover: to the running
-    // server, a binary that would not continue on its sockets.
-    let mark = kwin_mcp::remote::ADOPTS_CONTROL_MARK.as_bytes();
+    // The same build without the texts that mark the handover and the token: to
+    // the running server, a binary from before both.
     let mut image = std::fs::read(&program).expect("read the server binary");
-    let at = image
-        .windows(mark.len())
-        .position(|window| window == mark)
-        .expect("the server binary carries the handover mark");
-    image[at] ^= 0x20;
+    for mark in [
+        kwin_mcp::remote::ADOPTS_CONTROL_MARK,
+        kwin_mcp::remote::COMES_BACK_MARK,
+    ] {
+        let at = image
+            .windows(mark.len())
+            .position(|window| window == mark.as_bytes())
+            .expect("the server binary carries the mark");
+        image[at] ^= 0x20;
+    }
     let replacement = program.with_extension("new");
     std::fs::write(&replacement, image).expect("write the replacement binary");
     std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755))
