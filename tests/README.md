@@ -35,8 +35,12 @@ address first, then with one, then with another. It needs no desktop.
 request (#1026): redirects, 304, memory cache, five 20 MB responses, POST
 bodies, preflight, blocked, refused, cancelled and pending requests, frames,
 workers, a popup, a WebSocket, an EventSource and a navigation. The server logs
-each request and body, and the capture is compared with that log. It is run the
-same way; `KWIN_MCP_E2E_EVIDENCE` keeps the capture, which holds made-up data.
+each request and body, and the capture is compared with that log. Two more cases
+open DevTools beside the page, let its own HAR writer export the same page load,
+and look up each of its values in the capture, once on the local server and once
+on a public site, for which the machine needs the internet. They are run the
+same way; `KWIN_MCP_E2E_EVIDENCE` keeps the captures, which hold made-up data and
+what the public site sends to a new profile.
 
 `tests/default_profile_cdp_e2e.rs` covers the CDP port on the default profile
 of Google Chrome and Microsoft Edge (#948), each case on a synthetic profile in

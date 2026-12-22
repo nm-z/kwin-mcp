@@ -3,7 +3,9 @@
 //! network_start and network_stop record every request of a real Chrome (#1026).
 //! A local server logs each request it gets and each body it sends, and the
 //! capture is checked against that log. All data is made up here: the profile is
-//! new and nothing leaves 127.0.0.1.
+//! new and nothing leaves 127.0.0.1. Two more cases compare the capture with the
+//! export of DevTools itself, which watches the same page load: one on the local
+//! server, one on a public site, for which the machine needs the internet.
 //!
 //! The server binary is `KWIN_MCP_E2E_SERVER` when set, else the one cargo built.
 //! `KWIN_MCP_E2E_EVIDENCE` names a directory that receives the capture.
@@ -11,6 +13,7 @@
 use async_tungstenite::tungstenite;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -105,17 +108,18 @@ struct Log {
     armed: AtomicBool,
 }
 
-fn big() -> Vec<u8> {
+fn big(size: usize) -> Vec<u8> {
     let mut state = 7_u32;
-    let mut bytes = Vec::with_capacity(BIG);
-    while bytes.len() < BIG {
+    let mut bytes = Vec::with_capacity(size);
+    while bytes.len() < size {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         bytes.extend_from_slice(&state.to_le_bytes());
     }
     bytes
 }
 
-fn serve() -> (u16, Arc<Log>) {
+/// Serves the page on a free port, with `size` bytes for each large response.
+fn serve(size: usize) -> (u16, Arc<Log>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
     let port = listener.local_addr().expect("fixture address").port();
     // Nobody listens on this one once it is dropped.
@@ -124,7 +128,7 @@ fn serve() -> (u16, Arc<Log>) {
     let page = Arc::new(PAGE.replace("CLOSED_PORT", &closed.to_string()));
     let log = Arc::new(Log::default());
     let shared = log.clone();
-    let blob = Arc::new(big());
+    let blob = Arc::new(big(size));
     thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
             let (log, blob, page) = (shared.clone(), blob.clone(), page.clone());
@@ -363,6 +367,30 @@ impl Wire {
         result["structuredContent"].clone()
     }
 
+    /// A session with Chrome on `url`, and the answer of launch_app.
+    fn browse(flags: &str, url: &str) -> (Self, Value) {
+        let mut wire = Self::start();
+        let started = wire.done("session_start", json!({"width": 1280, "height": 720}));
+        let text = |name: &str| started[name].as_str().unwrap_or_default().to_owned();
+        wire.session = text("session_id");
+        let profile = format!("{}/profile", text("host_shared_dir"));
+        let command = format!(
+            "google-chrome-stable --user-data-dir={profile} --disable-popup-blocking {flags} {url}"
+        );
+        let launched = wire.done(
+            "launch_app",
+            json!({"window_timeout_seconds": 60, "command": command}),
+        );
+        (wire, launched)
+    }
+
+    /// Where one case leaves its capture.
+    fn output(&self, case: &str) -> PathBuf {
+        std::env::var_os("KWIN_MCP_E2E_EVIDENCE")
+            .map_or_else(|| self.home.join("out"), PathBuf::from)
+            .join(case)
+    }
+
     fn wait_for_title(&mut self, wanted: &str) {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
@@ -516,23 +544,241 @@ fn read_har(path: &Path) -> Vec<Value> {
     entries
 }
 
+/// The DevTools window that Chrome opened with the tab, over a connection to the
+/// browser of its own.
+struct DevTools {
+    socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    session: Option<String>,
+    next_id: u64,
+}
+
+impl DevTools {
+    fn open(port: u64) -> Self {
+        let mut stream =
+            TcpStream::connect(format!("127.0.0.1:{port}")).expect("the browser's CDP port");
+        let request = "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).expect("CDP request");
+        let mut answer = BufReader::new(stream);
+        let mut body = String::new();
+        while !body.ends_with('}') {
+            assert_ne!(
+                answer.read_line(&mut body).expect("CDP answer"),
+                0,
+                "{body}"
+            );
+            body.truncate(body.trim_end().len());
+        }
+        let body = body.get(body.find('{').expect("JSON answer")..);
+        let version: Value = serde_json::from_str(body.expect("JSON answer")).expect("version");
+        let path = version["webSocketDebuggerUrl"].as_str().expect("address");
+        let path = path.splitn(4, '/').nth(3).expect("path").to_owned();
+        let (socket, _) =
+            tungstenite::connect(format!("ws://127.0.0.1:{port}/{path}")).expect("CDP connection");
+        let mut tools = Self {
+            socket,
+            session: None,
+            next_id: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let target = loop {
+            let known = tools.call("Target.getTargets", json!({"filter": [{}]}));
+            let window = known["targetInfos"].as_array().and_then(|targets| {
+                targets.iter().find(|target| {
+                    target["url"]
+                        .as_str()
+                        .is_some_and(|url| url.starts_with("devtools://"))
+                })
+            });
+            if let Some(window) = window {
+                break window["targetId"].clone();
+            }
+            assert!(Instant::now() < deadline, "no DevTools window: {known}");
+            thread::sleep(Duration::from_millis(300));
+        };
+        let attached = tools.call(
+            "Target.attachToTarget",
+            json!({"targetId": target, "flatten": true}),
+        );
+        tools.session = attached["sessionId"].as_str().map(str::to_owned);
+        tools
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let mut command = json!({"id": self.next_id, "method": method, "params": params});
+        if let Some(session) = &self.session {
+            command["sessionId"] = json!(session);
+        }
+        let command = tungstenite::Message::text(command.to_string());
+        self.socket.send(command).expect("CDP command");
+        loop {
+            let message = self.socket.read().expect("CDP message");
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            let mut reply: Value = serde_json::from_str(text).unwrap_or_default();
+            if reply["id"] == self.next_id {
+                assert!(reply["error"].is_null(), "{method}: {reply}");
+                return reply["result"].take();
+            }
+        }
+    }
+
+    /// What an async function with this body returns in the DevTools window.
+    fn run(&mut self, body: &str) -> Value {
+        let mut result = self.call(
+            "Runtime.evaluate",
+            json!({"expression": format!("(async () => {{ {body} }})()"),
+                "awaitPromise": true, "returnByValue": true}),
+        );
+        assert!(result["exceptionDetails"].is_null(), "{result}");
+        result["result"]["value"].take()
+    }
+
+    /// "Export HAR (with sensitive data)", without the dialog that names the file.
+    fn export(&mut self) -> Vec<Value> {
+        let text = self.run(
+            "const har = await import('./models/har/har.js');
+            const logs = await import('./models/logs/logs.js');
+            const parts = [];
+            const stream = {write: async part => { parts.push(part); }, close: async () => {}};
+            const requests = [...logs.NetworkLog.NetworkLog.instance().requests()];
+            await har.Writer.Writer.write(stream, requests, {sanitize: false}, {canceled: false});
+            return parts.join('');",
+        );
+        let mut har: Value =
+            serde_json::from_str(text.as_str().expect("DevTools' HAR")).expect("HAR JSON");
+        let Value::Array(entries) = har["log"]["entries"].take() else {
+            panic!("DevTools exported no entries");
+        };
+        entries
+    }
+}
+
+/// Each value of DevTools' entry that ours has not, by its place: how often, and
+/// the first one with ours.
+fn differ(place: &str, theirs: &Value, ours: &Value, found: &mut BTreeMap<String, (u32, String)>) {
+    let equal = match (theirs.as_f64(), ours.as_f64()) {
+        // Milliseconds, whose last digits depend on the order of the sums.
+        (Some(one), Some(other)) => (one - other).abs() < 0.001,
+        (None, None) => theirs == ours,
+        (Some(_), None) | (None, Some(_)) => false,
+    };
+    if equal {
+        return;
+    }
+    if let (Some(theirs), Some(_)) = (theirs.as_object(), ours.as_object()) {
+        for (name, value) in theirs {
+            differ(&format!("{place}.{name}"), value, &ours[name], found);
+        }
+        return;
+    }
+    if let (Some(one), Some(other)) = (theirs.as_array(), ours.as_array())
+        && one.len() == other.len()
+    {
+        for (one, other) in one.iter().zip(other) {
+            differ(&format!("{place}[]"), one, other, found);
+        }
+        return;
+    }
+    let short = |value: &Value| value.to_string().chars().take(160).collect::<String>();
+    let example = format!("{} for {}", short(ours), short(theirs));
+    found.entry(place.to_owned()).or_insert((0, example)).0 += 1;
+}
+
+/// Loads `url` once under both recorders, `loaded` says when to stop, and
+/// compares each entry of DevTools with ours.
+fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl Fn(&mut Wire)) {
+    let (mut wire, launched) = Wire::browse("--auto-open-devtools-for-tabs", url);
+    let mut tools = DevTools::open(launched["cdp_port"].as_u64().expect("cdp_port"));
+    // The page navigates while it is recorded, and DevTools forgets without this.
+    tools.run(
+        "const common = await import('./core/common/common.js');
+        common.Settings.Settings.instance().moduleSetting('network-log.preserve-log').set(true);
+        const logs = await import('./models/logs/logs.js');
+        logs.NetworkLog.NetworkLog.instance().reset(true);",
+    );
+    armed.store(true, Ordering::SeqCst);
+    wire.done("network_start", json!({"reload": true}));
+    loaded(&mut wire);
+    let theirs = tools.export();
+    let output = wire.output(case);
+    let result = wire.done("network_stop", json!({"destination": output}));
+    let shot = wire.done("screenshot", json!({}));
+    let shot = shot["path"].as_str().expect("screenshot path");
+    std::fs::copy(shot, output.join("devtools.png")).expect("keep the screenshot");
+    std::fs::write(
+        output.join("devtools.har"),
+        json!({"log": {"entries": theirs}}).to_string(),
+    )
+    .expect("keep DevTools' HAR");
+
+    let ours = read_har(&output.join("capture.har"));
+    let mut used = vec![false; ours.len()];
+    let mut found = BTreeMap::new();
+    let mut absent = Vec::new();
+    for entry in &theirs {
+        // The same event gives both their start, so it names the request.
+        let same = |other: &Value| {
+            other["startedDateTime"] == entry["startedDateTime"]
+                && other["request"]["url"] == entry["request"]["url"]
+                && other["request"]["method"] == entry["request"]["method"]
+        };
+        match (0..ours.len()).find(|index| !used[*index] && same(&ours[*index])) {
+            Some(index) => {
+                used[index] = true;
+                differ("", entry, &ours[index], &mut found);
+            }
+            None => absent.push(format!(
+                "{} {}",
+                entry["startedDateTime"], entry["request"]["url"]
+            )),
+        }
+    }
+    // The stack of an asynchronous call: DevTools looks up its parents.
+    found.retain(|place, _| !place.starts_with("._initiator.stack"));
+    eprintln!(
+        "{case}: {} entries of DevTools, {} of ours, {result}",
+        theirs.len(),
+        ours.len()
+    );
+    assert!(!theirs.is_empty(), "DevTools recorded nothing");
+    assert!(
+        absent.is_empty(),
+        "only DevTools has\n{}",
+        absent.join("\n")
+    );
+    let list = found
+        .iter()
+        .map(|(place, (count, example))| format!("{place} ({count}): {example}"));
+    assert!(found.is_empty(), "{}", list.collect::<Vec<_>>().join("\n"));
+}
+
+#[test]
+#[ignore = "requires KDE, KWin and Chrome on the machine"]
+fn the_capture_has_what_devtools_exports() {
+    let (port, log) = serve(64 * 1024);
+    let url = format!("http://127.0.0.1:{port}/page");
+    compare_with_devtools("devtools", &url, &log.armed, |wire| {
+        wire.wait_for_title("finished")
+    });
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, Chrome and the internet"]
+fn the_capture_has_what_devtools_exports_of_a_public_site() {
+    let armed = AtomicBool::new(true);
+    compare_with_devtools("site", "https://www.wikipedia.org/", &armed, |_| {
+        // A public page has no title that says it is done.
+        thread::sleep(Duration::from_secs(15));
+    });
+}
+
 #[test]
 #[ignore = "requires KDE, KWin and Chrome on the machine"]
 fn every_request_of_the_browser_is_in_the_capture() {
-    let (port, log) = serve();
-    let mut wire = Wire::start();
-    let started = wire.done("session_start", json!({"width": 1280, "height": 720}));
-    wire.session = started["session_id"].as_str().expect("session").to_owned();
-    let workdir = started["host_shared_dir"]
-        .as_str()
-        .expect("workdir")
-        .to_owned();
-    wire.done(
-        "launch_app",
-        json!({"window_timeout_seconds": 60, "command": format!(
-            "google-chrome-stable --user-data-dir={workdir}/profile --disable-popup-blocking http://127.0.0.1:{port}/page"
-        )}),
-    );
+    let (port, log) = serve(BIG);
+    let (mut wire, _) = Wire::browse("", &format!("http://127.0.0.1:{port}/page"));
     wire.wait_for_title("idle");
     log.seen.lock().expect("log").clear();
     log.armed.store(true, Ordering::SeqCst);
@@ -550,8 +796,7 @@ fn every_request_of_the_browser_is_in_the_capture() {
     );
     wire.wait_for_title("finished");
 
-    let output = std::env::var_os("KWIN_MCP_E2E_EVIDENCE")
-        .map_or_else(|| wire.home.join("out"), PathBuf::from);
+    let output = wire.output("fixture");
     let taken = output.join("taken");
     std::fs::create_dir_all(&taken).expect("taken directory");
     std::fs::write(taken.join("capture.har"), "mine").expect("file in the way");
