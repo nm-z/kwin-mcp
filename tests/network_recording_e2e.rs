@@ -768,8 +768,18 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
     for entry in &theirs {
         // The same event gives both their start, so it names the request.
         let worker = "_fetchedViaServiceWorker";
+        // Of a new service worker's script Chrome tells each listener by itself,
+        // with the time of that moment as its start.
+        let script = entry["request"]["headers"]
+            .as_array()
+            .is_some_and(|headers| {
+                headers
+                    .iter()
+                    .any(|header| header["name"] == "Service-Worker")
+            });
+        let apart = if script { 0.1 } else { 0.0015 };
         let same = |other: &Value| {
-            (started(other) - started(entry)).abs() < 0.0015
+            (started(other) - started(entry)).abs() < apart
                 && other["request"]["url"] == entry["request"]["url"]
                 && other["request"]["method"] == entry["request"]["method"]
                 && other["response"][worker] == entry["response"][worker]
@@ -785,6 +795,11 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
                 };
                 if full(entry) || !full(&ours[index]) {
                     let mut entry = entry.clone();
+                    if script {
+                        for clock in ["startedDateTime", "time", "timings"] {
+                            entry[clock] = ours[index][clock].clone();
+                        }
+                    }
                     // The capture names this body as missing, and says nothing of it.
                     if ours[index]["_missing"]
                         .to_string()
