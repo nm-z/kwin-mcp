@@ -2877,7 +2877,7 @@ fn browser_window(window: &WindowSnapshot, reached: bool) -> Result<(), String> 
         return Ok(());
     }
     Err(format!(
-        "the active window is {:?} ({}), not a Chromium-family browser, and the session's CDP connection does not reach its process {}",
+        "the active window is {:?} ({}, process {}), not a Chromium-family browser, nor a window of the browser the session's CDP connection reaches",
         window.title, window.resource_class, window.pid
     ))
 }
@@ -7275,7 +7275,7 @@ struct DisplayConfig {
     keep_sessions: Option<Duration>,
     /// Serve other machines' kwin-mcp servers over WebSocket at this address
     /// instead of an MCP client on stdio.
-    listen: Option<std::net::SocketAddr>,
+    listen: Option<remote::Listen>,
     /// Speed in Mb/s of the link to remote viewers, in place of the speed the
     /// routing interface reports; a listener passes it to its frame senders.
     link_mbps: Option<u64>,
@@ -14709,16 +14709,19 @@ struct CdpLink {
     _driver: Arc<CdpDriver>,
     /// The browser process it reaches, as the browser said when it connected.
     pid: Option<i64>,
+    /// False for an Electron program, whose page is the program itself.
+    is_browser: bool,
 }
 
 impl CdpLink {
-    /// Whether the connection reaches browser process `pid`, the client of a
-    /// window as KWin reports it.
+    /// Whether the connection reaches a browser and that is process `pid`, the
+    /// client of a window as KWin reports it.
     async fn reaches(&self, pid: i32) -> bool {
-        match self.pid {
-            Some(own) => own == i64::from(pid),
-            None => cdp_is_process(&self.browser, pid).await,
-        }
+        self.is_browser
+            && match self.pid {
+                Some(own) => own == i64::from(pid),
+                None => cdp_is_process(&self.browser, pid).await,
+            }
     }
 }
 
@@ -14765,6 +14768,29 @@ async fn cdp_browser_pid(browser: &chromiumoxide::Browser) -> Option<i64> {
         .next()
 }
 
+/// Whether the program behind a CDP connection has browser windows with tabs.
+/// launch_app gives Electron programs the port too, and an app can report the
+/// version and user agent of Chrome, but Electron has no command that asks for
+/// the browser window of a tab (#1089). A browser has it, and answers a question
+/// that names no tab with another error.
+async fn cdp_has_browser_windows(browser: &chromiumoxide::Browser) -> Result<bool, String> {
+    use chromiumoxide::cdp::browser_protocol::browser::GetWindowForTargetParams;
+    use chromiumoxide::error::CdpError;
+    /// JSON-RPC's "method not found".
+    const NO_SUCH_COMMAND: i64 = -32601;
+    match tokio::time::timeout(
+        CDP_STEP_TIMEOUT,
+        browser.execute(GetWindowForTargetParams::default()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(true),
+        Ok(Err(CdpError::Chrome(error))) => Ok(error.code != NO_SUCH_COMMAND),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!("no answer within {} s", CDP_STEP_TIMEOUT.as_secs())),
+    }
+}
+
 /// A new CDP connection to the browser on the forwarded `port`.
 async fn cdp_dial(port: u16) -> Result<CdpLink, String> {
     use futures::StreamExt;
@@ -14778,6 +14804,7 @@ async fn cdp_dial(port: u16) -> Result<CdpLink, String> {
     let driver = Arc::new(CdpDriver(driver.abort_handle()));
     let browser = Arc::new(browser);
     let pid = cdp_browser_pid(&browser).await;
+    let is_browser = cdp_has_browser_windows(&browser).await?;
     // The connection attaches to each tab on its own; a tab is reachable only
     // once it has.
     let deadline = tokio::time::Instant::now() + CDP_DIAL_TIMEOUT;
@@ -14802,6 +14829,7 @@ async fn cdp_dial(port: u16) -> Result<CdpLink, String> {
         browser,
         _driver: driver,
         pid,
+        is_browser,
     })
 }
 
@@ -14859,6 +14887,19 @@ impl CdpSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::replace(&mut *kept, link)
+    }
+
+    /// Whether the session's browser is process `pid`. The kept link knows it
+    /// without asking the browser, so a stalled one delays no other window.
+    async fn reaches(&self, pid: i32) -> bool {
+        let link = match self.current() {
+            Some(link) => Some(link),
+            None => self.answering(self.port).await.ok().map(|(link, _)| link),
+        };
+        match link {
+            Some(link) => link.reaches(pid).await,
+            None => false,
+        }
     }
 
     /// A link that answers, with the browser's targets: the kept one, else a
@@ -23143,7 +23184,8 @@ impl KwinMcp {
                 "the active application's identity is unavailable".to_owned(),
             ));
         }
-        let chrome = chromium_resource_class(&snapshot.resource_class);
+        let chrome = browser_window(&snapshot, false).is_ok()
+            || browser_window(&snapshot, sess.cdp.reaches(snapshot.pid).await).is_ok();
         let mut receipt = input_bridge::TextReceipt::capture(
             &sess.atspi_bus_address,
             active.text_window(),
@@ -25045,7 +25087,8 @@ Options:\n\
   --listen ADDRESS[:PORT]  Serve other machines' kwin-mcp servers over WebSocket instead of\n\
                          stdio (default port: {}); peers must present the shared secret in\n\
                          ~/.config/kwin-mcp/remote-secret (mode 0600). A peer's sessions\n\
-                         stop when its connection drops\n\
+                         stop when its connection drops. A network such as 192.168.1.0/24\n\
+                         in place of ADDRESS means the address this machine has in it\n\
   --link-mbps N          With --listen: speed in Mb/s of the link to remote viewers, in\n\
                          place of the routing interface's own (loopback: unlimited). Frames\n\
                          are paced to 90% of it, which the viewers on one interface\n\
@@ -25107,9 +25150,9 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
                 cfg.keep_sessions = Some(parse_minutes_arg(&mut args, "--keep-sessions")?)
             }
             "--listen" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--listen requires ADDRESS[:PORT]".to_owned())?;
+                let value = args.next().ok_or_else(|| {
+                    "--listen requires ADDRESS[:PORT] or NETWORK/PREFIX[:PORT]".to_owned()
+                })?;
                 cfg.listen = Some(remote::parse_listen(&value)?);
             }
             "--link-mbps" => {
@@ -30687,11 +30730,39 @@ async fn serve_listener_peer(
     router.shutdown().await;
 }
 
+/// How often a listener on a network looks whether its address is still there.
+const LISTEN_ADDRESS_CHECK: Duration = Duration::from_secs(5);
+
+/// Binds the first address `listen` has now, if it has one.
+async fn bind_listener(
+    listen: &remote::Listen,
+) -> std::io::Result<Option<tokio::net::TcpListener>> {
+    let Some(address) = listen.addresses().first().copied() else {
+        return Ok(None);
+    };
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    eprintln!(
+        "listen: accepting kwin-mcp peers on ws://{}",
+        listener.local_addr()?
+    );
+    Ok(Some(listener))
+}
+
+/// The next peer; without a listener nobody comes.
+async fn accept_peer(
+    listener: Option<&tokio::net::TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// `--listen`: serve other machines' kwin-mcp servers over WebSocket. Every
 /// session belongs to the connection that started it; none outlives it.
 async fn run_listener(
     display: DisplayConfig,
-    address: std::net::SocketAddr,
+    listen: remote::Listen,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Without the secret every peer would be refused, so do not listen at all.
     let secret = Arc::new(
@@ -30705,11 +30776,10 @@ async fn run_listener(
         .set(process_requests)
         .map_err(|_| "session process owner already exists")?;
     sweep_at_startup(display);
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    eprintln!(
-        "listen: accepting kwin-mcp peers on ws://{}",
-        listener.local_addr()?
-    );
+    let mut listener = bind_listener(&listen).await?;
+    if listener.is_none() {
+        eprintln!("listen: this machine has no address in {listen} yet; waiting for one");
+    }
     let routers = SessionRouter::new(display);
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut peers = tokio::task::JoinSet::new();
@@ -30717,9 +30787,25 @@ async fn run_listener(
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut look = tokio::time::interval(LISTEN_ADDRESS_CHECK);
     let cause = loop {
         tokio::select! {
-            accepted = listener.accept() => match accepted {
+            _ = look.tick(), if matches!(listen, remote::Listen::Network { .. }) => {
+                let held = listener
+                    .as_ref()
+                    .and_then(|listener| listener.local_addr().ok())
+                    .is_some_and(|address| listen.addresses().contains(&address));
+                // The connections over an address that is gone end by their
+                // keepalive, and their sessions with them.
+                if !held {
+                    match bind_listener(&listen).await {
+                        Ok(Some(new)) => listener = Some(new),
+                        Ok(None) => {}
+                        Err(error) => eprintln!("listen: {listen}: {error}"),
+                    }
+                }
+            }
+            accepted = accept_peer(listener.as_ref()) => match accepted {
                 Ok((stream, peer)) => {
                     peers.spawn(serve_listener_peer(
                         routers.for_listener_peer(),
@@ -30764,8 +30850,8 @@ async fn run_listener(
 
 async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::error::Error>> {
     let display = parse_cli_args()?;
-    if let Some(address) = display.listen {
-        return run_listener(display, address).await;
+    if let Some(listen) = display.listen {
+        return run_listener(display, listen).await;
     }
     let client = match restored.as_ref().and_then(|state| state.client_fd) {
         Some(descriptor) => adopt_descriptor(descriptor)?,
@@ -35566,9 +35652,33 @@ mod session_reach_tests {
         std::fs::write(&socket, b"")?;
         let mut plan = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[])?;
         plan.graphical_socket_paths = vec![socket.clone()];
+        let mask = |plan: &super::OverlayPlan| {
+            let mut command = std::process::Command::new("bwrap");
+            plan.add_bwrap_args(&mut command, &home, &[]);
+            let arguments: Vec<_> = command.get_args().map(std::ffi::OsStr::to_owned).collect();
+            arguments
+                .windows(2)
+                .any(|pair| pair[0] == "/dev/null" && pair[1] == socket.as_os_str())
+        };
+        let upper = twin.join("overlay-upper/.local/share/zed");
+        // Overlayfs refuses a whiteout made by hand, and a container's temporary
+        // directory is on one (#1090). The socket keeps its mask there.
+        let takes_whiteouts = nix::sys::stat::mknod(
+            &root.join("probe"),
+            nix::sys::stat::SFlag::S_IFCHR,
+            nix::sys::stat::Mode::empty(),
+            0,
+        )
+        .is_ok();
+        if !takes_whiteouts {
+            assert!(!plan.hide_host_socket(&home, &socket));
+            assert!(!upper.join("zed-stable.sock").exists());
+            assert!(mask(&plan), "a socket that is not hidden keeps its mask");
+            std::fs::remove_dir_all(root)?;
+            return Ok(());
+        }
 
         assert!(plan.hide_host_socket(&home, &socket));
-        let upper = twin.join("overlay-upper/.local/share/zed");
         let whiteout = std::fs::symlink_metadata(upper.join("zed-stable.sock"))?;
         // Overlayfs shows no entry where the upper layer has a 0:0 character device.
         assert!(whiteout.file_type().is_char_device() && whiteout.rdev() == 0);
@@ -35580,14 +35690,6 @@ mod session_reach_tests {
         // Asked again (a restored session), the entry that is there is kept.
         assert!(plan.hide_host_socket(&home, &socket));
 
-        let mask = |plan: &super::OverlayPlan| {
-            let mut command = std::process::Command::new("bwrap");
-            plan.add_bwrap_args(&mut command, &home, &[]);
-            let arguments: Vec<_> = command.get_args().map(std::ffi::OsStr::to_owned).collect();
-            arguments
-                .windows(2)
-                .any(|pair| pair[0] == "/dev/null" && pair[1] == socket.as_os_str())
-        };
         assert!(mask(&plan), "a socket that is not hidden keeps its mask");
         plan.absent_socket_paths = vec![socket.clone()];
         assert!(
