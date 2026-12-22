@@ -4077,11 +4077,12 @@ fn keep_failed_start_log(path: &Path, log: &str) -> std::io::Result<()> {
 
 /// The last lines of a failed start's log, and whether the log has more. What
 /// lies below HOME is private, so a file there is named only in a line that says
-/// why the sandbox ended: the last one, or one of bwrap, which prints when it
-/// gives up.
+/// why the sandbox ended: the last one, or one of bwrap or of this program in
+/// its place, which print when they give up.
 fn startup_log_excerpt(log: &str, home: &str) -> (String, bool) {
     let home = home.trim_end_matches('/');
     let below_home = format!("{home}/");
+    let says_why = |line: &str| line.starts_with("bwrap: ") || line.starts_with("kwin-mcp: ");
     let mut shown = std::collections::VecDeque::new();
     let mut room = STARTUP_EXCERPT_BYTES;
     let mut more = false;
@@ -4091,7 +4092,7 @@ fn startup_log_excerpt(log: &str, home: &str) -> (String, bool) {
         }
         let mut line = match line.split_once(&below_home) {
             Some(_) if home.is_empty() => line.to_owned(),
-            Some((before, path)) if !shown.is_empty() && !line.starts_with("bwrap: ") => {
+            Some((before, path)) if !shown.is_empty() && !says_why(line) => {
                 let after = path
                     .rsplit_once(": ")
                     .filter(|(_, after)| !after.contains(&below_home))
@@ -9035,7 +9036,7 @@ impl KwinMcp {
                     error.message,
                     dir.display()
                 ),
-                None,
+                error.data,
             ),
         }
     }
@@ -32999,7 +33000,13 @@ mod failed_start_log_tests {
     }
 
     #[test]
-    fn a_line_of_bwrap_names_its_file_wherever_it_stands() {
+    fn a_line_of_the_program_that_gave_up_names_its_file_wherever_it_stands() {
+        let log =
+            "kwin-mcp: cannot run /home/someone/bin/bwrap: No such file or directory\nended\n";
+        assert_eq!(
+            startup_log_excerpt(log, HOME).0,
+            "kwin-mcp: cannot run ~/bin/bwrap: No such file or directory\nended"
+        );
         let log = "bwrap: Can't find source path /home/someone/.config/app: No such file or directory\nholder: ended\n";
         assert_eq!(
             startup_log_excerpt(log, "/home/someone/").0,
