@@ -14,6 +14,7 @@
 //!       its window and KWin lists no window for
 //!   a_sign_in_prompt_is_clicked_only_where_it_is_shown   (#1110) refused behind another
 //!       tab, clicked in the window behind another one
+//!   two_sites_prompts_at_one_place_are_named_and_not_clicked   (#1110)
 //!   chromes_permission_prompt_is_clicked_by_name   (#1110)
 //!
 //! Run an ignored case with `systemd-run --user --wait --pipe --collect env
@@ -629,6 +630,12 @@ fn chromes_sign_in_prompt_is_clicked_by_name() {
         "{listed}"
     );
     assert!(reply["error"].is_null(), "{reply}");
+    // The caller reads which site the sign-in was for.
+    assert_eq!(
+        clicked(&reply)["prompt"],
+        "Sign in to 127.0.0.1 with localhost",
+        "{reply}"
+    );
     assert!(signed_in.is_some(), "the click did not sign in: {reply}");
 }
 
@@ -698,6 +705,72 @@ fn a_sign_in_prompt_is_clicked_only_where_it_is_shown() {
             .is_some_and(|title| title.contains("cover-start")),
         "the window in front was clicked: {cover_after}"
     );
+}
+
+/// Two tabs ask for a sign-in to two sites. Chrome gives both titles the same bounds, and
+/// once each tab was in front, both prompts have the same place. The click could sign in
+/// to either site, so it is refused with both titles until one of the tabs is closed.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn two_sites_prompts_at_one_place_are_named_and_not_clicked() {
+    let port = sign_in_site();
+    let mut desk = Desk::start("two-sites", |_| {});
+    desk.launch(&format!(
+        "google-chrome-stable http://localhost:{port}/login"
+    ));
+    desk.shown("Continue as Sam", 40);
+    desk.launch(&format!(
+        "google-chrome-stable http://shop.localhost:{port}/page"
+    ));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut prompts = Value::Null;
+    while prompts != json!(2) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        let found = desk.tool(
+            "find_ui_elements",
+            json!({"query":"Continue as Sam", "role":"button", "timeout_seconds":20}),
+        );
+        prompts = found["result"]["structuredContent"]["matches"].clone();
+    }
+    for key in ["ctrl+shift+tab", "ctrl+tab"] {
+        desk.tool("keyboard_key", json!({"key":key}));
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    desk.evidence("two-sites-before");
+    let either = continue_as(&mut desk);
+    std::thread::sleep(Duration::from_secs(2));
+    let after_refusal = desk.title();
+    // The first tab goes, and with it its prompt.
+    desk.tool("keyboard_key", json!({"key":"ctrl+shift+tab"}));
+    std::thread::sleep(Duration::from_secs(1));
+    desk.tool("keyboard_key", json!({"key":"ctrl+w"}));
+    std::thread::sleep(Duration::from_secs(1));
+    let one = continue_as(&mut desk);
+    let signed_in = desk.window_titled("token signed-in", 10);
+    desk.evidence("two-sites-after");
+
+    assert_eq!(prompts, 2, "both tabs have a prompt");
+    assert_eq!(
+        either["error"]["data"]["cause"], "frame_not_paired_with_window",
+        "{either}"
+    );
+    let refusal = either["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        refusal.contains("Sign in to 127.0.0.1 with localhost")
+            && refusal.contains("Sign in to shop.localhost with localhost"),
+        "the refusal names both: {refusal}"
+    );
+    assert!(
+        after_refusal.contains("asking"),
+        "a refused click signed in: {after_refusal}"
+    );
+    assert!(one["error"].is_null(), "{one}");
+    assert_eq!(
+        clicked(&one)["prompt"],
+        "Sign in to shop.localhost with localhost",
+        "{one}"
+    );
+    assert!(signed_in.is_some(), "no sign-in after {one}");
 }
 
 #[test]
