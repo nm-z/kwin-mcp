@@ -27423,6 +27423,16 @@ async fn viewer_closed_with_session(
     .await
 }
 
+/// A running desktop as [`SessionRouter::relieve_host`] sees it.
+struct MemoryDesktop {
+    id: String,
+    service: KwinMcp,
+    directory: PathBuf,
+    idle: Duration,
+    /// RAM and swap, in bytes.
+    held: u64,
+}
+
 #[derive(Clone)]
 struct SessionRouter {
     attached: Arc<tokio::sync::RwLock<std::collections::BTreeMap<String, AttachedSession>>>,
@@ -29795,16 +29805,6 @@ const IMPLICIT_SESSION_FIELDS: &[&str] = &[
     "placement",
     "warning",
 ];
-
-/// A running desktop as [`SessionRouter::relieve_host`] sees it.
-struct MemoryDesktop {
-    id: String,
-    service: KwinMcp,
-    directory: PathBuf,
-    idle: Duration,
-    /// RAM and swap, in bytes.
-    held: u64,
-}
 
 impl SessionRouter {
     /// Sessions this server uses without holding their desktop: started on
