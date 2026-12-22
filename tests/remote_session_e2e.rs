@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A private HOME holding the shared secret, under `KWIN_MCP_TEST_TMPDIR` or
@@ -766,25 +767,135 @@ fn a_listener_on_a_network_follows_the_address_of_its_machine() {
 
 // ── The machine with the most room (#1075) ──────────────────────────────
 
-/// Stands in for the command that ranks machines. It answers from `order`, one
-/// line per machine (name, room, available MiB), best first, and writes down
-/// each call in `calls`.
-const PLACE: &str = r#"#!/bin/bash
-dir=${0%/*}
-echo "$*" >> "$dir/calls"
-[ "$1" = --free ] && exit 0
-among=",$4," machines= host=null
-while read -r name room mib; do
-	case "$among" in *",$name,"*) ;; *) continue ;; esac
-	machines+="${machines:+,}{\"name\":\"$name\",\"here\":false,\"room\":$room,\"available_mib\":$mib,\"idle_cpu_percent\":50,\"free_disk_mib\":9000,\"pending\":0,\"reason\":\"$mib MiB available\"}"
-	[ "$host" = null ] && [ "$room" = true ] && host="\"$name\""
-done < "$dir/order"
-if [ "$host" = null ]; then
-	printf '{"machines":[%s],"host":null,"place":null}\n' "$machines"
-	exit 3
-fi
-printf '{"machines":[%s],"host":%s,"place":"place-%s"}\n' "$machines" "$host" "$(wc -l < "$dir/calls")"
-"#;
+/// Stands in for the daemon that knows the room of the machines: it answers the
+/// messages that src/placement.rs sends. `rows` has one machine each (name,
+/// room, available MiB), best first, and `said` every message it got.
+struct Placement {
+    socket: PathBuf,
+    rows: Arc<Mutex<Vec<(&'static str, bool, u64)>>>,
+    said: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Placement {
+    /// The daemon of the machine `here`.
+    fn start(home: &Path, here: &'static str) -> Self {
+        let socket = home.join("placement.sock");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket).expect("placement daemon's socket");
+        let placement = Self {
+            socket,
+            rows: Arc::default(),
+            said: Arc::default(),
+        };
+        let (rows, said) = (placement.rows.clone(), placement.said.clone());
+        std::thread::spawn(move || {
+            for mut caller in listener.incoming().flatten() {
+                let mut line = String::new();
+                BufReader::new(&caller)
+                    .read_line(&mut line)
+                    .expect("a message");
+                let message: Value = serde_json::from_str(&line).expect("a message in JSON");
+                let answer = Self::answer(here, &rows.lock().expect("rows"), &message);
+                said.lock().expect("messages").push(message);
+                // A caller that is gone already does not matter.
+                let _ = writeln!(caller, "{answer}");
+            }
+        });
+        placement
+    }
+
+    fn answer(here: &str, rows: &[(&str, bool, u64)], message: &Value) -> Value {
+        if message["op"] != "place" {
+            return json!({"v":1, "id":message["id"], "ok":true});
+        }
+        let counts = |name: &str| match message["target"].as_str() {
+            Some("local") => name == here,
+            Some(target) => name == target,
+            None => !message["not"]
+                .as_array()
+                .is_some_and(|not| not.iter().any(|gone| gone == name)),
+        };
+        let asked: Vec<_> = rows.iter().filter(|(name, ..)| counts(name)).collect();
+        let targets: Vec<Value> = asked
+            .iter()
+            .map(|(name, room, mib)| {
+                json!({
+                    "name":name, "room":room, "available_mib":mib, "idle_cpu_percent":50,
+                    "disk_waits_percent":0, "pending":0, "reason":format!("{mib} MiB available"),
+                })
+            })
+            .collect();
+        let Some((name, ..)) = asked.iter().find(|(_, room, _)| *room) else {
+            return json!({
+                "v":1, "id":message["id"], "ok":false, "error":"no_room", "text":"none", "targets":targets,
+            });
+        };
+        json!({
+            "v":1, "id":message["id"], "ok":true, "target":name, "here":*name == here,
+            "lease":format!("{name}-lease"), "targets":targets,
+        })
+    }
+
+    fn order(&self, rows: &[(&'static str, bool, u64)]) {
+        *self.rows.lock().expect("rows") = rows.to_vec();
+    }
+
+    /// What was said since the last call, once a message `op` is among it.
+    fn said_until(&self, op: &str) -> Vec<Value> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut said = self.said.lock().expect("messages");
+            if said.iter().any(|message| message["op"] == op) {
+                return std::mem::take(&mut *said);
+            }
+            assert!(Instant::now() < deadline, "no {op} came: {said:?}");
+            drop(said);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// The lease and the process of the only `bind` in `said`.
+fn bound(said: &[Value]) -> (&str, u64) {
+    let mut binds = said.iter().filter(|message| message["op"] == "bind");
+    let bind = binds.next().expect("a bind");
+    assert!(binds.next().is_none(), "two binds: {said:?}");
+    (
+        bind["lease"].as_str().expect("a lease"),
+        bind["pid"].as_u64().expect("a process"),
+    )
+}
+
+/// Starts a session, checks that `lease` was tied to a process of its desktop,
+/// and stops it. Returns its ID, its `placement` and what the daemon was told.
+fn placed_session(
+    server: &mut Server,
+    placement: &Placement,
+    lease: &str,
+    arguments: Value,
+) -> (String, Value, Vec<Value>) {
+    let started = server.tool("session_start", arguments);
+    let content = started["result"]["structuredContent"].clone();
+    let session = content["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no session id: {started}"))
+        .to_owned();
+    let said = placement.said_until("bind");
+    let (bound_lease, pid) = bound(&said);
+    assert_eq!(bound_lease, lease, "{said:?}");
+    // The process is one of this desktop, so its end frees the room.
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("a live process");
+    let scope = format!("kwin-mcp-{}.scope", session.trim_start_matches('s'));
+    assert!(cgroup.contains(&scope), "{session}: {pid} is in {cgroup}");
+    let stopped = server.tool("session_stop", json!({"session_id":session}));
+    assert!(stopped["error"].is_null(), "{stopped}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(Instant::now() < deadline, "{pid} outlived {session}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (session, content["placement"].clone(), said)
+}
 
 /// A session_start result's `placement`, after its session was stopped.
 fn placement_of(server: &mut Server, arguments: Value) -> (String, Value) {
@@ -803,21 +914,16 @@ fn placement_of(server: &mut Server, arguments: Value) -> (String, Value) {
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
 fn a_session_without_a_host_goes_to_the_machine_with_the_most_room() {
     let home = home_with_secret("place", Some("place-secret-0123456789"));
+    std::fs::create_dir_all(home.join("project")).expect("project directory");
+    let placement = Placement::start(&home, "desk");
+    let list = home.join(".config/kwin-mcp/session-hosts.json");
     let listener = Listener::start(&home);
     let elsewhere = format!("s{}-", listener.child.id());
-    let bin = home.join("bin");
-    std::fs::create_dir_all(&bin).expect("bin directory");
-    std::fs::create_dir_all(home.join("project")).expect("project directory");
-    let place = bin.join("place");
-    std::fs::write(&place, PLACE).expect("write the placement command");
-    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o755)).expect("executable");
-    let order = |lines: &str| std::fs::write(bin.join("order"), lines).expect("write the order");
-    let calls = || std::fs::read_to_string(bin.join("calls")).unwrap_or_default();
-    let list = home.join(".config/kwin-mcp/session-hosts.json");
+    // `desk` needs no entry: the daemon says that it is this machine.
     std::fs::write(
         &list,
-        json!({"place": [place], "hosts": {
-            "desk": "local", "rack": listener.address, "gone": format!("127.0.0.1:{}", free_port()),
+        json!({"daemon": placement.socket, "hosts": {
+            "rack": listener.address, "gone": format!("127.0.0.1:{}", free_port()),
         }})
         .to_string(),
     )
@@ -826,32 +932,76 @@ fn a_session_without_a_host_goes_to_the_machine_with_the_most_room() {
     let here = format!("s{}-", server.child.id());
     let small = json!({"width":1024, "height":768});
 
-    // The best machine's listener does not answer, so the next one is taken.
-    order("gone true 9000\nrack true 5000\ndesk true 100\n");
-    let (session, placement) = placement_of(&mut server, small.clone());
-    assert!(session.starts_with(&elsewhere), "{session}: {placement}");
-    assert_eq!(placement["host"], "rack", "{placement}");
-    assert_eq!(placement["available_mib"], 5000, "{placement}");
-    assert_eq!(placement["passed_over"][0]["host"], "gone", "{placement}");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while calls().matches("--free place-").count() < 2 {
-        assert!(Instant::now() < deadline, "a place was kept: {}", calls());
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // The listener of the best machine does not answer and the list does not have
+    // the second, so the third is taken, and the other two get their room back.
+    placement.order(&[
+        ("gone", true, 9000),
+        ("new", true, 8000),
+        ("rack", true, 5000),
+        ("desk", true, 100),
+    ]);
+    let (session, chosen, said) =
+        placed_session(&mut server, &placement, "rack-lease", small.clone());
+    assert!(session.starts_with(&elsewhere), "{session}: {chosen}");
+    assert_eq!(chosen["host"], "rack", "{chosen}");
+    assert_eq!(chosen["available_mib"], 5000.0, "{chosen}");
+    assert_eq!(chosen["passed_over"][0]["host"], "gone", "{chosen}");
+    assert_eq!(chosen["passed_over"][1]["host"], "new", "{chosen}");
+    let ended: Vec<_> = said
+        .iter()
+        .filter(|message| message["op"] == "end")
+        .map(|message| (message["target"].as_str(), message["lease"].as_str()))
+        .collect();
+    assert_eq!(
+        ended,
+        [
+            (Some("gone"), Some("gone-lease")),
+            (Some("new"), Some("new-lease"))
+        ]
+    );
+    let asked: Vec<_> = said
+        .iter()
+        .filter(|message| message["op"] == "place")
+        .collect();
+    assert_eq!(asked.len(), 3, "{said:?}");
+    assert_eq!(asked[0]["for"], "kwin-mcp desktop", "{said:?}");
+    assert_eq!(asked[0]["needs"]["memory_mib"], 1152, "{said:?}");
 
     // A session that needs a directory of this machine stays here.
     let mut tied = small.clone();
     tied["writable_paths"] = json!([home.join("project")]);
-    let (session, placement) = placement_of(&mut server, tied.clone());
-    assert!(session.starts_with(&here), "{session}: {placement}");
-    assert_eq!(placement["host"], "desk", "{placement}");
+    let (session, chosen, said) =
+        placed_session(&mut server, &placement, "desk-lease", tied.clone());
+    assert!(session.starts_with(&here), "{session}: {chosen}");
+    assert_eq!(chosen["host"], "desk", "{chosen}");
     assert_eq!(
-        placement["why"], "writable_paths needs this machine",
-        "{placement}"
+        chosen["why"], "writable_paths needs this machine",
+        "{chosen}"
+    );
+    assert_eq!(said[0]["target"], "local", "{said:?}");
+
+    // Room for a session that does not start is given back.
+    let mut broken = small.clone();
+    broken["writable_paths"] = json!(["/not/below/home"]);
+    let failed = server.tool("session_start", broken);
+    assert!(failed["error"].is_object(), "{failed}");
+    let said = placement.said_until("end");
+    assert!(
+        said.iter()
+            .any(|message| message["op"] == "end" && message["lease"] == "desk-lease"),
+        "{said:?}"
+    );
+    assert!(
+        !said.iter().any(|message| message["op"] == "bind"),
+        "{said:?}"
     );
 
     // Nothing starts where there is no room, and the refusal has the numbers.
-    order("rack false 700\ndesk false 300\ngone false 0\n");
+    placement.order(&[
+        ("rack", false, 700),
+        ("desk", false, 300),
+        ("gone", false, 0),
+    ]);
     for arguments in [small.clone(), tied] {
         let refused = server.tool("session_start", arguments);
         assert_eq!(
@@ -865,26 +1015,48 @@ fn a_session_without_a_host_goes_to_the_machine_with_the_most_room() {
             "{refused}"
         );
     }
+    placement.said_until("place");
 
-    // The caller's own word wins.
+    // The caller's own word wins over a full machine; no room was taken there.
     let mut local = small.clone();
     local["host"] = json!("local");
-    let (session, placement) = placement_of(&mut server, local);
-    assert!(session.starts_with(&here), "{session}: {placement}");
-    assert_eq!(placement["host"], "desk", "{placement}");
+    let (session, chosen) = placement_of(&mut server, local);
+    assert!(session.starts_with(&here), "{session}: {chosen}");
+    assert_eq!(chosen["host"], "desk", "{chosen}");
     let mut named = small.clone();
     named["host"] = json!(listener.address);
-    let (session, placement) = placement_of(&mut server, named);
-    assert!(session.starts_with(&elsewhere), "{session}: {placement}");
-    assert_eq!(placement["host"], "rack", "{placement}");
+    let (session, chosen) = placement_of(&mut server, named);
+    assert!(session.starts_with(&elsewhere), "{session}: {chosen}");
+    assert_eq!(chosen["host"], "rack", "{chosen}");
+    let said = placement.said_until("place");
+    assert!(
+        said.iter().all(|message| message["op"] == "place"),
+        "{said:?}"
+    );
 
-    // Without a list a session runs here, as before.
+    // A daemon that is gone keeps no session from starting here, and the result
+    // says why.
+    let moved = home.join("moved.sock");
+    std::fs::rename(&placement.socket, &moved).expect("take the socket away");
+    let (session, chosen) = placement_of(&mut server, small.clone());
+    assert!(session.starts_with(&here), "{session}: {chosen}");
+    assert!(
+        chosen["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("cannot be asked")),
+        "{chosen}"
+    );
+    std::fs::rename(&moved, &placement.socket).expect("bring the socket back");
+
+    // Without a list a session runs here, as before, and nobody is asked.
     std::fs::remove_file(&list).expect("remove the list");
-    let asked = calls();
-    let (session, placement) = placement_of(&mut server, small);
+    let (session, chosen) = placement_of(&mut server, small);
     assert!(session.starts_with(&here), "{session}");
-    assert!(placement.is_null(), "{placement}");
-    assert_eq!(calls(), asked, "the placement command ran without a list");
+    assert!(chosen.is_null(), "{chosen}");
+    assert!(
+        placement.said.lock().expect("messages").is_empty(),
+        "the daemon was asked without a list"
+    );
     drop(server);
     drop(listener);
     let _ = std::fs::remove_dir_all(home);

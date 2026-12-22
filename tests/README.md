@@ -28,11 +28,12 @@ signed in. A third case needs no desktop and reads the texts a client gets. Run 
 the same way.
 
 `remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
-gives a server a list of three machines (itself, a listener on loopback, and a
-port nobody listens on) and a script in place of the ranking command. It checks
-where each session runs, what `placement` says, that every place taken is given
-back, that nothing starts when no machine has room, and that a server without the
-list never runs the command.
+gives a server a list of machines (a listener on loopback and a port nobody
+listens on) and a small daemon that answers `place`, `bind` and `end`. It checks
+where each session runs, what `placement` says, that each lease is tied to a
+process of its desktop and given back when none started, that nothing starts when
+no machine has room, that a session starts here while the daemon is gone, and that
+a server without the list asks nobody.
 
 `tests/paste_verification_e2e.rs` pastes into Chrome.
 `a_paste_of_any_size_arrives_whole_and_is_verified_without_a_wait` pastes 100,
