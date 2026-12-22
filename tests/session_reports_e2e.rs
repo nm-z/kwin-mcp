@@ -24,7 +24,7 @@
 //!   slow_start    (#874, #876) a command still working at the deadline is a slow start, its
 //!                 late window names it in window_list, and no other launch is given that window
 //!   launch_without_session (#857) launch_app with no session starts one and returns its ID
-//!   launch_with_viewer (#857) launch_app viewer=true also opens the viewer
+//!   launch_with_viewer (#857) a launch, a screenshot and viewer_open show it
 //!   unchanged_browser_handoff (#876) a running browser that takes a command without changing
 //!                 any window still gets its window reported
 //!
@@ -216,6 +216,13 @@ impl Server {
         let stopped = self.data("session_stop", json!({}));
         self.session = None;
         stopped
+    }
+
+    /// viewer_open as an agent calls it that has looked at a screenshot (#1063).
+    fn open_viewer(&mut self) -> Value {
+        self.data("screenshot", json!({}));
+        std::thread::sleep(Duration::from_millis(1200));
+        self.data("viewer_open", json!({}))
     }
 
     fn windows(&mut self) -> Value {
@@ -927,7 +934,7 @@ fn viewer_copy() {
         json!({"command":format!("google-chrome-stable --user-data-dir=$HOME/chrome-{marker} 'data:text/html,<p style=font-size:40px>{marker}</p>'"),
                "window_timeout_seconds":40}),
     );
-    let opened = inner.data("viewer_open", json!({}));
+    let opened = inner.open_viewer();
     assert!(
         matches!(
             opened["viewer"]["state"].as_str(),
@@ -1048,7 +1055,7 @@ fn reaped_viewer_reload() {
         "launch_app",
         json!({"command":"konsole", "window_timeout_seconds":30}),
     );
-    let opened = inner.data("viewer_open", json!({}));
+    let opened = inner.open_viewer();
     let viewer = wait_until(20, "the viewer process", || {
         let found = Command::new("pgrep")
             .args(["-f", &format!("kwin-viewer {workdir} ")])
@@ -1367,18 +1374,13 @@ fn launch_with_viewer() {
     );
     let launched = inner.data(
         "launch_app",
-        json!({"command":"kdialog --title kwin857-viewer --msgbox shown", "viewer":true}),
+        json!({"command":"kdialog --title kwin857-viewer --msgbox shown"}),
     );
     assert_eq!(launched["session"]["width"], json!(1280), "{launched}");
     inner.session = launched["session_id"].as_str().map(str::to_owned);
     assert_eq!(launched["session_started"], json!(true), "{launched}");
-    assert!(
-        matches!(
-            launched["viewer"]["viewer"]["state"].as_str(),
-            Some("ready" | "starting")
-        ),
-        "launch_app viewer=true did not open the viewer: {launched}"
-    );
+    let opened = inner.open_viewer();
+    assert_eq!(opened["viewer"]["state"], json!("ready"), "{opened}");
     wait_until(30, "the viewer window on the outer desktop", || {
         let windows = outer.windows();
         windows["windows"]

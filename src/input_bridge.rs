@@ -967,7 +967,15 @@ const TEXT_DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const TEXT_AMBIGUOUS_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const TEXT_DELIVERY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 const TEXT_DISCOVERY_MAX_NODES: usize = 5000;
-const TEXT_RICH_SNAPSHOT_MAX_NODES: usize = 512;
+/// A rich-text editor has about one node with text per line, so this is a
+/// message of many thousand lines (#1077).
+const TEXT_RICH_SNAPSHOT_MAX_NODES: usize = 20_000;
+/// Nodes read at the same time. The application answers the calls one after the
+/// other but need not wait for the next.
+const TEXT_RICH_SNAPSHOT_READS: usize = 64;
+/// Reading the field before the input is part of finding it, and must not use
+/// up TEXT_DISCOVERY_TIMEOUT.
+const TEXT_RICH_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 const TEXT_SNAPSHOT_MAX_CHARS: i32 = 262_144;
 const TEXT_SNAPSHOT_MAX_CHARS_USIZE: usize = 262_144;
 const TEXT_WINDOW_BOUNDS_TOLERANCE: f64 = 2.0;
@@ -1001,6 +1009,21 @@ fn reformatted_text(expected: &str, observed: &str) -> bool {
 fn normalize_accessible_text(text: &str) -> String {
     text.chars()
         .filter(|character| *character != EMBEDDED_OBJECT_CHARACTER)
+        .collect()
+}
+
+/// What of a text a rich-text editor keeps: everything but its white space. A
+/// line break is an element there and in no text, and a page drops, joins or
+/// replaces spaces (#1077).
+fn rich_text_content(text: &str) -> String {
+    text.chars()
+        .filter(|character| {
+            !character.is_whitespace()
+                && !matches!(
+                    *character,
+                    EMBEDDED_OBJECT_CHARACTER | '\u{200b}' | '\u{feff}'
+                )
+        })
         .collect()
 }
 
@@ -1056,76 +1079,132 @@ fn normalize_accessible_offset(text: &str, offset: usize) -> usize {
 }
 
 struct DescendantTextSnapshot {
+    /// The `rich_text_content` of the whole field.
     text: String,
     normalized_node_texts: std::collections::HashMap<String, String>,
     has_embedded_object: bool,
 }
 
+/// Reading the field again does not make it smaller.
+#[derive(Debug)]
+struct RichTextTooLarge;
+
+impl std::fmt::Display for RichTextTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the field has more than {TEXT_RICH_SNAPSHOT_MAX_NODES} elements or {TEXT_SNAPSHOT_MAX_CHARS} characters"
+        )
+    }
+}
+
+impl std::error::Error for RichTextTooLarge {}
+
+/// One node below a rich-text field: its text, and the children that hold text
+/// of their own, in order. A node's text has U+FFFC in the place of each such
+/// child, so without one it is complete and nothing below it is read. The calls
+/// are made directly: an editor has thousands of nodes, and a proxy for each
+/// would ask for its interfaces and properties first.
+async fn rich_text_node(
+    object: atspi::ObjectRefOwned,
+    bus: &zbus::Connection,
+) -> anyhow::Result<(String, String, Vec<atspi::ObjectRefOwned>)> {
+    let name = object
+        .name_as_str()
+        .ok_or_else(|| anyhow::anyhow!("a rich-text descendant has no bus name"))?;
+    let path = object.path_as_str();
+    let text: String = match bus
+        .call_method(
+            Some(name),
+            path,
+            Some("org.a11y.atspi.Text"),
+            "GetText",
+            &(0i32, -1i32),
+        )
+        .await
+    {
+        Ok(reply) => reply.body().deserialize()?,
+        // A node without text, such as a list or an image.
+        Err(zbus::Error::MethodError(..)) => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if !text.is_empty() && !text.contains(EMBEDDED_OBJECT_CHARACTER) {
+        return Ok((path.to_owned(), text, Vec::new()));
+    }
+    let children = bus
+        .call_method(
+            Some(name),
+            path,
+            Some("org.a11y.atspi.Accessible"),
+            "GetChildren",
+            &(),
+        )
+        .await?
+        .body()
+        .deserialize()?;
+    Ok((path.to_owned(), text, children))
+}
+
+/// The text below a rich-text field, in document order. The tree is read one
+/// level at a time, all nodes of a level together.
 async fn descendant_text_snapshot(
     object: &atspi::ObjectRefOwned,
     bus: &zbus::Connection,
 ) -> anyhow::Result<DescendantTextSnapshot> {
     use atspi::proxy::accessible::ObjectRefExt;
-    use atspi::proxy::proxy_ext::ProxyExt;
+    use futures::{StreamExt, TryStreamExt};
 
-    let root = object.as_accessible_proxy(bus).await?;
-    let root_children = root.get_children().await?;
-    let mut stack = Vec::with_capacity(root_children.len());
-    for child in root_children.into_iter().rev() {
-        stack.push(child);
+    let mut level = object
+        .as_accessible_proxy(bus)
+        .await?
+        .get_children()
+        .await?;
+    let top = level.len();
+    // Each node's path and text, with where its children start and how many
+    // there are: a level's nodes follow each other in document order.
+    let mut nodes: Vec<(String, String, std::ops::Range<usize>)> = Vec::new();
+    while !level.is_empty() {
+        let read_before = nodes.len();
+        if read_before + level.len() > TEXT_RICH_SNAPSHOT_MAX_NODES {
+            return Err(RichTextTooLarge.into());
+        }
+        let read: Vec<_> = futures::stream::iter(level)
+            .map(|object| rich_text_node(object, bus))
+            .buffered(TEXT_RICH_SNAPSHOT_READS)
+            .try_collect()
+            .await?;
+        level = Vec::new();
+        let next = read_before + read.len();
+        for (path, text, children) in read {
+            let first = next + level.len();
+            nodes.push((path, text, first..first + children.len()));
+            level.extend(children);
+        }
     }
-    let mut visited = 0;
-    let mut text = String::new();
-    let mut normalized_node_texts = std::collections::HashMap::new();
+
+    let mut snapshot = DescendantTextSnapshot {
+        text: String::new(),
+        normalized_node_texts: std::collections::HashMap::with_capacity(nodes.len()),
+        has_embedded_object: false,
+    };
     let mut text_characters: usize = 0;
-    let mut has_embedded_object = false;
-
-    while let Some(object) = stack.pop() {
-        visited += 1;
-        if visited > TEXT_RICH_SNAPSHOT_MAX_NODES {
-            anyhow::bail!("rich-text accessibility snapshot exceeded its node limit");
-        }
-        let node = object.as_accessible_proxy(bus).await?;
-        let children = node.get_children().await?;
-        let node_text = match node.proxies().await?.text().await {
-            Ok(text) => {
-                let count = text.character_count().await?;
-                if !(0..=TEXT_SNAPSHOT_MAX_CHARS).contains(&count) {
-                    anyhow::bail!("rich-text descendant exceeds the text snapshot limit");
-                }
-                let value = text.get_text(0, -1).await?;
-                if value.chars().count() != usize::try_from(count)? {
-                    anyhow::bail!("rich-text descendant offsets do not match its text snapshot");
-                }
-                value
-            }
-            Err(atspi::AtspiError::InterfaceNotAvailable(_)) => String::new(),
-            Err(error) => return Err(error.into()),
-        };
-        has_embedded_object |= node_text.contains(EMBEDDED_OBJECT_CHARACTER);
-        let normalized_node_text = normalize_accessible_text(&node_text);
-        normalized_node_texts.insert(
-            node.inner().path().to_string(),
-            normalized_node_text.clone(),
-        );
-        if children.is_empty() && !node_text.is_empty() {
-            let count = node_text.chars().count();
-            text_characters = text_characters.saturating_add(count);
+    let mut stack: Vec<usize> = (0..top).rev().collect();
+    while let Some((path, text, children)) = stack.pop().and_then(|index| nodes.get(index)) {
+        snapshot.has_embedded_object |= text.contains(EMBEDDED_OBJECT_CHARACTER);
+        let normalized = normalize_accessible_text(text);
+        if children.is_empty() {
+            text_characters = text_characters.saturating_add(text.chars().count());
             if text_characters > TEXT_SNAPSHOT_MAX_CHARS_USIZE {
-                anyhow::bail!("rich-text accessibility snapshot exceeds the text limit");
+                return Err(RichTextTooLarge.into());
             }
-            text.push_str(&normalized_node_text);
+            snapshot.text.push_str(&rich_text_content(text));
         }
-        for child in children.into_iter().rev() {
-            stack.push(child);
-        }
+        snapshot
+            .normalized_node_texts
+            .insert(path.clone(), normalized);
+        stack.extend(children.clone().rev());
     }
-
-    Ok(DescendantTextSnapshot {
-        text,
-        normalized_node_texts,
-        has_embedded_object,
-    })
+    Ok(snapshot)
 }
 
 /// The focused, editable, showing field under `point` inside `container`, found
@@ -1232,18 +1311,53 @@ pub struct TextDelivery {
     pub observed_text: Option<String>,
 }
 
+/// A window title as its reports compare: without the characters KWin leaves
+/// out of a caption, and with each run of whitespace as one space. The caption
+/// of a Wayland window lacks a U+FEFF its title starts with, and that of an X11
+/// window lacks every character of Unicode's category Other (control, format,
+/// private use, unassigned), while the page and accessibility report them
+/// (#1068). A title of nothing else stays as it is: it is not an empty one.
+pub fn caption_text(text: &str) -> String {
+    use icu_properties::{
+        CodePointMapData,
+        props::{GeneralCategory, GeneralCategoryGroup},
+    };
+    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let printed: String = text
+        .chars()
+        .filter(|character| {
+            character.is_whitespace()
+                || !GeneralCategoryGroup::Other.contains(categories.get(*character))
+        })
+        .collect();
+    let printed = collapse(&printed);
+    if printed.is_empty() {
+        collapse(text)
+    } else {
+        printed
+    }
+}
+
+/// `caption` without the U+FFFD that KWin shows at its end when Chrome cut a long
+/// title inside a character (#1072). A caption of nothing else stays as it is.
+pub fn uncut_caption(caption: &str) -> &str {
+    let whole = caption.trim_end_matches([char::REPLACEMENT_CHARACTER, ' ']);
+    if whole.is_empty() { caption } else { whole }
+}
+
 /// Whether an accessibility frame name starts with a KWin window caption.
 /// The two can space the same caption differently (Okular's frame is named
-/// "doc.pdf  — Okular" with two spaces), so runs of whitespace compare equal.
+/// "doc.pdf  — Okular" with two spaces), and KWin leaves characters out, so
+/// they compare as `caption_text`.
 /// Chromium also inserts tab status segments between the page title and the
 /// application name ("page - Network error - Google Chrome", "page - Audio
 /// playing - Google Chrome") that KWin's caption lacks, so a frame name that
 /// keeps the caption's page title and ends its application segment matches too.
 pub fn caption_starts_with(name: &str, caption: &str) -> bool {
     const SEGMENT_SEPARATOR: &str = " - ";
-    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (name, caption) = (collapse(name), collapse(caption));
-    if name.starts_with(&caption) {
+    let (name, caption) = (caption_text(name), caption_text(caption));
+    if name.starts_with(uncut_caption(&caption)) {
         return true;
     }
     let Some((page, application)) = caption.rsplit_once(SEGMENT_SEPARATOR) else {
@@ -1491,6 +1605,11 @@ impl TextDelivery {
                 "KWin acknowledged all key events, but field text could not be verified: {reason}. Inspect the field before sending or retrying; retyping can duplicate text."
             )),
         }
+    }
+
+    /// For a caller that checks the field itself.
+    pub fn not_requested() -> Self {
+        Self::unavailable("field read-back was disabled by the caller".to_owned())
     }
 
     fn rich_text_unavailable(
@@ -1955,9 +2074,20 @@ impl TextReceipt {
         let blank_line_replacement =
             (initial_blank_line && start == end && !input.is_empty()).then(|| input.to_owned());
         let (initial_descendant_snapshot, initial_descendant_snapshot_error) =
-            match descendant_text_snapshot(object, bus).await {
-                Ok(snapshot) => (Some(snapshot), None),
-                Err(error) => (None, Some(error.to_string())),
+            match tokio::time::timeout(
+                TEXT_RICH_SNAPSHOT_TIMEOUT,
+                descendant_text_snapshot(object, bus),
+            )
+            .await
+            {
+                Ok(Ok(snapshot)) => (Some(snapshot), None),
+                Ok(Err(error)) => (None, Some(error.to_string())),
+                Err(_) => (
+                    None,
+                    Some(format!(
+                        "reading the field's elements before the input took longer than {TEXT_RICH_SNAPSHOT_TIMEOUT:?}"
+                    )),
+                ),
             };
         Ok(Self {
             bus: bus.clone(),
@@ -1988,6 +2118,8 @@ impl TextReceipt {
 
     pub async fn confirm(self) -> TextDelivery {
         let expected_count = self.expected.chars().count();
+        let expected_content = rich_text_content(&self.expected);
+        let input_content = rich_text_content(&self.input);
         let placeholder_expected_count = self
             .placeholder_replacement
             .as_ref()
@@ -2057,6 +2189,12 @@ impl TextReceipt {
                     return Ok("atspi_placeholder_transition");
                 }
                 has_embedded_object |= observed.contains(EMBEDDED_OBJECT_CHARACTER);
+                // The text of such a field is in its descendants. What they held
+                // before the input is needed to tell that it arrived, so waiting
+                // cannot confirm it (#1077).
+                if has_embedded_object && self.initial_descendant_snapshot.is_none() {
+                    return Ok("atspi_rich_text_unreadable");
+                }
                 if poll_count == 0 || poll_count % 5 == 4 {
                     match descendant_text_snapshot(&self.object, &self.bus).await {
                         Ok(snapshot) => {
@@ -2079,14 +2217,15 @@ impl TextReceipt {
                                 .initial_descendant_snapshot
                                 .as_ref()
                                 .is_some_and(|initial| {
-                                    snapshot.text == self.expected && initial.text != self.expected
+                                    snapshot.text == expected_content
+                                        && initial.text != expected_content
                                 });
                             // Text already in the editor, such as a mention
                             // chip, stays around the typed text.
-                            let joined_text_inserted = !self.input.is_empty()
+                            let joined_text_inserted = !input_content.is_empty()
                                 && self.initial_descendant_snapshot.as_ref().is_some_and(
                                     |initial| {
-                                        is_insertion(&initial.text, &snapshot.text, &self.input)
+                                        is_insertion(&initial.text, &snapshot.text, &input_content)
                                     },
                                 );
                             if changed_descendant_matches
@@ -2098,7 +2237,12 @@ impl TextReceipt {
                                 return Ok("atspi_rich_text");
                             }
                         }
-                        Err(error) => last_snapshot_error = Some(error.to_string()),
+                        Err(error) => {
+                            last_snapshot_error = Some(error.to_string());
+                            if has_embedded_object && error.is::<RichTextTooLarge>() {
+                                return Ok("atspi_rich_text_unreadable");
+                            }
+                        }
                     }
                 }
                 poll_count += 1;
@@ -2113,6 +2257,13 @@ impl TextReceipt {
         let mut delivery = match tokio::time::timeout(timeout, check).await {
             Ok(Ok("atspi_math_padding")) => TextDelivery::rich_text_unavailable(
                 expected_count, observed_count, None,
+            ),
+            Ok(Ok("atspi_rich_text_unreadable")) => TextDelivery::rich_text_unavailable(
+                expected_count,
+                observed_count,
+                last_snapshot_error
+                    .as_deref()
+                    .or(initial_descendant_snapshot_error.as_deref()),
             ),
             Ok(Ok(method @ "atspi_transformed_blank_line")) => TextDelivery {
                 status: "unverified",
@@ -2196,7 +2347,7 @@ impl TextReceipt {
 mod text_receipt_tests {
     use super::{
         FocusNotEditable, TerminalFocus, TextDelivery, TextFocusError, caption_starts_with,
-        is_insertion, keep_checking, reformatted_text,
+        caption_text, is_insertion, keep_checking, reformatted_text,
     };
 
     #[test]
@@ -2220,6 +2371,72 @@ mod text_receipt_tests {
             "other.pdf — Okular"
         ));
         assert!(!caption_starts_with("doc", "doc.pdf — Okular"));
+    }
+
+    #[test]
+    fn frame_names_match_captions_that_lack_their_invisible_characters() {
+        // #1068: accessibility keeps the U+FEFF that KWin's caption lacks.
+        assert!(caption_starts_with(
+            "\u{feff}Alpha report - Google Chrome - Profile",
+            "Alpha report - Google Chrome"
+        ));
+        assert!(caption_starts_with(
+            "\u{feff}Alpha report - Network error - Google Chrome",
+            "Alpha report - Google Chrome"
+        ));
+        assert!(!caption_starts_with(
+            "Alpha report - Google Chrome",
+            "\u{feff}"
+        ));
+        // #1072: the caption of a long title ends inside a character.
+        assert!(caption_starts_with(
+            &format!("{} - Google Chrome", "\u{6f22}".repeat(1500)),
+            &format!("{}\u{fffd}", "\u{6f22}".repeat(1333))
+        ));
+        assert!(!caption_starts_with(
+            "Alpha report - Google Chrome",
+            "\u{fffd}"
+        ));
+    }
+
+    #[test]
+    fn caption_text_drops_what_kwin_leaves_out_and_nothing_else() {
+        for dropped in [
+            '\u{1}',
+            '\u{ad}',
+            '\u{378}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{2060}',
+            '\u{e000}',
+            '\u{f8ff}',
+            '\u{feff}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{e0001}',
+        ] {
+            assert_eq!(
+                caption_text(&format!("{dropped}Al{dropped}pha report{dropped}")),
+                "Alpha report",
+                "{dropped:?}"
+            );
+            assert_eq!(
+                caption_text(&format!("Alpha {dropped} report")),
+                "Alpha report"
+            );
+            assert_eq!(caption_text(&dropped.to_string()), dropped.to_string());
+        }
+        // KWin keeps these, though they show nothing or little.
+        for kept in ['\u{34f}', '\u{3164}', '\u{fe0f}', '\u{fffd}'] {
+            let title = format!("Alpha report{kept}");
+            assert_eq!(caption_text(&title), title);
+        }
+        assert_eq!(
+            caption_text("Alpha\r\t\u{85}\u{2028}report "),
+            "Alpha report"
+        );
+        assert_eq!(caption_text(""), "");
     }
 
     #[test]
@@ -2281,6 +2498,10 @@ mod text_receipt_tests {
             " list windows"
         ));
         assert!(is_insertion("ab", "aXYb", "XY"));
+        assert_eq!(
+            super::rich_text_content("one \r\n\u{200b}\ntwo\u{a0}three\u{fffc} "),
+            "onetwothree"
+        );
         assert!(is_insertion("", "typed", "typed"));
         assert!(is_insertion("éé", "éXé", "X"));
         assert!(is_insertion("aaaa", "aaXaa", "X"));

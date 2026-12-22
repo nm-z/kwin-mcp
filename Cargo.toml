@@ -47,6 +47,8 @@ rusty-leveldb = "4.0.2"
 crc32c = "0.6.8"
 libc = "0.2"
 tempfile = "3"
+# General categories of characters; the url crate already brings it in.
+icu_properties = "2"
 
 [[bin]]
 name = "kwin-mcp"
