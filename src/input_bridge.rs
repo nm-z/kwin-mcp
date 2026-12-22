@@ -973,9 +973,11 @@ const TEXT_RICH_SNAPSHOT_MAX_NODES: usize = 20_000;
 /// Nodes read at the same time. The application answers the calls one after the
 /// other but need not wait for the next.
 const TEXT_RICH_SNAPSHOT_READS: usize = 64;
-/// Reading the field before the input is part of finding it, and must not use
-/// up TEXT_DISCOVERY_TIMEOUT.
-const TEXT_RICH_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+/// The same before the input, which waits for it. The number of elements decides
+/// whether a field is read, so that a busy machine gives the same result (#1077).
+const TEXT_RICH_SNAPSHOT_MAX_NODES_BEFORE: usize = 5_000;
+/// Ends the read before the input when the application stops answering.
+const TEXT_RICH_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const TEXT_SNAPSHOT_MAX_CHARS: i32 = 262_144;
 const TEXT_SNAPSHOT_MAX_CHARS_USIZE: usize = 262_144;
 const TEXT_WINDOW_BOUNDS_TOLERANCE: f64 = 2.0;
@@ -1079,6 +1081,8 @@ fn normalize_accessible_offset(text: &str, offset: usize) -> usize {
 }
 
 struct DescendantTextSnapshot {
+    /// Calls to the application this read took.
+    calls: usize,
     /// The `rich_text_content` of the whole field.
     text: String,
     normalized_node_texts: std::collections::HashMap<String, String>,
@@ -1087,28 +1091,31 @@ struct DescendantTextSnapshot {
 
 /// Reading the field again does not make it smaller.
 #[derive(Debug)]
-struct RichTextTooLarge;
+struct RichTextTooLarge {
+    max_nodes: usize,
+}
 
 impl std::fmt::Display for RichTextTooLarge {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "the field has more than {TEXT_RICH_SNAPSHOT_MAX_NODES} elements or {TEXT_SNAPSHOT_MAX_CHARS} characters"
+            "the field has more than {} elements or {TEXT_SNAPSHOT_MAX_CHARS} characters",
+            self.max_nodes
         )
     }
 }
 
 impl std::error::Error for RichTextTooLarge {}
 
-/// One node below a rich-text field: its text, and the children that hold text
-/// of their own, in order. A node's text has U+FFFC in the place of each such
+/// One node below a rich-text field: its text, the children that hold text of
+/// their own, in order, and the calls this took. A node's text has U+FFFC in the place of each such
 /// child, so without one it is complete and nothing below it is read. The calls
 /// are made directly: an editor has thousands of nodes, and a proxy for each
 /// would ask for its interfaces and properties first.
 async fn rich_text_node(
     object: atspi::ObjectRefOwned,
     bus: &zbus::Connection,
-) -> anyhow::Result<(String, String, Vec<atspi::ObjectRefOwned>)> {
+) -> anyhow::Result<(String, String, Vec<atspi::ObjectRefOwned>, usize)> {
     let name = object
         .name_as_str()
         .ok_or_else(|| anyhow::anyhow!("a rich-text descendant has no bus name"))?;
@@ -1129,7 +1136,7 @@ async fn rich_text_node(
         Err(error) => return Err(error.into()),
     };
     if !text.is_empty() && !text.contains(EMBEDDED_OBJECT_CHARACTER) {
-        return Ok((path.to_owned(), text, Vec::new()));
+        return Ok((path.to_owned(), text, Vec::new(), 1));
     }
     let children = bus
         .call_method(
@@ -1142,7 +1149,7 @@ async fn rich_text_node(
         .await?
         .body()
         .deserialize()?;
-    Ok((path.to_owned(), text, children))
+    Ok((path.to_owned(), text, children, 2))
 }
 
 /// The text below a rich-text field, in document order. The tree is read one
@@ -1150,6 +1157,7 @@ async fn rich_text_node(
 async fn descendant_text_snapshot(
     object: &atspi::ObjectRefOwned,
     bus: &zbus::Connection,
+    max_nodes: usize,
 ) -> anyhow::Result<DescendantTextSnapshot> {
     use atspi::proxy::accessible::ObjectRefExt;
     use futures::{StreamExt, TryStreamExt};
@@ -1160,13 +1168,14 @@ async fn descendant_text_snapshot(
         .get_children()
         .await?;
     let top = level.len();
+    let mut calls = 1;
     // Each node's path and text, with where its children start and how many
     // there are: a level's nodes follow each other in document order.
     let mut nodes: Vec<(String, String, std::ops::Range<usize>)> = Vec::new();
     while !level.is_empty() {
         let read_before = nodes.len();
-        if read_before + level.len() > TEXT_RICH_SNAPSHOT_MAX_NODES {
-            return Err(RichTextTooLarge.into());
+        if read_before + level.len() > max_nodes {
+            return Err(RichTextTooLarge { max_nodes }.into());
         }
         let read: Vec<_> = futures::stream::iter(level)
             .map(|object| rich_text_node(object, bus))
@@ -1175,7 +1184,8 @@ async fn descendant_text_snapshot(
             .await?;
         level = Vec::new();
         let next = read_before + read.len();
-        for (path, text, children) in read {
+        for (path, text, children, taken) in read {
+            calls += taken;
             let first = next + level.len();
             nodes.push((path, text, first..first + children.len()));
             level.extend(children);
@@ -1183,6 +1193,7 @@ async fn descendant_text_snapshot(
     }
 
     let mut snapshot = DescendantTextSnapshot {
+        calls,
         text: String::new(),
         normalized_node_texts: std::collections::HashMap::with_capacity(nodes.len()),
         has_embedded_object: false,
@@ -1195,7 +1206,7 @@ async fn descendant_text_snapshot(
         if children.is_empty() {
             text_characters = text_characters.saturating_add(text.chars().count());
             if text_characters > TEXT_SNAPSHOT_MAX_CHARS_USIZE {
-                return Err(RichTextTooLarge.into());
+                return Err(RichTextTooLarge { max_nodes }.into());
             }
             snapshot.text.push_str(&rich_text_content(text));
         }
@@ -1309,6 +1320,18 @@ pub struct TextDelivery {
     /// The field's text as last read, for the caller's result; not serialized.
     #[serde(skip)]
     pub observed_text: Option<String>,
+    #[serde(skip)]
+    pub field_reads: FieldReads,
+}
+
+/// What the check of a rich-text field after input took, for the server's log.
+/// Unlike its time, this does not depend on how busy the machine is.
+#[derive(Clone, Copy, Default)]
+pub struct FieldReads {
+    /// How often the elements of the field were read.
+    pub reads: usize,
+    /// Calls to the application in the last complete read.
+    pub calls: usize,
 }
 
 /// A window title as its reports compare: without the characters KWin leaves
@@ -1510,6 +1533,7 @@ impl TextDelivery {
             expected_field_characters: Some(expected_count),
             observed_field_characters: observed_count,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(
                 "KWin acknowledged the keys, but multiple accessibility windows match the active window's title and bounds. AT-SPI may have read a stale focused field in another window; expected/observed counts may therefore describe that field, not the active one. Inspect the active field before retrying; typing again can duplicate text.".to_owned(),
             ),
@@ -1548,6 +1572,7 @@ impl TextDelivery {
             expected_field_characters: None,
             observed_field_characters: None,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(format!(
                 "{focus}, so the text did not go into a field. Click the field first (a disabled field cannot take focus), then type again."
             )),
@@ -1564,6 +1589,7 @@ impl TextDelivery {
             expected_field_characters: None,
             observed_field_characters: None,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(
                 "KWin acknowledged the key events, but the focused terminal's text cannot be read through AT-SPI, so it was not verified. Inspect the terminal output with a screenshot before sending or retrying; retyping can run the command again.".to_owned(),
             ),
@@ -1601,6 +1627,7 @@ impl TextDelivery {
             expected_field_characters: None,
             observed_field_characters: None,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(format!(
                 "KWin acknowledged all key events, but field text could not be verified: {reason}. Inspect the field before sending or retrying; retyping can duplicate text."
             )),
@@ -1630,6 +1657,7 @@ impl TextDelivery {
             expected_field_characters: Some(expected_count),
             observed_field_characters: observed_count,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(warning),
         }
     }
@@ -1801,9 +1829,31 @@ impl TextReceipt {
         if window.title.is_empty() {
             anyhow::bail!("there is no active window");
         }
-        tokio::time::timeout(timeout, Self::discover(address, window, pointer, input))
-            .await
-            .map_err(|_| TextDiscoveryTimedOut(timeout))?
+        let mut receipt =
+            tokio::time::timeout(timeout, Self::discover(address, window, pointer, input))
+                .await
+                .map_err(|_| TextDiscoveryTimedOut(timeout))??;
+        receipt.read_descendants().await;
+        Ok(receipt)
+    }
+
+    /// Reads what the elements of the field hold before the input. It has a time
+    /// of its own: finding the field must not use it up, nor the other way round.
+    async fn read_descendants(&mut self) {
+        let read = tokio::time::timeout(
+            TEXT_RICH_SNAPSHOT_TIMEOUT,
+            descendant_text_snapshot(&self.object, &self.bus, TEXT_RICH_SNAPSHOT_MAX_NODES_BEFORE),
+        )
+        .await;
+        match read {
+            Ok(Ok(snapshot)) => self.initial_descendant_snapshot = Some(snapshot),
+            Ok(Err(error)) => self.initial_descendant_snapshot_error = Some(error.to_string()),
+            Err(_) => {
+                self.initial_descendant_snapshot_error = Some(format!(
+                    "reading the field's elements before the input took longer than {TEXT_RICH_SNAPSHOT_TIMEOUT:?}"
+                ));
+            }
+        }
     }
 
     async fn discover(
@@ -2073,22 +2123,6 @@ impl TextReceipt {
         // transformation from missing or delayed input.
         let blank_line_replacement =
             (initial_blank_line && start == end && !input.is_empty()).then(|| input.to_owned());
-        let (initial_descendant_snapshot, initial_descendant_snapshot_error) =
-            match tokio::time::timeout(
-                TEXT_RICH_SNAPSHOT_TIMEOUT,
-                descendant_text_snapshot(object, bus),
-            )
-            .await
-            {
-                Ok(Ok(snapshot)) => (Some(snapshot), None),
-                Ok(Err(error)) => (None, Some(error.to_string())),
-                Err(_) => (
-                    None,
-                    Some(format!(
-                        "reading the field's elements before the input took longer than {TEXT_RICH_SNAPSHOT_TIMEOUT:?}"
-                    )),
-                ),
-            };
         Ok(Self {
             bus: bus.clone(),
             object: object.clone(),
@@ -2101,8 +2135,8 @@ impl TextReceipt {
             blank_line_replacement,
             placeholder_replacement,
             browser_toolbar,
-            initial_descendant_snapshot,
-            initial_descendant_snapshot_error,
+            initial_descendant_snapshot: None,
+            initial_descendant_snapshot_error: None,
         })
     }
 
@@ -2127,6 +2161,7 @@ impl TextReceipt {
         let initial_descendant_snapshot_error = self.initial_descendant_snapshot_error.clone();
         let mut observed_count = None;
         let mut observed_text: Option<String> = None;
+        let mut field_reads = FieldReads::default();
         let mut has_embedded_object = false;
         let mut last_snapshot_error = None;
         let check = async {
@@ -2196,8 +2231,16 @@ impl TextReceipt {
                     return Ok("atspi_rich_text_unreadable");
                 }
                 if poll_count == 0 || poll_count % 5 == 4 {
-                    match descendant_text_snapshot(&self.object, &self.bus).await {
+                    field_reads.reads += 1;
+                    match descendant_text_snapshot(
+                        &self.object,
+                        &self.bus,
+                        TEXT_RICH_SNAPSHOT_MAX_NODES,
+                    )
+                    .await
+                    {
                         Ok(snapshot) => {
+                            field_reads.calls = snapshot.calls;
                             has_embedded_object |= snapshot.has_embedded_object;
                             let changed_descendant_matches =
                                 self.initial_descendant_snapshot
@@ -2272,6 +2315,7 @@ impl TextReceipt {
                 expected_field_characters: Some(expected_count),
                 observed_field_characters: observed_count,
                 observed_text: None,
+                field_reads: FieldReads::default(),
                 warning: Some(
                     "KWin acknowledged all keys and the complete field matches the requested text, but the application replaced its initial blank line. The blank line may have been an empty-editor placeholder; its preservation could not be verified. Inspect the field before sending or retrying; do not retype blindly.".to_owned(),
                 ),
@@ -2283,6 +2327,7 @@ impl TextReceipt {
                 expected_field_characters: placeholder_expected_count,
                 observed_field_characters: observed_count,
                 observed_text: None,
+                field_reads: FieldReads::default(),
                 warning: Some(
                     "KWin acknowledged all keys and the focused field contains exactly the submitted text. Its initial accessible text matched its placeholder or label, so AT-SPI could not distinguish a placeholder from an existing value that the application replaced. The count excludes that ambiguous initial text. Inspect the field before sending; do not retype blindly.".to_owned(),
                 ),
@@ -2294,6 +2339,7 @@ impl TextReceipt {
                 expected_field_characters: Some(expected_count),
                 observed_field_characters: observed_count,
                 observed_text: None,
+                field_reads: FieldReads::default(),
                 warning: None,
             },
             Ok(Err(error)) => TextDelivery::unavailable(error.to_string()),
@@ -2307,6 +2353,7 @@ impl TextReceipt {
                 expected_field_characters: Some(expected_count),
                 observed_field_characters: observed_count,
                 observed_text: None,
+                field_reads: FieldReads::default(),
                 warning: Some("KWin acknowledged all keys, but this browser-toolbar field returned an empty accessibility readback. Its application value could not be verified. Inspect the address bar before pressing Enter or retrying; do not retype blindly.".to_owned()),
             },
             Err(_) if has_embedded_object => {
@@ -2334,11 +2381,13 @@ impl TextReceipt {
                     expected_field_characters: Some(expected_count),
                     observed_field_characters: observed_count,
                     observed_text: None,
+                    field_reads: FieldReads::default(),
                     warning: Some(warning),
                 }
             }
         };
         delivery.observed_text = observed_text;
+        delivery.field_reads = field_reads;
         delivery
     }
 }
