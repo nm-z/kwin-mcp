@@ -381,9 +381,14 @@ impl Wire {
     }
 
     fn launch(&mut self, command: String) -> Value {
+        self.launch_with(command, true)
+    }
+
+    /// A launch that offers the browser the session's debugging port, or not.
+    fn launch_with(&mut self, command: String, cdp: bool) -> Value {
         let launched = self.tool(
             "launch_app",
-            json!({"command":command, "window_timeout_seconds":40}),
+            json!({"command":command, "cdp":cdp, "window_timeout_seconds":40}),
         );
         assert!(launched["error"].is_null(), "{launched}");
         launched
@@ -493,9 +498,10 @@ fn navigate_while_another_window_takes_focus(
     reply
 }
 
-/// A session with Chrome on the fixture's `/alpha`: with a profile of its own,
-/// which lets branded Chrome expose CDP, or with the default profile, which does
-/// not. Returns the id of the browser window.
+/// A session with Chrome on the fixture's `/alpha`: on a profile of its own with
+/// CDP, or on the default profile and launched without it (`cdp: false`), which is
+/// how a browser comes to be driven through its address bar. Returns the id of the
+/// browser window.
 fn browser(name: &str, fixture: &Fixture, cdp: bool) -> (Wire, String) {
     browser_with(name, fixture, cdp, &[])
 }
@@ -516,10 +522,8 @@ fn browser_with(
     } else {
         String::new()
     };
-    let launched = wire.launch(format!(
-        "google-chrome-stable {profile}{}",
-        fixture.url("/alpha")
-    ));
+    let command = format!("google-chrome-stable {profile}{}", fixture.url("/alpha"));
+    let launched = wire.launch_with(command, cdp);
     assert_eq!(
         launched["result"]["structuredContent"]["cdp"] == true,
         cdp,
@@ -626,10 +630,11 @@ fn another_window_taking_focus_is_not_reported_as_the_page() {
     // #866: the title of the window that took focus was returned as the page.
     let fixture = Fixture::start();
     let (mut wire, first) = browser("866", &fixture, false);
-    wire.launch(format!(
+    let command = format!(
         "google-chrome-stable --new-window {}",
         fixture.url("/other")
-    ));
+    );
+    wire.launch_with(command, false);
     let other = wire.window_titled("fixture/other");
     let activated = wire.tool("window_activate", json!({"window_id":first}));
     assert!(activated["error"].is_null(), "{activated}");

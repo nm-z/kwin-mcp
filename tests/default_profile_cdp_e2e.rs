@@ -516,7 +516,15 @@ fn a_profile_directory_opens_that_profile_with_the_port() {
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
 fn the_profile_picker_window_has_the_port() {
-    let mut desk = Desk::start("picker", None, two_profiles);
+    // The wrapper opens the last used of the profiles the host had when the
+    // session started (#976). A second one made in the session shows the picker.
+    let mut desk = Desk::start("picker", None, |_| {});
+    let made = desk.workdir.join("made");
+    two_profiles(&made);
+    desk.run(&format!(
+        "mkdir -p ~/.config/google-chrome && cp '{}/.config/google-chrome/Local State' ~/.config/google-chrome/",
+        made.display()
+    ));
     let page = desk.page("after-picker");
     let launched = desk.launch("google-chrome-stable", json!({}));
     let port = cdp_port(&launched);
