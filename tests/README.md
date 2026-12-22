@@ -24,8 +24,13 @@ may use `sudo -n` there, load modules and fill `/tmp`. It has six minutes.
   `invoked`, `host graphical socket fixture` or `the stand-in compositor`.
 - `ci/not-run.tsv` names the cases that need what the runner cannot have, each with its
   reason. They are shown as not run. So is a case that says `skipped: REASON` itself.
-- A case that fails stays red. To run the failed jobs of a run again:
-  `gh run rerun RUN --failed`.
+- A case that fails stays red. The summary says whether it was red in the last run of
+  master, too. To read a finished run with one request, summary and all results:
+  `gh run download RUN --name summary`.
+- `gh workflow run repeat.yml -f run=RUN -f cases=PATTERN -f times=7` repeats desktop cases
+  with the programs that a run has built, and says how often each passed. Nothing is
+  compiled for it.
+- To run the failed jobs of a run again: `gh run rerun RUN --failed`.
 
 ## One file after the other
 
