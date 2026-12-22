@@ -220,9 +220,11 @@ and `DBUS_SESSION_BUS_ADDRESS` unset to exercise the validated host fallback fro
 
 The default mode must return the actual UID-map refusal, structured stderr and
 namespace guidance while retaining its workdir. The `--autoclean` mode must
-return the same diagnostics after deleting its workdir and disk twin. The tests
-independently read the retained sandbox log, clear the failed session handle,
-and require successful server exit on stdin EOF. All fixture files are private
+return the same diagnostics after deleting its workdir and disk twin, and keep
+the log under `XDG_STATE_HOME` (#1116). The tests independently read the sandbox
+log that the error names, ask for the windows of the failed handle, which must
+name the same reason, clear that handle, and require successful server exit on
+stdin EOF. All fixture files are private
 and removed afterward; no desktop is started.
 
 In the other three the stand-in waits while the test removes a folder of
