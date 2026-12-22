@@ -33111,8 +33111,20 @@ async fn serve_listener_peer(
         0 => eprintln!("listen: {address} connected"),
         held => eprintln!("listen: {address} came back for its {held} sessions"),
     }
-    // Its requests learn from this token that the connection has ended.
+    // Its requests learn from this token that the connection has ended. rmcp waits up to
+    // 5 seconds for those under way before it cancels the token, and a start that ends in
+    // that time has no reader either: so the end of the messages cancels it.
     let ended = connection.replaced.child_token();
+    let (sink, stream) = transport;
+    let last = ended.clone();
+    let stream = futures::StreamExt::chain(
+        stream,
+        futures::stream::poll_fn(move |_| {
+            last.cancel();
+            std::task::Poll::Ready(None)
+        }),
+    );
+    let transport = (sink, stream);
     let served = tokio::select! {
         served = router.clone().serve_with_ct(transport, ended) => Some(served),
         _ = stop.changed() => None,
