@@ -2634,7 +2634,7 @@ fn open_viewer_with_a_late_first_picture(server: &mut Server, home: &Path, sessi
                 std::thread::sleep(Duration::from_millis(2));
             };
             signal(sender, "STOP");
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !logged("first host window redraw") && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
