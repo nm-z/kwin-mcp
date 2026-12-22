@@ -178,7 +178,8 @@ fn starts_without_what_the_host_removed(late: bool) {
             "{stage}/sockets",
             "/run/sockets",
         ],
-        "cd {lab}/home && cat kept && echo && echo new > kept && echo new > lock/new && ls lock \
+        "cd {lab}/home && cat kept && echo && echo new > kept \
+         && test ! -e lock/held && echo new > lock/new && cat lock/new \
          && cd /run/sockets && stat -c '%F, %n' * */* \
          && echo \"in the mask and the stage: $(ls -A 1/secret)$(ls -A {stage})\" \
          && echo \"mounts of the stage: $(cut -d ' ' -f 5 /proc/self/mountinfo | grep -c {stage})\"; \
@@ -195,7 +196,9 @@ fn starts_without_what_the_host_removed(late: bool) {
     let stderr = text(&output.stderr);
     assert!(output.status.success(), "{}: {stderr}", output.status);
     // The two folders that are gone are there and empty, the masks of the two
-    // entries that stay are there, and nothing of the stage itself is.
+    // entries that stay are there, and nothing of the stage itself is. The file in
+    // lock is read by its name: the kernel lists no overlay whose lower folder was
+    // removed (getdents64 gives ENOENT), also when it goes after the mount.
     let expected = "home/kept\nnew\n\
          directory, 0\ndirectory, 1\ndirectory, 2\n\
          character special file, 1/desktop\nregular file, 1/plain\ndirectory, 1/secret\n\
