@@ -57,7 +57,7 @@ const TICKET_BYTES: usize = 16;
 const FRAME_SOCKET_BUFFER_BYTES: usize = 1 << 20;
 /// How long [`Handover::hold`] waits for a control socket to stand between
 /// two messages, and how often it looks.
-const HANDOVER_WAIT: Duration = Duration::from_secs(2);
+pub const HANDOVER_WAIT: Duration = Duration::from_secs(2);
 const HANDOVER_POLL: Duration = Duration::from_millis(5);
 
 /// A viewer's frame socket after the handshake: binary and text messages in

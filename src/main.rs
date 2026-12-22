@@ -28759,9 +28759,13 @@ impl RemoteSessions {
     async fn leave(&self, hosts: &std::collections::BTreeMap<String, RemoteHost>) {
         self.leaving
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        for link in hosts.values() {
-            self.say_goodbye(link.service.peer(), true).await;
-        }
+        // All at once: however many there are, it takes at most `GOODBYE_WAIT`.
+        futures::future::join_all(
+            hosts
+                .values()
+                .map(|link| self.say_goodbye(link.service.peer(), true)),
+        )
+        .await;
     }
     /// Takes [`Self::leave`] back: this server goes on, unless it has begun to end.
     async fn stay(&self) {
@@ -28855,21 +28859,30 @@ impl RemoteSessions {
             hold._still = Some((viewers, hosts, calls));
             return (state, hold);
         }
-        for (host, link) in hosts.iter() {
+        let kept: Vec<_> = hosts
+            .iter()
+            .filter_map(|(host, link)| {
+                let owned = sessions.values().filter(|owner| *owner == host).count();
+                (owned > 0 && link.open()).then_some((host, link, owned))
+            })
+            .collect();
+        // Entered before any of them stands still, so that a re-execution that is given
+        // up meanwhile lets them all run again.
+        hold.wires
+            .extend(kept.iter().map(|(_, link, _)| link.wire.clone()));
+        // No request is under way, so a socket is at rest unless the listener sent
+        // something on its own. All at once: however many there are, it takes at most
+        // `remote::HANDOVER_WAIT`.
+        let at_rest =
+            futures::future::join_all(kept.iter().map(|(_, link, _)| link.wire.hold())).await;
+        for ((host, link, owned), at_rest) in kept.into_iter().zip(at_rest) {
             use std::os::fd::AsRawFd;
-            let owned = sessions.values().filter(|owner| *owner == host).count();
-            if owned == 0 || !link.open() {
-                continue;
-            }
-            // No request is under way, so the socket is at rest unless the
-            // listener sent something on its own.
-            if !link.wire.hold().await {
+            if !at_rest {
                 eprintln!(
                     "reload: the connection to {host} is in the middle of a message and closes with this process image, and its {owned} sessions {then}"
                 );
                 continue;
             }
-            hold.wires.push(link.wire.clone());
             match link.wire.socket() {
                 Ok(socket) => {
                     state.hosts.push(RemoteHostRestore {
