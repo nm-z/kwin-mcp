@@ -13,12 +13,12 @@ const RENDER_NODE: &str = "renderD";
 /// The kernel's software DRM device. It has no card that could be lost.
 const SOFTWARE_DEVICE: &str = "vgem";
 
-/// The cards a KWin of this server hung on, by sysfs device, with what it did
-/// there. Shared by the server's sessions, so that one hang is enough.
+/// The cards a KWin of this server could not use, by sysfs device, with the
+/// reason. Shared by the server's sessions, so that one hang is enough.
 #[derive(Clone, Default)]
-pub(super) struct Hung(Arc<Mutex<BTreeMap<PathBuf, String>>>);
+pub(super) struct Unusable(Arc<Mutex<BTreeMap<PathBuf, String>>>);
 
-impl Hung {
+impl Unusable {
     pub(super) fn add(&self, nodes: &[PathBuf], why: &str) {
         let mut cards = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         for device in nodes
@@ -29,17 +29,25 @@ impl Hung {
         }
     }
 
-    /// Every card to hide from a session that starts now: those KWin hung on,
-    /// and those that are off the bus at this moment.
+    /// Every card to hide from a session that starts now.
     pub(super) fn hidden(&self) -> Hidden {
-        let mut cards = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for device in render_devices(Path::new(SYSFS_DRM)) {
-            if off_bus(&device) {
-                cards.insert(device, "it no longer answers on the PCI bus".to_owned());
+        self.hidden_of(render_devices(Path::new(SYSFS_DRM)))
+    }
+
+    /// Those that are off the bus at this moment, and those KWin could not use
+    /// before while another device is left: a card that only stalled for a while
+    /// is better than none.
+    fn hidden_of(&self, devices: BTreeSet<PathBuf>) -> Hidden {
+        let unusable = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (lost, present): (Vec<_>, Vec<_>) =
+            devices.into_iter().partition(|device| off_bus(device));
+        let mut cards: BTreeMap<PathBuf, String> = lost
+            .into_iter()
+            .map(|device| (device, "it no longer answers on the PCI bus".to_owned()))
+            .collect();
+        if present.iter().any(|device| !unusable.contains_key(device)) {
+            for (device, why) in unusable.iter() {
+                cards.entry(device.clone()).or_insert_with(|| why.clone());
             }
         }
         Hidden(cards)
@@ -58,9 +66,8 @@ impl Hidden {
         device_of(Path::new(SYSFS_DRM), node).is_some_and(|device| self.0.contains_key(&device))
     }
 
-    /// What `session_start` reports about them. `nodes` are the device nodes
-    /// the session got instead.
-    pub(super) fn warning(&self, nodes: &[PathBuf]) -> Option<String> {
+    /// The hidden cards and why, for the caller.
+    pub(super) fn report(&self) -> Option<String> {
         if self.is_empty() {
             return None;
         }
@@ -70,21 +77,22 @@ impl Hidden {
             .map(|(device, why)| format!("{}: {why}", device_name(device)))
             .collect::<Vec<_>>()
             .join("; ");
-        let drm = Path::new(SYSFS_DRM);
-        let (software, cards_left): (Vec<_>, Vec<_>) = nodes
-            .iter()
-            .filter(|node| is_render_node(node))
-            .partition(|node| device_of(drm, node).is_some_and(|device| is_software(&device)));
-        let rest = if !cards_left.is_empty() {
+        Some(format!("graphics card hidden from this session: {cards}."))
+    }
+
+    /// What `session_start` reports about them. `nodes` are the device nodes
+    /// the session got instead.
+    pub(super) fn warning(&self, nodes: &[PathBuf]) -> Option<String> {
+        let report = self.report()?;
+        let render: Vec<_> = nodes.iter().filter(|node| is_render_node(node)).collect();
+        let rest = if render.iter().any(|node| !draws_in_software(node)) {
             "Another graphics card draws this session.".to_owned()
-        } else if !software.is_empty() {
+        } else if !render.is_empty() {
             format!("The software device {SOFTWARE_DEVICE} draws this session.")
         } else {
-            format!("No other card is left, so {}", super::SOFTWARE_DRAWING)
+            super::software_drawing()
         };
-        Some(format!(
-            "graphics card hidden from this session: {cards}. {rest}"
-        ))
+        Some(format!("{report} {rest}"))
     }
 }
 
@@ -109,6 +117,28 @@ fn suspects_in(drm: &Path, open: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
         .filter(|node| !lost || device_is(node, off_bus))
         .cloned()
         .collect()
+}
+
+/// The render nodes among a session's device nodes, all of the host's when it
+/// sees /dev/dri whole.
+pub(super) fn render_nodes(shown: Option<&[PathBuf]>) -> Vec<PathBuf> {
+    let nodes = match shown {
+        Some(nodes) => nodes.to_vec(),
+        None => std::fs::read_dir(DEVICE_NODES)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect(),
+    };
+    nodes
+        .into_iter()
+        .filter(|node| is_render_node(node))
+        .collect()
+}
+
+pub(super) fn draws_in_software(node: &Path) -> bool {
+    device_of(Path::new(SYSFS_DRM), node).is_some_and(|device| is_software(&device))
 }
 
 /// A node with its driver, its PCI address and whether the card is gone.
@@ -194,7 +224,7 @@ fn device_name(device: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hidden, device_name, device_of, off_bus, render_devices, suspects_in};
+    use super::{Hidden, Unusable, device_name, device_of, off_bus, render_devices, suspects_in};
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
@@ -277,6 +307,36 @@ mod tests {
     }
 
     #[test]
+    fn a_card_that_hung_is_shown_again_when_nothing_else_can_draw() -> std::io::Result<()> {
+        let present = [0x02, 0x10, 0x0f, 0x74];
+        let root = sysfs(&[
+            ("renderD128", "0000:04:00.0", present, "active"),
+            ("renderD129", "0000:05:00.0", present, "active"),
+            ("renderD130", "0000:06:00.0", [0xff; 4], "active"),
+        ])?;
+        let devices = render_devices(&root.path().join("drm"));
+        let card = |address: &str| std::fs::canonicalize(root.path().join(address));
+        let unusable = Unusable::default();
+        let hide = |address: &str| -> std::io::Result<()> {
+            unusable
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(card(address)?, "KWin hung".to_owned());
+            Ok(())
+        };
+        let hidden =
+            || -> Vec<PathBuf> { unusable.hidden_of(devices.clone()).0.into_keys().collect() };
+        assert_eq!(hidden(), [card("0000:06:00.0")?]);
+        hide("0000:04:00.0")?;
+        assert_eq!(hidden(), [card("0000:04:00.0")?, card("0000:06:00.0")?]);
+        // Only a card that is off the bus stays hidden for good.
+        hide("0000:05:00.0")?;
+        assert_eq!(hidden(), [card("0000:06:00.0")?]);
+        Ok(())
+    }
+
+    #[test]
     fn the_warning_says_what_draws_the_session_instead() {
         let hidden = Hidden(BTreeMap::from([(
             PathBuf::from("/nonexistent/0000:04:00.0"),
@@ -285,7 +345,7 @@ mod tests {
         let software = hidden.warning(&[]).unwrap_or_default();
         assert!(
             software.contains("0000:04:00.0: it no longer answers on the PCI bus")
-                && software.contains("No other card is left, so KWin composites without OpenGL")
+                && software.contains("KWin composites without OpenGL")
                 && software.contains("sudo modprobe vgem"),
             "{software}"
         );

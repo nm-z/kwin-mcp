@@ -49,8 +49,9 @@ Wayland socket and its input interface (#1067). A stand-in `kwin_wayland` ends,
 does not finish starting, does not answer, answers slowly or lacks its input
 plugin there, and the installed KWin is stopped or killed at its socket. For a
 hung graphics card the stand-in waits in the kernel's graphics code on the real
-render nodes, for work that is never submitted, and the installed KWin starts in
-software once `session_start` hides them; this case needs a render node. A card
+render nodes, for work that is never submitted: on one of two, where the
+installed KWin then starts on the other, and on all of them. The installed KWin
+also runs without a renderer, as it does where no render device is usable. A card
 that is really lost is not covered: its wait may ignore SIGKILL, and the test of
 the check for it reads a made-up sysfs tree. Run it with
 `cargo test --test kwin_discovery_e2e -- --ignored`.

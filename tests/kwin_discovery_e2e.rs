@@ -6,10 +6,10 @@
 //! Each case puts a `kwin_wayland` of its own first on PATH; the server, pasta,
 //! bwrap, the session bus and the systemd scope are the real ones. The stand-in
 //! is this test binary, started again as `stand_in_compositor`; two cases run
-//! the installed KWin and stop or kill it once its socket is there. In the case
+//! the installed KWin and stop or kill it once its socket is there. In the cases
 //! of a hung graphics card the stand-in waits in the kernel's graphics code for
-//! work that is never submitted, which changes nothing on the card, and the
-//! installed KWin takes over where no card is shown.
+//! work that is never submitted, which changes nothing on the card. The
+//! installed KWin takes over once that card is hidden.
 //! `KWIN_MCP_E2E_SERVER` names another server binary.
 
 use serde_json::{Value, json};
@@ -109,14 +109,36 @@ fn stand_in(bin: &Path, _socket: &str) -> String {
     format!("#!/bin/sh\nexec {}\n", stand_in_command(bin))
 }
 
-/// The stand-in where a graphics card is shown, and the installed KWin where
-/// none is.
-fn stand_in_on_a_card(bin: &Path, _socket: &str) -> String {
+/// The stand-in while all the host's render nodes are shown, and the installed
+/// KWin once one of them is hidden.
+fn stand_in_on_every_card(bin: &Path, _socket: &str) -> String {
     format!(
-        "#!/bin/sh\nfor node in /dev/dri/renderD*; do [ -e \"$node\" ] && exec {}; done\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nshown=0\nfor node in /dev/dri/renderD*; do [ -e \"$node\" ] && shown=$((shown+1)); done\n[ $shown -ge {} ] && exec {}\nexec '{}' \"$@\"\n",
+        render_nodes().len(),
         stand_in_command(bin),
         installed_kwin().display()
     )
+}
+
+/// The installed KWin told to use a renderer that its virtual desktop does not
+/// have. It then runs as it does where it finds no usable render device.
+fn kwin_without_a_renderer(_bin: &Path, _socket: &str) -> String {
+    format!(
+        "#!/bin/sh\nKWIN_COMPOSE=Q exec '{}' \"$@\"\n",
+        installed_kwin().display()
+    )
+}
+
+/// The host's render nodes, in the order of their numbers.
+fn render_nodes() -> Vec<PathBuf> {
+    let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri")
+        .expect("graphics devices")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|node| node.to_string_lossy().contains("/renderD"))
+        .collect();
+    nodes.sort();
+    nodes
 }
 
 fn stand_in_command(bin: &Path) -> String {
@@ -408,9 +430,10 @@ fn an_installed_kwin_killed_at_its_socket_is_reported_with_the_signal() {
 }
 
 #[test]
-#[ignore = "requires KWin, a render node, pasta, uinput and systemd user D-Bus"]
+#[ignore = "requires KWin, two render nodes, pasta, uinput and systemd user D-Bus"]
 fn a_compositor_hung_on_a_graphics_card_is_started_again_without_it() {
-    let (mut server, _fixture) = server_with("hang", stand_in_on_a_card, "hang");
+    assert!(render_nodes().len() > 1, "this host has one render node");
+    let (mut server, _fixture) = server_with("hang", stand_in_on_every_card, "hang-on-one");
     let size = json!({"width":800, "height":600, "browser_profiles":"fresh"});
     let first = server.call(2, "session_start", size.clone());
     eprintln!("hang: {first}");
@@ -421,39 +444,54 @@ fn a_compositor_hung_on_a_graphics_card_is_started_again_without_it() {
     assert!(
         cause.starts_with("KWin hangs in the graphics driver: kwin_wayland is alive")
             && cause.contains("drm_syncobj")
-            && cause.contains("/dev/dri/renderD"),
+            && cause.matches("/dev/dri/renderD").count() == 1,
         "{cause}"
     );
     let warning = started["graphics_warning"].as_str().unwrap_or_default();
     assert!(
-        warning.contains("KWin hung in its driver at an earlier start")
-            && warning.contains("KWin composites without OpenGL"),
+        warning.contains("KWin could not use it at an earlier start"),
         "{first}"
     );
-    // The desktop is a working one: a program opens its window in it.
+    // The desktop is a working one: a program opens its window, a picture of it
+    // can be taken, and a key does not end it.
     let session = started["session_id"].as_str().expect("session handle");
     let launched = server.call(
         3,
         "launch_app",
-        json!({"session_id":session, "command":"kdialog --title k1067-software --msgbox software"}),
+        json!({"session_id":session, "command":"kdialog --title k1067-again --msgbox again"}),
     );
-    let windows = server.call(4, "window_list", json!({"session_id":session}));
+    for (id, tool, arguments) in [
+        (4, "screenshot", json!({"session_id":session})),
+        (
+            5,
+            "keyboard_key",
+            json!({"session_id":session, "key":"tab"}),
+        ),
+    ] {
+        let answer = server.call(id, tool, arguments);
+        assert!(
+            answer["result"].is_object() && answer["result"]["isError"] != true,
+            "{tool}: {answer}\n{launched}"
+        );
+    }
+    let windows = server.call(6, "window_list", json!({"session_id":session}));
     assert!(
-        windows.to_string().contains("k1067-software"),
+        windows.to_string().contains("k1067-again"),
         "{launched}\n{windows}"
     );
-
-    // Without a render node there is no picture, and the warning said so.
-    let picture = server.call(8, "screenshot", json!({"session_id":session}));
-    eprintln!("hang, screenshot without a render node: {picture}");
-    assert!(
-        picture["error"].is_object() || picture["result"]["isError"] == true,
-        "{picture}"
+    // The first attempt left no handle behind.
+    let listed = server.call(7, "session_list", json!({}));
+    assert_eq!(
+        listed["result"]["structuredContent"]["sessions"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "{listed}"
     );
 
     // The card is known now, so the next session does not wait for it.
     let began = Instant::now();
-    let second = server.call(5, "session_start", size);
+    let second = server.call(8, "session_start", size);
     let elapsed = began.elapsed();
     let started = &second["result"]["structuredContent"];
     assert!(
@@ -465,12 +503,43 @@ fn a_compositor_hung_on_a_graphics_card_is_started_again_without_it() {
         "the second session waited {elapsed:?}"
     );
     for (id, session) in [
-        (6, session),
-        (7, started["session_id"].as_str().expect("handle")),
+        (9, session),
+        (10, started["session_id"].as_str().expect("handle")),
     ] {
         let stopped = server.call(id, "session_stop", json!({"session_id":session}));
         assert!(stopped["error"].is_null(), "{stopped}");
     }
+}
+
+#[test]
+#[ignore = "requires a render node, pasta, uinput and systemd user D-Bus"]
+fn a_compositor_hung_on_every_graphics_card_names_what_is_missing() {
+    let started = start_with("hang-all", stand_in, "hang", None);
+    let message = started.message();
+    assert!(
+        message.contains("KWin hangs in the graphics driver: kwin_wayland is alive")
+            && message.contains("No other render device is left")
+            && message.contains("sudo modprobe vgem"),
+        "{message}"
+    );
+    assert!(
+        started.elapsed < Duration::from_secs(30),
+        "a hang was waited out for {:?}",
+        started.elapsed
+    );
+}
+
+/// KWin before 6.8 draws in software here, and its start then succeeds.
+#[test]
+#[ignore = "requires KWin 6.8, pasta, uinput and systemd user D-Bus"]
+fn an_installed_kwin_that_does_not_draw_is_not_reported_as_started() {
+    let started = start_with("no-renderer", kwin_without_a_renderer, "", None);
+    let message = started.message();
+    assert!(
+        message.contains("KWin runs but does not draw, so no window could open")
+            && message.contains("sudo modprobe vgem"),
+        "{message}"
+    );
 }
 
 /// The compositor of the cases above. Not a test: it returns at once unless
@@ -499,7 +568,12 @@ fn stand_in_compositor() {
             drop(bus);
         }
         "slow" => answer_slowly(),
-        "hang" => wait_in_the_graphics_driver(),
+        "hang" => wait_in_the_graphics_driver(&render_nodes()),
+        "hang-on-one" => {
+            for node in render_nodes().iter().rev() {
+                wait_in_the_graphics_driver(std::slice::from_ref(node));
+            }
+        }
         // Answers, but has nothing where KWin puts its plugins and its input.
         "early" => serve("/KWin"),
         "plugins" => serve("/Plugins"),
@@ -541,9 +615,10 @@ fn answer_slowly() {
     }
 }
 
-/// Waits on every render node's driver for work that nobody submits. The wait
-/// is on a synchronization object of this process and involves no other work.
-fn wait_in_the_graphics_driver() {
+/// Opens these render nodes and waits in the driver of the first that can, for
+/// work that nobody submits. The wait is on a synchronization object of this
+/// process and involves no other work. Returns when no driver can do that.
+fn wait_in_the_graphics_driver(nodes: &[PathBuf]) {
     use std::os::fd::AsRawFd;
     // DRM_IOCTL_SYNCOBJ_CREATE and _WAIT of <drm/drm.h>, with their arguments as
     // plain words: handle and flags; then the address of the handles, the end
@@ -551,15 +626,13 @@ fn wait_in_the_graphics_driver() {
     const CREATE: u64 = 0xc008_64bf;
     const WAIT: u64 = 0xc020_64c3;
     const ONE_WAIT_FOR_SUBMIT: u64 = 1 | (1 << 1) << 32;
-    let cards: Vec<_> = std::fs::read_dir("/dev/dri")
-        .expect("graphics devices")
-        .flatten()
-        .filter(|node| node.file_name().to_string_lossy().starts_with("renderD"))
+    let cards: Vec<_> = nodes
+        .iter()
         .filter_map(|node| {
             std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(node.path())
+                .open(node)
                 .ok()
         })
         .collect();

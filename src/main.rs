@@ -4649,10 +4649,18 @@ fn compact_launch_result(payload: &mut serde_json::Value) {
     );
 }
 
-/// What `session_start` reports for a session with no DRM device: KWin's virtual
-/// backend then composites with QPainter, where screen capture is cancelled, and
-/// KWin 6.8 was seen to crash at the first capture and at the first key.
-const SOFTWARE_DRAWING: &str = "KWin composites without OpenGL: screenshot and the viewer do not work, and a screenshot or a key can end the desktop. What is missing is a DRM render device: load the software one (sudo modprobe vgem) and start a new session.";
+/// What a machine without a usable graphics card needs for a desktop.
+const LOAD_SOFTWARE_DEVICE: &str =
+    "Load a DRM device (sudo modprobe vgem gives a software one) and start a new session.";
+
+/// What `session_start` reports for a session with no DRM device whose KWin
+/// draws all the same: before 6.8 its virtual desktop could composite with
+/// QPainter, where screen capture is cancelled.
+fn software_drawing() -> String {
+    format!(
+        "KWin composites without OpenGL: screenshot and the viewer do not work. {LOAD_SOFTWARE_DEVICE}"
+    )
+}
 
 /// The `session_start` result without its empty fields.
 fn compact_session_result(payload: &mut serde_json::Value) {
@@ -7606,8 +7614,8 @@ struct KwinMcp {
     startup_sandbox_pid: Arc<std::sync::Mutex<Option<u32>>>,
     startup_snapshot: Arc<std::sync::Mutex<Option<String>>>,
     startup_deadline: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    /// Graphics cards a KWin of this server hung on; shared by its sessions.
-    hung_cards: graphics_cards::Hung,
+    /// Graphics cards a KWin of this server could not use; shared by its sessions.
+    unusable_cards: graphics_cards::Unusable,
     /// Workdir of a timed-out start whose blocked host call still owns the
     /// lifecycle gate. Set when that cleanup is deferred and cleared just
     /// before the gate is released.
@@ -8268,7 +8276,7 @@ impl KwinMcp {
             startup_sandbox_pid: Arc::new(std::sync::Mutex::new(None)),
             startup_snapshot: Arc::new(std::sync::Mutex::new(None)),
             startup_deadline: Arc::new(std::sync::Mutex::new(None)),
-            hung_cards: graphics_cards::Hung::default(),
+            unusable_cards: graphics_cards::Unusable::default(),
             pending_cleanup: Arc::new(std::sync::Mutex::new(None)),
             launches: Arc::default(),
             pending_stop: Arc::default(),
@@ -18801,7 +18809,7 @@ impl KwinMcp {
         let script_directory = session_disk_path(&host_xdg_dir).join(kwin_script::SCRIPT_DIRECTORY);
         let container_script_directory = host_xdg_dir.join(kwin_script::SCRIPT_DIRECTORY);
         cmd.args(["--dev", "/dev"]);
-        let cards = self.hung_cards.clone();
+        let cards = self.unusable_cards.clone();
         let hidden_cards = self
             .host_blocking(
                 &host_work,
@@ -19233,24 +19241,73 @@ impl KwinMcp {
                 .to_owned()
                 .into()),
         };
+        let render_nodes = graphics_cards::render_nodes(trimmed_dri.as_deref());
+        let draws = match &discovered {
+            Ok(name) => kwin_discovery::draws(&kwin_conn, name).await,
+            Err(_) => true,
+        };
+        let discovered = match discovered {
+            Ok(_) if !draws => {
+                let found = if render_nodes.is_empty() {
+                    "it has no render device".to_owned()
+                } else {
+                    format!(
+                        "it cannot use OpenGL on {}",
+                        render_nodes
+                            .iter()
+                            .map(|node| graphics_cards::describe(node))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                Err(kwin_discovery::Failure {
+                    message: format!(
+                        "KWin runs but does not draw, so no window could open: {found}"
+                    ),
+                    cards: Some(
+                        render_nodes
+                            .iter()
+                            .filter(|node| !graphics_cards::draws_in_software(node))
+                            .cloned()
+                            .collect(),
+                    ),
+                })
+            }
+            other => other,
+        };
         let kwin_unique_name = match discovered {
             Ok(name) => name,
-            Err(failure) if failure.cards.is_empty() => {
-                return cleanup_err(failure.message, &mut startup);
-            }
-            Err(failure) => {
-                self.hung_cards.add(
-                    &failure.cards,
-                    "KWin hung in its driver at an earlier start",
+            Err(kwin_discovery::Failure {
+                message,
+                cards: None,
+            }) => return cleanup_err(message, &mut startup),
+            Err(kwin_discovery::Failure {
+                message,
+                cards: Some(cards),
+            }) => {
+                self.unusable_cards
+                    .add(&cards, "KWin could not use it at an earlier start");
+                // Another device is worth a second attempt; the router makes it.
+                if !cards.is_empty() && render_nodes.iter().any(|node| !cards.contains(node)) {
+                    return cleanup_err(message.clone(), &mut startup).map_err(|mut error| {
+                        error.data = Some(serde_json::json!({
+                            "reason": kwin_discovery::CARD_UNUSABLE,
+                            "cards": cards,
+                            "cause": message,
+                        }));
+                        error
+                    });
+                }
+                let hidden = hidden_cards
+                    .report()
+                    .map(|report| format!("{report} "))
+                    .unwrap_or_default();
+                return cleanup_err(
+                    format!(
+                        "{message}. {hidden}No other render device is left. {LOAD_SOFTWARE_DEVICE}"
+                    ),
+                    &mut startup,
                 );
-                return cleanup_err(failure.message.clone(), &mut startup).map_err(|mut error| {
-                    error.data = Some(serde_json::json!({
-                        "reason": kwin_discovery::GRAPHICS_HANG,
-                        "cards": failure.cards,
-                        "cause": failure.message,
-                    }));
-                    error
-                });
             }
         };
         eprintln!("session_start: KWin unique name = {kwin_unique_name}");
@@ -19479,7 +19536,10 @@ impl KwinMcp {
         let graphics_warning = if Path::new("/dev/dri").is_dir() {
             hidden_cards.warning(trimmed_dri.as_deref().unwrap_or_default())
         } else {
-            Some(format!("this host has no /dev/dri, so {SOFTWARE_DRAWING}"))
+            Some(format!(
+                "this host has no /dev/dri, so {}",
+                software_drawing()
+            ))
         };
         if let (Some(warning), Some(object)) = (graphics_warning, started.as_object_mut()) {
             object.insert("graphics_warning".to_owned(), warning.into());
@@ -26662,22 +26722,22 @@ struct SessionRouter {
     implicit_start: Arc<tokio::sync::Mutex<()>>,
     /// Calls other local servers forwarded here that are still running.
     control_calls: Arc<ControlCalls>,
-    /// Graphics cards a KWin of this server hung on, hidden from later sessions.
-    hung_cards: graphics_cards::Hung,
+    /// Graphics cards a KWin of this server could not use, for later sessions.
+    unusable_cards: graphics_cards::Unusable,
 }
 
 /// The least time left of a start's budget that is worth a second attempt.
 const START_AGAIN_MIN: Duration = Duration::from_secs(10);
 
-/// The session_start call to make after one whose KWin hung on a graphics card,
-/// within what is left of the caller's time. None for any other failure.
-fn start_without_hung_card(
+/// The session_start call to make after one whose KWin could not use a graphics
+/// card, within what is left of the caller's time. None for any other failure.
+fn start_without_card(
     mut request: rmcp::model::CallToolRequestParams,
     error: &McpError,
     spent: Duration,
 ) -> Option<rmcp::model::CallToolRequestParams> {
     let data = error.data.as_ref()?;
-    if data["reason"] != kwin_discovery::GRAPHICS_HANG {
+    if data["reason"] != kwin_discovery::CARD_UNUSABLE {
         return None;
     }
     let arguments = request.arguments.get_or_insert_with(Default::default);
@@ -27605,7 +27665,7 @@ impl SessionRouter {
             frame_sockets: Arc::default(),
             implicit_start: Arc::default(),
             control_calls: Arc::default(),
-            hung_cards: graphics_cards::Hung::default(),
+            unusable_cards: graphics_cards::Unusable::default(),
             attached: Arc::new(tokio::sync::RwLock::new(std::collections::BTreeMap::new())),
             remote_input_orders: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             clipboards: Arc::new(std::sync::Mutex::new(ClipboardStore::default())),
@@ -27770,13 +27830,13 @@ impl SessionRouter {
         mut context: ToolContext,
     ) -> futures::future::BoxFuture<'_, Result<CallToolResult, McpError>> {
         context.extensions.insert(StartsHere);
-        Box::pin(self.start_past_hung_cards(request, context))
+        Box::pin(self.start_past_unusable_cards(request, context))
     }
 
-    /// A start whose KWin hangs on a graphics card is made once more, as a new
-    /// session that does not see the card: a KWin stuck in the driver may outlive
-    /// SIGKILL and keep the first one's scope.
-    async fn start_past_hung_cards(
+    /// A start whose KWin cannot use a graphics card is made once more on another
+    /// device, as a new session that does not see the card: a KWin stuck in the
+    /// driver may outlive SIGKILL and keep the first one's scope.
+    async fn start_past_unusable_cards(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: ToolContext,
@@ -27786,7 +27846,7 @@ impl SessionRouter {
             Ok(result) => return Ok(result),
             Err(error) => error,
         };
-        let Some(again) = start_without_hung_card(request, &hang, began.elapsed()) else {
+        let Some(again) = start_without_card(request, &hang, began.elapsed()) else {
             return Err(hang);
         };
         let cause = hang
@@ -27794,7 +27854,21 @@ impl SessionRouter {
             .as_ref()
             .map_or(serde_json::Value::Null, |data| data["cause"].clone());
         eprintln!("session_start: starting again without the graphics card: {cause}");
-        let mut result = self.route_tool(again, context).await.map_err(|mut error| {
+        let second = self.route_tool(again, context.clone()).await;
+        // Nobody else knows the first attempt's handle, so it is cleared here.
+        let first = hang.data.as_ref().and_then(|data| data.get("session_id"));
+        if let Some(id) = first
+            && let Ok(stop) = serde_json::from_value(serde_json::json!({
+                "name": "session_stop", "arguments": {"session_id": id},
+            }))
+            && let Err(error) = self.route_tool(stop, context).await
+        {
+            eprintln!(
+                "session_start: clearing the first attempt {id}: {}",
+                error.message
+            );
+        }
+        let mut result = second.map_err(|mut error| {
             error.message = format!(
                 "{}; this was the second attempt, without the graphics card. The first: {cause}",
                 error.message
@@ -27802,18 +27876,15 @@ impl SessionRouter {
             .into();
             error
         })?;
-        // Without --autoclean the first attempt keeps its handle and workdir.
-        let kept = hang.data.as_ref().and_then(|data| data.get("session_id"));
-        let mut retry = serde_json::json!({"cause": cause});
-        if let (Some(id), Some(retry)) = (kept, retry.as_object_mut()) {
-            retry.insert("failed_session_id".to_owned(), id.clone());
-        }
         if let Some(data) = result
             .structured_content
             .as_mut()
             .and_then(serde_json::Value::as_object_mut)
         {
-            data.insert("graphics_retry".to_owned(), retry);
+            data.insert(
+                "graphics_retry".to_owned(),
+                serde_json::json!({"cause": cause}),
+            );
         }
         Ok(result)
     }
@@ -28377,7 +28448,7 @@ impl SessionRouter {
             let mut session = KwinMcp::new(self.display);
             session.session_id = id.clone();
             session.clipboards = self.clipboards.clone();
-            session.hung_cards = self.hung_cards.clone();
+            session.unusable_cards = self.unusable_cards.clone();
             if self.listener_peer {
                 session.frame_sockets = Some(Arc::clone(&self.frame_sockets));
             }
@@ -32157,7 +32228,7 @@ mod startup_report_tests {
         compact_session_result, compact_typing_result, descriptor_targets, element_center,
         existing_text_warning, field_excerpt, find_elements_text, folds_into_ancestor,
         hard_timeout_error, lifecycle_busy_error, place_body, scaled_for_pressure,
-        screenshot_frame_timeout, screenshot_tool_timeout, start_without_hung_card,
+        screenshot_frame_timeout, screenshot_tool_timeout, start_without_card,
     };
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -32232,12 +32303,12 @@ mod startup_report_tests {
                 "failed",
                 Some(serde_json::json!({"reason": reason})),
             );
-            start_without_hung_card(request(arguments)?, &error, Duration::from_secs(spent))?
+            start_without_card(request(arguments)?, &error, Duration::from_secs(spent))?
                 .arguments?
                 .get("startup_timeout_seconds")?
                 .as_u64()
         };
-        let hang = crate::kwin_discovery::GRAPHICS_HANG;
+        let hang = crate::kwin_discovery::CARD_UNUSABLE;
         assert_eq!(again(serde_json::json!({}), hang, 20), Some(40));
         assert_eq!(
             again(

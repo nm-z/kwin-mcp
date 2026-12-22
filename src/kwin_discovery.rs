@@ -22,6 +22,9 @@ const EIS_METHOD: &str = "connectToEIS";
 const EIS_PLUGIN: &str = "eis";
 const PLUGINS_PATH: &str = "/Plugins";
 const PLUGINS_INTERFACE: &str = "org.kde.KWin.Plugins";
+/// Where KWin says whether it draws.
+const COMPOSITOR_PATH: &str = "/Compositor";
+const COMPOSITING: &str = "org.kde.kwin.Compositing";
 
 /// The time each of the two questions asked after a failed search may take.
 const FOLLOW_UP: Duration = Duration::from_secs(1);
@@ -41,8 +44,12 @@ const HANG: Duration = Duration::from_secs(15);
 /// At the end of the search a shorter wait is enough to blame the card.
 const HANG_AT_THE_END: Duration = Duration::from_secs(5);
 
-/// The error data `reason` of a start whose KWin hung on a graphics card.
-pub(super) const GRAPHICS_HANG: &str = "graphics_driver_hang";
+/// How long KWin may take to say whether it draws.
+const DRAWS_LIMIT: Duration = Duration::from_secs(5);
+
+/// The error data `reason` of a start whose KWin cannot use a graphics card,
+/// while another render device is left for it.
+pub(super) const CARD_UNUSABLE: &str = "graphics_card_unusable";
 
 /// Kernel functions of the graphics stack, by the start of their names.
 const GRAPHICS_WAITS: [&str; 9] = [
@@ -387,17 +394,47 @@ fn exit_words(status: &str) -> String {
 /// Why there is no KWin to talk to.
 pub(super) struct Failure {
     pub(super) message: String,
-    /// The nodes of the graphics cards KWin hangs on, when it does.
-    pub(super) cards: Vec<PathBuf>,
+    /// Set when graphics are the cause: the nodes of the cards to do without.
+    pub(super) cards: Option<Vec<PathBuf>>,
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self {
             message,
-            cards: Vec::new(),
+            cards: None,
         }
     }
+}
+
+/// Whether KWin draws. Since 6.8 its virtual desktop needs OpenGL, and so a
+/// render device. Without one KWin stays up and answers, but has no renderer, and
+/// it crashes when the first program opens a window. A KWin that does not answer
+/// this question is taken at its word that it is ready.
+pub(super) async fn draws(connection: &zbus::Connection, name: &str) -> bool {
+    let question = property(connection, name, COMPOSITOR_PATH, COMPOSITING, "active");
+    let answer = tokio::time::timeout(DRAWS_LIMIT, question).await;
+    !matches!(answer, Ok(Ok(value)) if bool::try_from(&value).is_ok_and(|active| !active))
+}
+
+async fn property(
+    connection: &zbus::Connection,
+    name: &str,
+    path: &str,
+    interface: &str,
+    property: &str,
+) -> zbus::Result<zbus::zvariant::OwnedValue> {
+    connection
+        .call_method(
+            Some(name),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(interface, property),
+        )
+        .await?
+        .body()
+        .deserialize()
 }
 
 /// KWin in one and the same wait of the graphics driver.
@@ -439,7 +476,7 @@ impl Hang {
                 self.process.describe(),
                 now.saturating_duration_since(self.since).as_secs()
             ),
-            cards,
+            cards: Some(cards),
         }
     }
 }
@@ -605,17 +642,14 @@ impl Search<'_> {
     }
 
     async fn loaded_plugins(&self, name: &str) -> zbus::Result<Vec<String>> {
-        let reply = self
-            .connection
-            .call_method(
-                Some(name),
-                PLUGINS_PATH,
-                Some("org.freedesktop.DBus.Properties"),
-                "Get",
-                &(PLUGINS_INTERFACE, "LoadedPlugins"),
-            )
-            .await?;
-        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+        let value = property(
+            self.connection,
+            name,
+            PLUGINS_PATH,
+            PLUGINS_INTERFACE,
+            "LoadedPlugins",
+        )
+        .await?;
         Ok(Vec::<String>::try_from(value)?)
     }
 }
@@ -665,7 +699,7 @@ mod tests {
             "{}",
             message.0
         );
-        assert_eq!(message.1, [PathBuf::from("/dev/dri/renderD9999")]);
+        assert_eq!(message.1, Some(vec![PathBuf::from("/dev/dri/renderD9999")]));
         // Another wait starts anew, and a wait elsewhere is none.
         let other = look(hang, "drm_sched_entity_flush", 16);
         assert!(other.as_ref().is_some_and(|hang| hang.since > start));
