@@ -238,10 +238,14 @@ impl Server {
     }
 
     /// viewer_open as an agent calls it that has looked at a screenshot (#1063).
-    fn open_viewer(&mut self, arguments: Value) -> Value {
-        self.tool("screenshot", json!({"session_id":arguments["session_id"]}));
-        std::thread::sleep(Duration::from_millis(1200));
+    fn open_viewer(&mut self, mut arguments: Value) -> Value {
+        arguments["shot"] = self.look(&arguments["session_id"]);
         self.tool("viewer_open", arguments)
+    }
+
+    /// Takes a screenshot and returns the word in its result (#1106).
+    fn look(&mut self, session: &Value) -> Value {
+        self.tool("screenshot", json!({"session_id":session}))["shot"].clone()
     }
 
     /// How the viewer of `session` ended, as the next result or error says it
@@ -696,8 +700,8 @@ fn a_remote_session_streams_changed_frames_to_a_viewer_on_the_callers_machine() 
         json!({"session_id":session, "command":"konsole", "window_timeout_seconds":40}),
     );
 
-    // Sent with the screenshot, viewer_open opens no window here, and the
-    // session's machine starts no frame sender (#1063).
+    // Written before the screenshot's result was there, viewer_open opens no
+    // window here, and the session's machine starts no frame sender (#1063).
     server.tool("screenshot", json!({"session_id":session}));
     let refused = server.tool("viewer_open", json!({"session_id":session}));
     assert_eq!(refused["status"], "not_opened", "{refused}");
@@ -1100,10 +1104,22 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
     assert_eq!(server.viewer_end(&session), "crashed");
     assert!(alive(sandbox), "the session ended with its viewer");
 
-    // The user closes the window.
+    // The user closes the window, with keys that reach the session as well. So
+    // the agent's screenshot from before that does not count, nor does the
+    // picture the server takes then, while the sender may still run (#1105).
     let (viewer, sender) = open(&mut server, &mut desk);
+    let shot = server.look(&json!(session));
+    assert!(shot.is_string(), "{shot}");
     desk.tool("keyboard_key", json!({"key":"alt+F4"}));
     stopped("the viewer to exit when its window is closed", viewer.pid);
+    let changed = server.tool("viewer_open", json!({"session_id":session, "shot":shot}));
+    assert_eq!(changed["status"], "not_opened", "{changed}");
+    assert!(
+        changed["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("used the viewer")),
+        "{changed}"
+    );
     assert_eq!(server.viewer_end(&session), "closed_by_user");
     stopped("the sender to stop when the window is closed", sender);
     assert!(alive(sandbox), "the session ended with its window");

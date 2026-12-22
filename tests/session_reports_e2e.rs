@@ -220,9 +220,8 @@ impl Server {
 
     /// viewer_open as an agent calls it that has looked at a screenshot (#1063).
     fn open_viewer(&mut self) -> Value {
-        self.data("screenshot", json!({}));
-        std::thread::sleep(Duration::from_millis(1200));
-        self.data("viewer_open", json!({}))
+        let shot = self.data("screenshot", json!({}))["shot"].clone();
+        self.data("viewer_open", json!({"shot":shot}))
     }
 
     fn windows(&mut self) -> Value {

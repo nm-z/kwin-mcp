@@ -7897,7 +7897,7 @@ struct KwinMcp {
     input_gate: Arc<tokio::sync::Mutex<()>>,
     input_order: Arc<InputOrder>,
     /// Whether a screenshot shows the screen as the last call left it.
-    screen: Arc<std::sync::Mutex<ScreenChanges>>,
+    screen: Arc<std::sync::Mutex<Screen>>,
     session: Arc<tokio::sync::RwLock<Option<Session>>>,
     /// Cleanup ownership of the session workdir under --autoclean. Claimed
     /// before session_start creates the directory and released only once the
@@ -8574,16 +8574,12 @@ impl KwinMcp {
         self.viewer_input_pause().await
     }
 
-    /// Why no screenshot shows the screen as it is now, if none does. The
-    /// transport only knows its own client's calls; this also counts those of
-    /// other clients, a call that still ran when the screenshot was taken, and
-    /// what the user did in a viewer on this or another machine.
-    fn screen_unseen(&self) -> Option<String> {
+    /// Why nobody has looked at the screen as it is now, if so: after the calls
+    /// of every client, and what the user did in a viewer on any machine.
+    fn screen_unseen(&self, word: Option<&str>) -> Option<String> {
         let marker = std::fs::metadata(self.path.join(VIEWER_INPUT_ACTIVITY_FILE));
         let user_input = marker.and_then(|marker| marker.modified()).ok();
-        lock_plain(&self.screen)
-            .unseen(user_input)
-            .map(str::to_owned)
+        lock_plain(&self.screen).unseen(word, user_input)
     }
 
     fn new(display: DisplayConfig) -> Self {
@@ -14396,6 +14392,9 @@ struct ViewerOpenParams {
     /// server's `--viewer-frameless` setting. The window can still be moved
     /// with Meta+drag, and all window controls are in the taskbar entry menu.
     frameless: Option<bool>,
+    /// The word named shot in the result of your last screenshot of this
+    /// session. Needed to open a new viewer, not for one that is open.
+    shot: Option<String>,
     /// Text to put on this server's desktop clipboard before the window opens,
     /// so that the user can paste it at once: clipboard_write target=host in the
     /// same call. Click the box it belongs in before the screenshot.
@@ -14405,11 +14404,12 @@ struct ViewerOpenParams {
     #[schemars(skip)]
     #[serde(default)]
     frame_ticket: Option<String>,
-    /// Set by the kwin-mcp server the agent calls, never by the agent: why the
-    /// order of its calls allows no new viewer ([`LastCalls::refusal`]).
+    /// Sent by the kwin-mcp server on whose desktop the window of a session on
+    /// this machine is: whether that window is open. The frame sender here can
+    /// outlast it for a moment.
     #[schemars(skip)]
     #[serde(default)]
-    refusal: Option<String>,
+    window_open: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -20106,7 +20106,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "viewer_open",
-        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. It opens a new viewer only when your last call to this session was a screenshot that succeeded and whose image you have received: call viewer_open in a later response than the screenshot, never in the same one. Otherwise it returns not_opened with the reason, and you can call it again. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). Later results carry the viewer's state, also how and when it ended. Run the result's on_end command in the background: it returns the moment the viewer ends."
+        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. It opens a new viewer only when your last call to this session was a screenshot: look at the image, then pass the shot named in its result. Otherwise it returns not_opened with the reason, and you can call it again. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). Later results carry the viewer's state, also how and when it ended. Run the result's on_end command in the background: it returns the moment the viewer ends."
     )]
     async fn viewer_open(
         &self,
@@ -20168,7 +20168,9 @@ impl KwinMcp {
                 None
             };
             // A new frame socket replaces whatever served the previous one.
+            let shown = params.window_open != Some(false);
             if frames.is_none()
+                && shown
                 && let Some(viewer) = viewer.as_ref()
                 && viewer["state"] == "ready"
             {
@@ -20183,13 +20185,14 @@ impl KwinMcp {
                 return Ok(with_clipboard(result.await, failed));
             }
             let reuse = frames.is_none()
+                && shown
                 && viewer
                     .as_ref()
                     .is_some_and(|viewer| viewer["state"] == "starting");
             // A ticket comes from the server that already asked without one.
             if frames.is_none()
                 && !reuse
-                && let Some(reason) = params.refusal.or_else(|| self.screen_unseen())
+                && let Some(reason) = self.screen_unseen(params.shot.as_deref())
             {
                 drop(guard);
                 return Ok(viewer_not_opened(&peer, reason).await);
@@ -20207,6 +20210,9 @@ impl KwinMcp {
                     serde_json::json!({"status": "unavailable", "viewer": viewer}),
                 )
                 .await);
+            }
+            if !running {
+                lock_plain(&self.screen).call("viewer_open");
             }
             let (existing, stale) = if running {
                 let child = sess.viewer_child.take();
@@ -26376,6 +26382,9 @@ const VIEWER_END_FLAG: &str = "--viewer-end";
 /// The viewer's state in structured results. Their fields are sorted, and this
 /// one comes first, where a client that cuts a long result still shows it.
 const VIEWER_FIELD: &str = "_viewer";
+/// The argument of a screenshot that a server takes for itself, also from a
+/// session on another machine: no agent looks at it.
+const OWN_PICTURE: &str = "own_picture";
 /// How long the screen a viewer left behind may take, before its end is told
 /// without it.
 const SCREEN_AT_END_WAIT: Duration = Duration::from_secs(3);
@@ -26449,61 +26458,144 @@ fn changes_screen(name: &str) -> bool {
         )
 }
 
-/// The calls that change a session's screen, from every client of the session,
-/// and the last screenshot that shows their result.
-#[derive(Default)]
-struct ScreenChanges {
-    started: u64,
-    finished: u64,
-    /// The last successful screenshot, if nothing ran when it began.
-    seen: Option<Look>,
+/// What a session's screen went through since the last screenshot of it, from
+/// every client of the session.
+struct Screen {
+    /// Calls begun, but no screenshot.
+    calls: u64,
+    /// Those of them that can change the screen and still run.
+    changing: usize,
+    /// The screenshot after which nothing happened, or why there is none.
+    seen: Result<Shot, String>,
 }
 
-/// The moment a screenshot began: `started` and the time then.
-#[derive(Clone, Copy)]
+/// A screenshot whose result carries `word`. Only who has received that result
+/// can pass it to viewer_open (#1106).
+struct Shot {
+    word: String,
+    begun: std::time::SystemTime,
+}
+
+/// The moment a screenshot began.
 struct Look {
-    started: u64,
-    at: std::time::SystemTime,
+    calls: u64,
+    changing: bool,
+    begun: std::time::SystemTime,
 }
 
-impl ScreenChanges {
-    /// A screenshot that begins now, unless a call that can change the screen
-    /// is running.
-    fn look(&self) -> Option<Look> {
-        (self.started == self.finished).then(|| Look {
-            started: self.started,
-            at: std::time::SystemTime::now(),
-        })
-    }
-
-    /// Why the last screenshot does not show the screen as it is now, if it
-    /// does not. `user_input` is when the user last did something in a viewer;
-    /// closing the window changes nothing on the session's screen.
-    fn unseen(&self, user_input: Option<std::time::SystemTime>) -> Option<&'static str> {
-        match self.seen {
-            Some(look) if look.started == self.started => user_input
-                .is_some_and(|input| input >= look.at)
-                .then_some("The user used the viewer after the last screenshot was taken."),
-            _ => Some(
-                "No screenshot was taken after the last call that can change this session's screen had finished.",
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            calls: 0,
+            changing: 0,
+            seen: Err(
+                "No screenshot of this session has been taken since this server started."
+                    .to_owned(),
             ),
         }
     }
 }
 
-/// Counts one such call as running until it is dropped.
-struct ScreenChange(Arc<std::sync::Mutex<ScreenChanges>>);
+impl Screen {
+    fn call(&mut self, name: &str) {
+        self.calls += 1;
+        self.seen = Err(format!(
+            "The last call to this session was {name}, not a screenshot."
+        ));
+    }
+
+    fn look(&self) -> Look {
+        Look {
+            calls: self.calls,
+            changing: self.changing > 0,
+            begun: std::time::SystemTime::now(),
+        }
+    }
+
+    /// The screenshot begun at `look` has ended. Returns the word for its
+    /// result when it shows the screen as it is now.
+    fn shot(&mut self, look: &Look, succeeded: bool) -> Option<String> {
+        if look.calls != self.calls {
+            return None;
+        }
+        self.seen = if !succeeded {
+            Err("The last screenshot of this session failed.".to_owned())
+        } else if look.changing {
+            Err(
+                "A call that can change the screen still ran when the last screenshot was taken."
+                    .to_owned(),
+            )
+        } else {
+            Ok(Shot {
+                // Letters alone, which no client can take for a number.
+                word: (0..5)
+                    .map(|_| char::from(b'a' + rand::random::<u8>() % 26))
+                    .collect(),
+                begun: look.begun,
+            })
+        };
+        self.seen.as_ref().ok().map(|shot| shot.word.clone())
+    }
+
+    /// Why nobody has looked at the screen as it is now, if so. `word` is what
+    /// viewer_open passed. `user_input` is when the user last did something in
+    /// a viewer; closing the window changes nothing on the session's screen.
+    fn unseen(
+        &self,
+        word: Option<&str>,
+        user_input: Option<std::time::SystemTime>,
+    ) -> Option<String> {
+        let shot = match &self.seen {
+            Ok(shot) => shot,
+            Err(why) => return Some(why.clone()),
+        };
+        let why = if user_input.is_some_and(|input| input >= shot.begun) {
+            "The user used the viewer after the last screenshot was taken."
+        } else if word.is_none() {
+            "viewer_open was called without shot, the word in the result of the last screenshot."
+        } else if word != Some(shot.word.as_str()) {
+            "shot is not the word in the result of the last screenshot of this session."
+        } else {
+            return None;
+        };
+        Some(why.to_owned())
+    }
+}
+
+/// Counts a call that can change the screen as running until it is dropped.
+struct ScreenChange(Arc<std::sync::Mutex<Screen>>);
 
 impl ScreenChange {
-    fn begin(screen: &Arc<std::sync::Mutex<ScreenChanges>>) -> Self {
-        lock_plain(screen).started += 1;
+    fn begin(screen: &Arc<std::sync::Mutex<Screen>>) -> Self {
+        lock_plain(screen).changing += 1;
         Self(Arc::clone(screen))
     }
 }
 
 impl Drop for ScreenChange {
     fn drop(&mut self) {
-        lock_plain(&self.0).finished += 1;
+        lock_plain(&self.0).changing -= 1;
+    }
+}
+
+/// Puts the word of a screenshot into each part of its result that a client
+/// may show: the text, the metadata as text, and the structured metadata.
+fn name_shot(result: &mut CallToolResult, word: &str) {
+    if let Some(serde_json::Value::Object(data)) = result.structured_content.as_mut() {
+        data.insert("shot".to_owned(), word.into());
+    }
+    let mut named = false;
+    for content in &mut result.content {
+        let rmcp::model::RawContent::Text(raw) = &mut content.raw else {
+            continue;
+        };
+        if let Ok(serde_json::Value::Object(mut data)) = serde_json::from_str(&raw.text) {
+            data.insert("shot".to_owned(), word.into());
+            raw.text = serde_json::Value::Object(data).to_string();
+        } else if !named {
+            raw.text.push_str(&format!("; shot={word}"));
+            named = true;
+        }
     }
 }
 
@@ -26512,82 +26604,6 @@ fn lock_plain<T>(state: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// A viewer_open received sooner than this after a screenshot's result was
-/// sent was written before the image arrived. Clients that hold a call until
-/// the one before it returned send it 2 to 3 ms later, and the first call of
-/// the next response takes about a second (#1063).
-const SCREENSHOT_LOOK_TIME: Duration = Duration::from_secs(1);
-
-/// One tool call as the transport saw it.
-#[derive(Clone)]
-struct ToolCall {
-    name: String,
-    received: std::time::Instant,
-    /// When its result was sent, and whether it succeeded.
-    answered: Option<(std::time::Instant, bool)>,
-}
-
-/// The last tool call the client sent to each session. Both times are taken
-/// where messages arrive and leave, so time spent queued hides no overlap.
-#[derive(Default)]
-struct LastCalls {
-    sessions: std::collections::HashMap<String, ToolCall>,
-    /// Calls without a result yet, with their session.
-    running: std::collections::HashMap<rmcp::model::RequestId, (String, ToolCall)>,
-}
-
-impl LastCalls {
-    /// Why a viewer_open received at `now` may not open a new viewer.
-    fn refusal(&self, session: &str, now: std::time::Instant) -> Option<String> {
-        let Some(last) = self.sessions.get(session) else {
-            return Some(
-                "No screenshot of this session has been taken since this server started."
-                    .to_owned(),
-            );
-        };
-        if last.name != "screenshot" {
-            return Some(format!(
-                "The last call to this session was {}, not a screenshot.",
-                last.name
-            ));
-        }
-        match last.answered {
-            Some((_, false)) => Some("The last screenshot of this session failed.".to_owned()),
-            Some((sent, true)) if now.saturating_duration_since(sent) >= SCREENSHOT_LOOK_TIME => None,
-            _ => Some("viewer_open was sent in parallel with the last screenshot, before its image could be looked at.".to_owned()),
-        }
-    }
-
-    fn received(&mut self, request: rmcp::model::RequestId, session: String, name: &str) {
-        let call = ToolCall {
-            name: name.to_owned(),
-            received: std::time::Instant::now(),
-            answered: None,
-        };
-        // A viewer_open becomes the last call only once it was not refused.
-        if name != "viewer_open" {
-            self.sessions.insert(session.clone(), call.clone());
-        }
-        self.running.insert(request, (session, call));
-    }
-
-    /// The result of `request` was sent; `refused` is a viewer_open that
-    /// opened nothing because of the calls before it.
-    fn answered(&mut self, request: &rmcp::model::RequestId, succeeded: bool, refused: bool) {
-        let Some((session, mut call)) = self.running.remove(request) else {
-            return;
-        };
-        let newer = self
-            .sessions
-            .get(&session)
-            .is_some_and(|last| last.received > call.received);
-        if !refused && !newer {
-            call.answered = Some((std::time::Instant::now(), succeeded));
-            self.sessions.insert(session, call);
-        }
-    }
 }
 
 const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other agents' sessions. Use IDs from your own session_start calls, or explicitly attach to a specific existing session authorized by the user with session_attach. Attachment transfers no lifecycle ownership.";
@@ -28303,7 +28319,7 @@ fn with_path(mut viewer: serde_json::Value, dir: &Path) -> serde_json::Value {
 /// `reason` names the condition that failed.
 async fn viewer_not_opened(peer: &rmcp::Peer<rmcp::RoleServer>, reason: String) -> CallToolResult {
     let reason = format!(
-        "{reason} Look at a screenshot taken after the last call, then call viewer_open in a later response if the user needs to see or act."
+        "{reason} If the user needs to see or act, look at a screenshot taken after the last call and pass the shot of its result to viewer_open."
     );
     let data = serde_json::json!({"status": "not_opened", "retry_safe": true, "reason": reason});
     structured_result(peer, reason, data).await
@@ -28989,17 +29005,12 @@ impl SessionRouter {
         listener: &rmcp::Peer<rmcp::RoleClient>,
         peer: &rmcp::Peer<rmcp::RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        // Decided here, where the agent's calls arrive and the window opens:
-        // the listener may run a version that does not know the argument.
-        let mut take = |name: &str| {
-            request
-                .arguments
-                .as_mut()
-                .and_then(|arguments| arguments.remove(name))
-        };
-        let refusal = take("refusal");
+        let arguments = request.arguments.get_or_insert_with(Default::default);
         // The clipboard is this machine's, where the window opens.
-        let clipboard = take("clipboard").and_then(|text| text.as_str().map(str::to_owned));
+        let clipboard = arguments
+            .remove("clipboard")
+            .and_then(|text| text.as_str().map(str::to_owned));
+        arguments.insert("window_open".to_owned(), true.into());
         let mut viewers = self.remote.viewers.lock().await;
         let viewer = viewers
             .entry(id.to_owned())
@@ -29027,11 +29038,12 @@ impl SessionRouter {
                 }
             }
         }
-        if let Some(serde_json::Value::String(reason)) = refusal {
-            return Ok(viewer_not_opened(peer, reason).await);
-        }
         // Without a ticket the listener only checks the session. It cannot
         // create a viewer. Ask before spawning a window on the caller's host.
+        request
+            .arguments
+            .get_or_insert_with(Default::default)
+            .insert("window_open".to_owned(), false.into());
         let check = self.remote.call(listener, host, request.clone()).await?;
         if check
             .structured_content
@@ -29039,6 +29051,9 @@ impl SessionRouter {
             .is_some_and(|v| v["status"] == "not_opened")
         {
             return Ok(check);
+        }
+        if viewer.child.is_some() {
+            viewer.close(viewer_end::Plan::Replaced).await;
         }
         let frameless = request
             .arguments
@@ -29674,10 +29689,6 @@ fn named_session(request: &rmcp::model::CallToolRequestParams) -> Option<String>
         .map(str::to_owned)
 }
 
-/// Marks a screenshot this server takes for itself: no agent has looked at it.
-#[derive(Clone, Copy)]
-struct OwnPicture;
-
 /// Marks a call this server's own client sent, as its transport received it.
 #[derive(Clone)]
 struct AgentCall {
@@ -29860,12 +29871,11 @@ impl SessionRouter {
         let picture = open.files.join(format!("viewer-end-{}.png", end.at));
         let Ok(request) = serde_json::from_value(serde_json::json!({
             "name": "screenshot",
-            "arguments": {"session_id": session, "full": true, "save_as": picture},
+            "arguments": {"session_id": session, "full": true, "save_as": picture, OWN_PICTURE: true},
         })) else {
             return;
         };
-        let mut context = ToolContext::new(rmcp::model::NumberOrString::Number(0), peer);
-        context.extensions.insert(OwnPicture);
+        let context = ToolContext::new(rmcp::model::NumberOrString::Number(0), peer);
         let shot = tokio::time::timeout(SCREEN_AT_END_WAIT, self.route_tool(request, context));
         match shot.await {
             Ok(Ok(shot)) => {
@@ -30345,12 +30355,26 @@ impl SessionRouter {
         // Counted before submitting, even if the operation then fails after
         // partial input, and until it has ended.
         let change = changes_screen(&request.name).then(|| ScreenChange::begin(&session.screen));
-        let look = lock_plain(&session.screen).look();
-        let looked =
-            request.name == "screenshot" && context.extensions.get::<OwnPicture>().is_none();
+        let own_picture = request
+            .arguments
+            .as_mut()
+            .is_some_and(|arguments| arguments.remove(OWN_PICTURE).is_some());
+        let look = {
+            let mut screen = lock_plain(&session.screen);
+            match &*request.name {
+                "screenshot" => (!own_picture).then(|| screen.look()),
+                // A new session has nothing to look at yet, and viewer_open
+                // judges the calls before it.
+                "session_start" | "viewer_open" => None,
+                name => {
+                    screen.call(name);
+                    None
+                }
+            }
+        };
         let execution = session.clone();
         let operation = request.name.to_string();
-        let result = {
+        let mut result = {
             let call = self.limit.layer(execution).oneshot(SessionCall {
                 request,
                 context,
@@ -30399,12 +30423,15 @@ impl SessionRouter {
             }
         };
         drop(change);
-        if looked
-            && result
-                .as_ref()
-                .is_ok_and(|response| response.is_error != Some(true))
-        {
-            lock_plain(&session.screen).seen = look;
+        if let Some(look) = look {
+            let done = result
+                .as_mut()
+                .ok()
+                .filter(|response| response.is_error != Some(true));
+            let word = lock_plain(&session.screen).shot(&look, done.is_some());
+            if let (Some(word), Some(done)) = (word, done) {
+                name_shot(done, &word);
+            }
         }
         let result = if !start && !stop && result.is_err() {
             match session.check_liveness().await {
@@ -30575,7 +30602,6 @@ struct WireState {
     input: Vec<u8>,
     incoming: std::collections::HashSet<rmcp::model::RequestId>,
     outgoing: std::collections::HashSet<rmcp::model::RequestId>,
-    calls: LastCalls,
     paused: bool,
     reading: bool,
     parsing: bool,
@@ -30659,12 +30685,7 @@ impl SessionStdio {
         }
     }
     fn thaw(&self) {
-        {
-            let mut state = lock_plain(&self.state);
-            state.paused = false;
-            // What waited unread meanwhile has no true time of arrival.
-            state.calls = LastCalls::default();
-        }
+        lock_plain(&self.state).paused = false;
         self.changed.notify_waiters();
     }
     /// The session a tool call names, or the only one it can mean.
@@ -30739,18 +30760,9 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
             match item {
                 rmcp::model::JsonRpcMessage::Response(response) => {
                     state.incoming.remove(&response.id);
-                    if let rmcp::model::ServerResult::CallToolResult(result) = &response.result {
-                        let refused = result
-                            .structured_content
-                            .as_ref()
-                            .is_some_and(|data| data["status"] == "not_opened");
-                        let succeeded = result.is_error != Some(true);
-                        state.calls.answered(&response.id, succeeded, refused);
-                    }
                 }
                 rmcp::model::JsonRpcMessage::Error(error) => {
                     state.incoming.remove(&error.id);
-                    state.calls.answered(&error.id, false, false);
                 }
                 rmcp::model::JsonRpcMessage::Request(request) => {
                     state.outgoing.insert(request.id);
@@ -30825,25 +30837,16 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
                                 &mut request.request
                                 && let Some(session) = self.session_of(&call.params)
                             {
-                                if call.params.name == "viewer_open" {
-                                    let refusal =
-                                        state.calls.refusal(&session, std::time::Instant::now());
-                                    let arguments =
-                                        call.params.arguments.get_or_insert_with(Default::default);
+                                if call.params.name == "viewer_open"
+                                    && let Some(arguments) = call.params.arguments.as_mut()
+                                {
                                     // Both are between servers, not the agent's.
                                     arguments.remove("frame_ticket");
-                                    arguments.insert("refusal".to_owned(), refusal.into());
+                                    arguments.remove("window_open");
                                 }
                                 let for_paste = writes_host_clipboard(&call.params);
-                                call.extensions_mut().insert(AgentCall {
-                                    session: session.clone(),
-                                    for_paste,
-                                });
-                                state.calls.received(
-                                    request.id.clone(),
-                                    session,
-                                    &call.params.name,
-                                );
+                                call.extensions_mut()
+                                    .insert(AgentCall { session, for_paste });
                             }
                             if let rmcp::model::ClientRequest::CallToolRequest(call) =
                                 &mut request.request
@@ -33788,29 +33791,71 @@ mod startup_report_tests {
         assert!(same.compact().get("resourceName").is_none());
     }
 
-    // #1063, #1081.
+    // #1063, #1105, #1106.
     #[test]
-    fn a_screenshot_counts_until_a_call_or_the_user_changes_the_screen() {
-        use super::ScreenChanges;
-        let mut screen = ScreenChanges::default();
-        assert!(screen.unseen(None).is_some());
-        screen.seen = screen.look();
-        assert_eq!(screen.unseen(None), None);
+    fn only_the_word_of_the_last_screenshot_shows_that_the_agent_looked() {
+        use super::Screen;
+        let mut screen = Screen::default();
+        let refused = |screen: &Screen, word: Option<&str>, input, why: &str| {
+            let reason = screen.unseen(word, input).unwrap_or_default();
+            assert!(reason.contains(why), "{why:?} is not in {reason:?}");
+        };
+        refused(&screen, None, None, "No screenshot");
+        let look = screen.look();
+        let word = screen.shot(&look, true).unwrap_or_default();
+        assert_eq!(word.len(), 5);
+        assert_eq!(screen.unseen(Some(&word), None), None);
+        // An agent that called before it had the result does not know the word.
+        refused(&screen, None, None, "without shot");
+        refused(&screen, Some("?"), None, "not the word");
         // The user was active before the screenshot, then during or after it.
         let now = std::time::SystemTime::now();
-        assert_eq!(screen.unseen(Some(std::time::UNIX_EPOCH)), None);
-        assert!(
-            screen
-                .unseen(Some(now))
-                .is_some_and(|why| why.contains("user"))
+        assert_eq!(
+            screen.unseen(Some(&word), Some(std::time::UNIX_EPOCH)),
+            None
         );
-        // A call that still runs leaves nothing to look at.
-        screen.started += 1;
-        assert!(screen.unseen(None).is_some());
-        assert!(screen.look().is_none());
-        screen.finished += 1;
-        screen.seen = screen.look();
-        assert_eq!(screen.unseen(None), None);
+        refused(&screen, Some(&word), Some(now), "user");
+        // Any later call, also one that began during the screenshot.
+        let look = screen.look();
+        screen.call("browser_read");
+        refused(&screen, Some(&word), None, "browser_read");
+        assert_eq!(screen.shot(&look, true), None);
+        refused(&screen, Some(&word), None, "browser_read");
+        // One that still changes the screen, and a screenshot that failed.
+        screen.changing += 1;
+        let look = screen.look();
+        assert_eq!(screen.shot(&look, true), None);
+        refused(&screen, None, None, "still ran");
+        screen.changing -= 1;
+        let look = screen.look();
+        assert_eq!(screen.shot(&look, false), None);
+        refused(&screen, None, None, "failed");
+    }
+
+    #[test]
+    fn a_screenshot_names_its_word_in_each_part_a_client_shows() {
+        let mut result = super::CallToolResult::success(vec![
+            super::Content::text("shot.png size=8x6"),
+            super::Content::text("{\"width\":8}"),
+        ]);
+        result.structured_content = Some(serde_json::json!({"width": 8}));
+        super::name_shot(&mut result, "ab12c");
+        let texts: Vec<String> = result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "shot.png size=8x6; shot=ab12c",
+                "{\"shot\":\"ab12c\",\"width\":8}"
+            ]
+        );
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"width": 8, "shot": "ab12c"}))
+        );
     }
 
     #[test]

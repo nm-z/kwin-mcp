@@ -51,6 +51,9 @@ struct Server {
     next: u64,
     /// What the server sent without being asked.
     notices: Vec<Value>,
+    /// The word in the last screenshot's result, by session, as an agent that
+    /// has read the result knows it (#1106).
+    shots: std::collections::HashMap<String, String>,
 }
 
 impl Drop for Server {
@@ -124,6 +127,7 @@ impl Server {
             stdout,
             next: 1,
             notices: Vec::new(),
+            shots: std::collections::HashMap::new(),
         };
         let reply = server.request(
             "initialize",
@@ -161,13 +165,40 @@ impl Server {
         }
     }
 
-    fn tool(&mut self, name: &str, arguments: Value) -> Value {
-        self.request("tools/call", json!({"name":name, "arguments":arguments}))
+    /// Calls a tool as an agent does that has read every result before: it
+    /// passes the word of the session's last screenshot to viewer_open.
+    fn tool(&mut self, name: &str, mut arguments: Value) -> Value {
+        let session = arguments["session_id"].as_str().map(str::to_owned);
+        if name == "viewer_open"
+            && let Some(shot) = session.as_ref().and_then(|id| self.shots.get(id))
+        {
+            arguments["shot"] = json!(shot);
+        }
+        let reply = self.request("tools/call", json!({"name":name, "arguments":arguments}));
+        self.read_shot(session.as_deref(), &reply);
+        reply
+    }
+
+    fn read_shot(&mut self, session: Option<&str>, reply: &Value) {
+        if let Some(session) = session
+            && let Some(shot) = reply["result"]["structuredContent"]["shot"].as_str()
+        {
+            self.shots.insert(session.to_owned(), shot.to_owned());
+        }
+    }
+
+    /// viewer_open as an agent wrote it before it had the screenshot's result.
+    fn blind_open(&mut self, session: &str) -> Value {
+        self.request(
+            "tools/call",
+            json!({"name":"viewer_open", "arguments":{"session_id":session}}),
+        )
     }
 
     /// Writes two calls back to back, as a client sends the calls of one
     /// response, and returns their replies in that order.
     fn pair(&mut self, first: (&str, Value), second: (&str, Value)) -> [Value; 2] {
+        let session = first.1["session_id"].as_str().map(str::to_owned);
         let ids = [self.next, self.next + 1];
         self.next += 2;
         for (id, (name, arguments)) in ids.into_iter().zip([first, second]) {
@@ -182,18 +213,18 @@ impl Server {
             if let Ok(message) = serde_json::from_str::<Value>(&line)
                 && let Some(index) = ids.iter().position(|id| message["id"] == *id)
             {
+                self.read_shot(session.as_deref(), &message);
                 replies[index] = message;
             }
         }
         replies
     }
 
-    /// Takes a screenshot and waits as long as an agent needs to look at it.
-    /// The whole screen, since a session without a window has no other.
+    /// Takes a screenshot of the whole screen, since a session without a window
+    /// has no other.
     fn look(&mut self, session: &str) {
         let shot = self.tool("screenshot", json!({"session_id":session, "full":true}));
         assert!(shot["error"].is_null(), "{shot}");
-        std::thread::sleep(LOOK);
     }
 
     /// Starts a session and returns its ID and workdir.
@@ -214,10 +245,6 @@ impl Server {
         assert!(status.success(), "server exit: {status}");
     }
 }
-
-/// Longer than the second after a screenshot's result in which a viewer_open
-/// counts as sent together with it.
-const LOOK: Duration = Duration::from_millis(1200);
 
 /// Checks that `reply` opened no viewer and says why.
 fn refused(reply: &Value, workdir: &Path, why: &str) {
@@ -451,9 +478,9 @@ fn viewer_close_after_the_owner_shut_down_reports_the_stopped_session() {
     assert_eq!(content["session_server_running"], false, "{closed}");
 }
 
-// #1063: an agent that sends the screenshot and viewer_open in one response
-// wrote viewer_open before it had the image. A client may send both at once
-// or hold viewer_open until the screenshot has returned.
+// #1063, #1106: an agent that sends the screenshot and viewer_open in one
+// response wrote viewer_open before it had the image. A client may send both at
+// once, or hold viewer_open until the calls before it have returned.
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
 fn a_viewer_open_sent_with_the_screenshot_opens_nothing() {
@@ -466,21 +493,28 @@ fn a_viewer_open_sent_with_the_screenshot_opens_nothing() {
     // Held until the screenshot returned, and sent at once then.
     let taken = server.tool(shot().0, shot().1);
     assert!(taken["error"].is_null(), "{taken}");
-    let held = server.tool(open().0, open().1);
-    refused(&held, &workdir, "in parallel");
+    let held = server.blind_open(&session);
+    refused(&held, &workdir, "without shot");
+    // Held behind a slow call to something else as well.
+    std::thread::sleep(Duration::from_secs(2));
+    let slow = server.blind_open(&session);
+    refused(&slow, &workdir, "without shot");
+    let guessed = server.request(
+        "tools/call",
+        json!({"name":"viewer_open", "arguments":{"session_id":session, "shot":"guess"}}),
+    );
+    refused(&guessed, &workdir, "not the word");
 
-    // Both at once, in both orders. The first order is judged by the call
-    // before it, which is a screenshot again.
+    // Both at once, in both orders.
     let [taken, together] = server.pair(shot(), open());
     assert!(taken["error"].is_null(), "{taken}");
-    refused(&together, &workdir, "in parallel");
+    refused(&together, &workdir, "without shot");
     server.tool("mouse_move", json!({"session_id":session, "x":10, "y":10}));
     let [before, taken] = server.pair(open(), shot());
     refused(&before, &workdir, "mouse_move");
     assert!(taken["error"].is_null(), "{taken}");
 
-    // The agent has the image now, and a refused call was not its last one.
-    std::thread::sleep(LOOK);
+    // The agent has the result now, and a refused call was not its last one.
     opened(&server.tool(open().0, open().1));
 
     // An open viewer stays open, whatever the order.
@@ -503,12 +537,9 @@ fn a_viewer_opens_only_when_the_last_call_was_a_screenshot() {
         arguments["session_id"] = json!(session);
         arguments
     };
-    let late_open = |server: &mut Server| {
-        std::thread::sleep(LOOK);
-        server.tool("viewer_open", json!({"session_id":session}))
-    };
+    let open = |server: &mut Server| server.tool("viewer_open", json!({"session_id":session}));
 
-    refused(&late_open(&mut server), &workdir, "launch_app");
+    refused(&open(&mut server), &workdir, "launch_app");
     // Nobody has looked at a session that has just started.
     let (new, new_workdir) = server.session(800, 600);
     let unseen = server.tool("viewer_open", json!({"session_id":new}));
@@ -521,25 +552,30 @@ fn a_viewer_opens_only_when_the_last_call_was_a_screenshot() {
     ] {
         server.look(&session);
         server.tool(name, arguments);
-        refused(&late_open(&mut server), &workdir, name);
+        refused(&open(&mut server), &workdir, name);
     }
     let failed = server.tool("screenshot", on(json!({"region":"none"})));
     assert!(!failed["error"].is_null(), "{failed}");
-    refused(&late_open(&mut server), &workdir, "failed");
+    refused(&open(&mut server), &workdir, "failed");
 
-    // Typing takes about a second, the screenshot less.
+    // Typing takes about a second, the screenshot less. Which of the two began
+    // first decides the reason.
     let [typed, taken] = server.pair(
         ("keyboard_type", on(json!({"text":"still typing"}))),
         ("screenshot", on(json!({}))),
     );
     assert!(typed["error"].is_null(), "{typed}");
     assert!(taken["error"].is_null(), "{taken}");
-    refused(&late_open(&mut server), &workdir, "had finished");
+    assert!(
+        taken["result"]["structuredContent"]["shot"].is_null(),
+        "{taken}"
+    );
+    refused(&open(&mut server), &workdir, " call ");
 
     // Another session's calls do not count.
     server.look(&session);
     server.tool("mouse_move", json!({"session_id":new, "x":10, "y":10}));
-    opened(&late_open(&mut server));
+    opened(&open(&mut server));
 
     // Once it was open, the user may have changed the page.
     let closed = server.tool("viewer_close", json!({"session_id":session}));
@@ -547,7 +583,7 @@ fn a_viewer_opens_only_when_the_last_call_was_a_screenshot() {
         closed["result"]["structuredContent"]["status"], "closed",
         "{closed}"
     );
-    let reopened = late_open(&mut server);
+    let reopened = open(&mut server);
     assert_eq!(
         reopened["result"]["structuredContent"]["status"], "not_opened",
         "{reopened}"
@@ -814,7 +850,7 @@ fn a_viewer_opened_through_another_server_follows_the_same_rule() {
 
     let [taken, together] = caller.pair(("screenshot", json!({"session_id":session})), open());
     assert!(taken["error"].is_null(), "{taken}");
-    refused(&together, &workdir, "in parallel");
+    refused(&together, &workdir, "without shot");
 
     caller.look(&session);
     let clicked = owner.tool(
@@ -823,7 +859,7 @@ fn a_viewer_opened_through_another_server_follows_the_same_rule() {
     );
     assert!(clicked["error"].is_null(), "{clicked}");
     let changed = caller.tool(open().0, open().1);
-    refused(&changed, &workdir, "had finished");
+    refused(&changed, &workdir, "mouse_click");
 
     caller.look(&session);
     let shown = caller.tool(open().0, open().1);
@@ -1049,8 +1085,18 @@ fn the_viewer_names_a_screencast_node_that_is_in_another_pipewire_daemon() {
     wait_for("the compositor's Wayland socket", || {
         own.join("wayland-0").exists()
     });
-    // The compositor connects to PipeWire as it starts.
-    std::thread::sleep(Duration::from_secs(3));
+    // The compositor connects to PipeWire as it starts, which can take longer
+    // than its socket: it belongs to the other daemon once that one lists it.
+    wait_for("the compositor in the other PipeWire daemon", || {
+        Command::new("pw-dump")
+            .env("XDG_RUNTIME_DIR", &other)
+            .env_remove("PIPEWIRE_RUNTIME_DIR")
+            .env_remove("PIPEWIRE_REMOTE")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|dump| String::from_utf8_lossy(&dump.stdout).contains("\"kwin_wayland\""))
+    });
     let _own_pipewire = daemon("pipewire", &[], &home, &own);
     wait_for("the session's own PipeWire daemon", || {
         std::fs::symlink_metadata(own.join("pipewire-0"))
@@ -1060,15 +1106,23 @@ fn the_viewer_names_a_screencast_node_that_is_in_another_pipewire_daemon() {
     std::thread::sleep(Duration::from_secs(2));
 
     let started = Instant::now();
-    let output = Command::new(viewer_binary())
+    let mut viewer = Command::new(viewer_binary())
         .arg(&own)
         .args(["800", "600"])
         .env("XDG_RUNTIME_DIR", &host_runtime)
         .env("WAYLAND_DISPLAY", desk_dir.join("wayland-0"))
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("run kwin-viewer");
+    // A viewer that shows a picture after all does not end by itself.
+    while matches!(viewer.try_wait(), Ok(None)) && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let took = started.elapsed();
+    let _ = viewer.kill();
+    let output = viewer.wait_with_output().expect("viewer output");
     let log = String::from_utf8_lossy(&output.stderr);
     let status: Value = serde_json::from_str(
         &std::fs::read_to_string(own.join("viewer-status.json")).expect("viewer status"),
