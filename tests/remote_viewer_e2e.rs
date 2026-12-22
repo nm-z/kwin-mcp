@@ -309,9 +309,9 @@ impl Desk {
                         .is_some_and(|shown| shown.starts_with(&title))
                 })
             },
-        )["id"]
-            .clone();
-        self.tool("window_activate", json!({"window_id":window}));
+        );
+        assert_eq!(window["resourceClass"], "kwin-viewer", "{window}");
+        self.tool("window_activate", json!({"window_id":window["id"]}));
     }
 
     /// Drags the active window's bottom right corner from one size to another.

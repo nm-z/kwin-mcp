@@ -2070,9 +2070,40 @@ fn save_inline_screenshot(result: &Value, label: &str) -> PathBuf {
     path
 }
 
+/// Selects and copies the focused field of a session and returns its text.
+/// KWin acknowledges the shortcut before the application has copied, so the
+/// clipboard is emptied first and then read until the text is there.
+fn copy_focused_field(client: &mut RpcClient, next_id: &mut u64, session: &str) -> String {
+    let mut call = |name: &str, mut arguments: Value| {
+        arguments["session_id"] = json!(session);
+        let response = call_tool(client, *next_id, name, arguments);
+        *next_id += 1;
+        assert!(response["error"].is_null(), "{response}");
+        response["result"]["structuredContent"]["text"].clone()
+    };
+    call("clipboard_write", json!({"target":"session","text":""}));
+    call("keyboard_key", json!({"key":"ctrl+a"}));
+    call("keyboard_key", json!({"key":"ctrl+c"}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let copied = call("clipboard_read", json!({}));
+        if let Some(text) = copied.as_str().filter(|text| !text.is_empty()) {
+            return text.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the focused field was not copied: {copied}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, input devices, viewer GPU, and a host Wayland session"]
 fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
+    // How long a key is held to count its repeats, so that a slow screenshot
+    // during one hold does not make it longer than the other.
+    const KEY_HOLD: Duration = Duration::from_secs(3);
     assert_eq!(
         std::env::var("KWIN_MCP_E2E").as_deref(),
         Ok("1"),
@@ -2147,6 +2178,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
                         .as_str()
                         .is_some_and(|class| class.contains("kwin-viewer"))
             }) {
+                assert_eq!(viewer["resourceClass"], "kwin-viewer", "{viewer}");
                 break viewer.clone();
             }
             assert!(
@@ -2544,26 +2576,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
         "{interrupted}"
     );
     thread::sleep(Duration::from_millis(1100));
-    for key in ["ctrl+a", "ctrl+c"] {
-        let response = call_tool(
-            &mut client,
-            next_client_id,
-            "keyboard_key",
-            json!({"session_id":session_id,"key":key}),
-        );
-        next_client_id += 1;
-        assert!(response["error"].is_null(), "{response}");
-    }
-    let receipt = call_tool(
-        &mut client,
-        next_client_id,
-        "clipboard_read",
-        json!({"session_id":session_id}),
-    );
-    next_client_id += 1;
-    let text = receipt["result"]["structuredContent"]["text"]
-        .as_str()
-        .expect("interrupted field text");
+    let text = copy_focused_field(&mut client, &mut next_client_id, session_id);
     assert!(
         text.contains('b') && text.contains('x') && text.matches('x').count() < 300,
         "human input lost or agent typing continued: {text}"
@@ -2592,6 +2605,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
     );
     next_client_id += 1;
     assert!(baseline_press["error"].is_null(), "{baseline_press}");
+    let baseline_since = Instant::now();
     thread::sleep(Duration::from_millis(1100));
     let baseline_held = call_tool(
         &mut client,
@@ -2601,6 +2615,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
     );
     next_client_id += 1;
     let _baseline_held_image = save_inline_screenshot(&baseline_held, "direct-key-held");
+    thread::sleep(KEY_HOLD.saturating_sub(baseline_since.elapsed()));
     let baseline_release = call_tool(
         &mut client,
         next_client_id,
@@ -2609,32 +2624,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
     );
     next_client_id += 1;
     assert!(baseline_release["error"].is_null(), "{baseline_release}");
-    let baseline_select = call_tool(
-        &mut client,
-        next_client_id,
-        "keyboard_key",
-        json!({"session_id":session_id,"key":"ctrl+a"}),
-    );
-    next_client_id += 1;
-    assert!(baseline_select["error"].is_null(), "{baseline_select}");
-    let baseline_copy = call_tool(
-        &mut client,
-        next_client_id,
-        "keyboard_key",
-        json!({"session_id":session_id,"key":"ctrl+c"}),
-    );
-    next_client_id += 1;
-    assert!(baseline_copy["error"].is_null(), "{baseline_copy}");
-    let baseline_clipboard = call_tool(
-        &mut client,
-        next_client_id,
-        "clipboard_read",
-        json!({"session_id":session_id}),
-    );
-    next_client_id += 1;
-    let baseline_text = baseline_clipboard["result"]["structuredContent"]["text"]
-        .as_str()
-        .expect("baseline repeat text");
+    let baseline_text = copy_focused_field(&mut client, &mut next_client_id, session_id);
     let baseline_repeats = baseline_text
         .chars()
         .filter(|character| *character == 'a')
@@ -2651,14 +2641,6 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
     );
     next_client_id += 1;
     assert!(clear["error"].is_null(), "{clear}");
-    let clear_clipboard = call_tool(
-        &mut client,
-        next_client_id,
-        "clipboard_write",
-        json!({"session_id":session_id,"target":"session","text":""}),
-    );
-    next_client_id += 1;
-    assert!(clear_clipboard["error"].is_null(), "{clear_clipboard}");
 
     let pressed = call_tool(
         &mut desktop,
@@ -2667,6 +2649,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
         json!({"session_id":desktop_id,"key":"a"}),
     );
     assert!(pressed["error"].is_null(), "{pressed}");
+    let pressed_since = Instant::now();
     thread::sleep(Duration::from_millis(1100));
     let repeat_held = call_tool(
         &mut client,
@@ -2676,6 +2659,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
     );
     next_client_id += 1;
     let _repeat_held_image = save_inline_screenshot(&repeat_held, "held-key-repeat");
+    thread::sleep(KEY_HOLD.saturating_sub(pressed_since.elapsed()));
     let released = call_tool(
         &mut desktop,
         8,
@@ -2692,32 +2676,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
     next_client_id += 1;
     let _repeat_result_image = save_inline_screenshot(&repeat_result, "held-key-result");
     thread::sleep(Duration::from_millis(1100));
-    let viewer_select = call_tool(
-        &mut client,
-        next_client_id,
-        "keyboard_key",
-        json!({"session_id":session_id,"key":"ctrl+a"}),
-    );
-    next_client_id += 1;
-    assert!(viewer_select["error"].is_null(), "{viewer_select}");
-    let viewer_copy = call_tool(
-        &mut client,
-        next_client_id,
-        "keyboard_key",
-        json!({"session_id":session_id,"key":"ctrl+c"}),
-    );
-    next_client_id += 1;
-    assert!(viewer_copy["error"].is_null(), "{viewer_copy}");
-    let viewer_clipboard = call_tool(
-        &mut client,
-        next_client_id,
-        "clipboard_read",
-        json!({"session_id":session_id}),
-    );
-    next_client_id += 1;
-    let viewer_text = viewer_clipboard["result"]["structuredContent"]["text"]
-        .as_str()
-        .expect("viewer repeat text");
+    let viewer_text = copy_focused_field(&mut client, &mut next_client_id, session_id);
     let viewer_repeats = viewer_text
         .chars()
         .filter(|character| *character == 'a')
@@ -2808,6 +2767,12 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
         .and_then(|metadata| metadata.modified())
         .expect("activity timestamp before remote input");
     let relay_stdin = relay.0.stdin.as_mut().expect("remote relay input");
+    // The relay ends when no window reports its first frame in time.
+    let mut presented = [0_u8; 17];
+    presented[0] = 5; // Op::Presented
+    relay_stdin
+        .write_all(&presented)
+        .expect("report the first frame to the remote relay");
     for pressed in [1_u64, 0] {
         let mut record = [0_u8; 17];
         record[0] = 4; // Op::Key
