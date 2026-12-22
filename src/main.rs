@@ -17874,7 +17874,8 @@ impl ShownPage {
     /// The page measures in CSS pixels from its own corner. In Chrome 152 the two places
     /// differed by 1.52 pixels at most, also in a scrolled page and at 150 % zoom. The
     /// page's name can be the start of the other: `find_ui_dom.js` cuts a long one, and
-    /// accessibility adds "No file chosen" to that of a file input.
+    /// accessibility adds "No file chosen" to that of a file input. A control without a
+    /// name is no other one's. A page behind another tab has nothing in accessibility.
     fn has_both(&self, copy: &serde_json::Value, native: &serde_json::Value) -> bool {
         let number = |value: &serde_json::Value| value.as_f64().unwrap_or(f64::NAN);
         let scale = number(&copy["surface"]["viewport"]["device_pixel_ratio"]);
@@ -17884,15 +17885,18 @@ impl ShownPage {
         };
         let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
         let start = find_ui_search_text(&text(&copy["name"]));
+        let name = find_ui_search_text(&text(&native["name"]));
         native["surface"]["bus"] == self.bus.as_str()
             && native["surface"]["frame_path"] == self.frame.as_str()
+            && copy["surface"]["page_shown"] == true
             && find_ui_search_text(&text(&copy["surface"]["title"])) == self.title
             && ui_names::same_kind(&text(&copy["role"]), &text(&native["role"]))
             && near("x", self.bounds.0)
             && near("y", self.bounds.1)
             && near("w", 0)
             && near("h", 0)
-            && find_ui_search_text(&text(&native["name"])).starts_with(&start)
+            && name.starts_with(&start)
+            && start.is_empty() == name.is_empty()
     }
 }
 
@@ -17900,38 +17904,76 @@ impl ShownPage {
 /// search and by accessibility, and one entry is paired with one. The entry from
 /// accessibility stays, whose bounds can be clicked, and takes what only the page knew.
 /// What one of the two alone reports, such as the controls of a page behind another tab,
-/// keeps its entry.
+/// keeps its entry. `answered` has the title of each shown page that was searched.
 fn one_entry_each(
     copies: Vec<serde_json::Value>,
     mut natives: Vec<serde_json::Value>,
     pages: &[ShownPage],
+    answered: &[String],
 ) -> Vec<serde_json::Value> {
-    let mut entries = Vec::new();
+    // Of two shown windows whose pages have one title, a copy does not say which it is in.
+    let pages: Vec<&ShownPage> = pages
+        .iter()
+        .filter(|page| {
+            answered
+                .iter()
+                .filter(|title| **title == page.title)
+                .count()
+                == 1
+        })
+        .collect();
     let mut paired = vec![false; natives.len()];
-    for copy in copies {
-        let same = natives
-            .iter_mut()
-            .zip(&mut paired)
-            .find(|(native, paired)| {
-                !**paired && pages.iter().any(|page| page.has_both(&copy, native))
-            });
-        if let Some((native, paired)) = same {
-            *paired = true;
-            add_page_knowledge(native, &copy);
-        } else {
-            entries.push(copy);
+    let mut alone = vec![true; copies.len()];
+    // The surface of a frame, with the address of the page in it.
+    let mut addresses: Vec<(serde_json::Value, serde_json::Value)> = Vec::new();
+    // Equal controls can lie on each other, as the steps of a form do. Accessibility has
+    // the one that is seen, so the copies that are seen choose first.
+    for seen in [true, false] {
+        for (copy, alone) in copies.iter().zip(&mut alone) {
+            if (copy["visible"] != false) != seen {
+                continue;
+            }
+            let same = natives
+                .iter_mut()
+                .zip(&mut paired)
+                .find(|(native, paired)| {
+                    !**paired && pages.iter().any(|page| page.has_both(copy, native))
+                });
+            if let Some((native, paired)) = same {
+                *paired = true;
+                *alone = false;
+                addresses.push((native["surface"].clone(), copy["surface"]["url"].clone()));
+                add_page_knowledge(native, copy);
+            }
         }
     }
+    // Every entry of a frame gets the address, so that the frame stays one surface. Two
+    // pages side by side in one frame have two, and then none is given.
+    for native in &mut natives {
+        let known: Vec<&serde_json::Value> = addresses
+            .iter()
+            .filter(|(surface, _)| *surface == native["surface"])
+            .map(|(_, address)| address)
+            .collect();
+        if let Some((address, others)) = known.split_first()
+            && others.iter().all(|other| other == address)
+        {
+            native["surface"]["url"] = (*address).clone();
+        }
+    }
+    let mut entries: Vec<serde_json::Value> = copies
+        .into_iter()
+        .zip(alone)
+        .filter_map(|(copy, alone)| alone.then_some(copy))
+        .collect();
     entries.append(&mut natives);
     entries
 }
 
 /// Adds to a control's entry from accessibility what the page's own `copy` of it says
-/// beyond that: the address of the page, a link's target, that the control is disabled or
-/// that nothing of it is seen, whether a click at its center reaches it, and else what
-/// lies over it.
+/// beyond that: a link's target, that the control is disabled or that nothing of it is
+/// seen, whether a click at its center reaches it, and else what lies over it.
 fn add_page_knowledge(native: &mut serde_json::Value, copy: &serde_json::Value) {
-    native["surface"]["url"] = copy["surface"]["url"].clone();
     if native["href"].is_null() && !copy["href"].is_null() {
         native["href"] = copy["href"].clone();
     }
@@ -23200,6 +23242,7 @@ impl KwinMcp {
         let mut copies: Vec<serde_json::Value> = Vec::new();
         let mut elements: Vec<serde_json::Value> = Vec::new();
         let mut shown_pages: Vec<ShownPage> = Vec::new();
+        let mut answered: Vec<String> = Vec::new();
         let mut errors = Vec::new();
         let windows = match window_snapshots(
             &self.kwin_conn().await?,
@@ -23240,6 +23283,9 @@ impl KwinMcp {
                     let text = result.value().and_then(serde_json::Value::as_str).ok_or("CDP search did not return JSON")?;
                     let snapshot: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
                     if snapshot["truncated"] == true { errors.push(format!("CDP DOM element limit reached on {url}")); }
+                    if snapshot["page_shown"] == true {
+                        answered.push(find_ui_search_text(snapshot["title"].as_str().unwrap_or_default()));
+                    }
                     for element in snapshot["elements"].as_array().into_iter().flatten() {
                         if copies.len() >= FIND_UI_MAX_MATCHES { return Err("match limit reached".to_owned()); }
                         let name = element["name"].as_str().unwrap_or_default();
@@ -23251,7 +23297,8 @@ impl KwinMcp {
                         set_page_href(&mut matched, &element["href"]);
                         matched["backend"] = serde_json::json!("cdp");
                         matched["surface"] = serde_json::json!({"url":url,"title":snapshot["title"],
-                            "page_focused":snapshot["page_focused"],"viewport":snapshot["viewport"]});
+                            "page_focused":snapshot["page_focused"],"page_shown":snapshot["page_shown"],
+                            "viewport":snapshot["viewport"]});
                         matched["coordinate_space"] = serde_json::json!("css_viewport_pixels");
                         matched["mouse_coordinates_usable"] = serde_json::json!(false);
                         matched["window"] = serde_json::Value::Null;
@@ -23515,7 +23562,7 @@ impl KwinMcp {
             Ok(Err(error)) => errors.push(format!("AT-SPI search incomplete: {error}")),
             Err(_) => errors.push(format!("AT-SPI search reached its {}-second limit; already collected matches are retained; pass timeout_seconds (up to {ACCESSIBILITY_TREE_TIMEOUT_MAX_SECONDS}) for a larger page", search_timeout.as_secs())),
         }
-        let mut elements = one_entry_each(copies, elements, &shown_pages);
+        let mut elements = one_entry_each(copies, elements, &shown_pages, &answered);
         let found = elements.len();
         let limit = params
             .limit
@@ -38890,7 +38937,8 @@ mod ui_match_context_tests {
             serde_json::json!({"backend":"cdp","role":"button","name":name,
                 "bounds":{"x":x,"y":y,"w":w,"h":h},"occluded":occluded,
                 "center_hit_target":{"role":"div","name":"Notice"},
-                "surface":{"title":title,"viewport":{"device_pixel_ratio":1.5}}})
+                "surface":{"title":title,"page_shown":true,
+                    "url":"https://shop.example/","viewport":{"device_pixel_ratio":1.5}}})
         };
         let native = |name: &str, bounds: [i32; 4]| {
             let [x, y, w, h] = bounds;
@@ -38905,20 +38953,26 @@ mod ui_match_context_tests {
             bounds: (0, 87, 1280, 633),
         };
         let listed = |copies: &[serde_json::Value], natives: &[serde_json::Value]| -> Vec<String> {
-            one_entry_each(copies.to_vec(), natives.to_vec(), &[page("shop")])
-                .iter()
-                .map(|entry| {
-                    format!(
-                        "{} {}{}",
-                        entry["backend"].as_str().unwrap_or_default(),
-                        entry["name"].as_str().unwrap_or_default(),
-                        entry["covered_in_page"]["name"]
-                            .as_str()
-                            .map(|over| format!(" under {over}"))
-                            .unwrap_or_default()
-                    )
-                })
-                .collect()
+            let answered = ["shop".to_owned(), "mail".to_owned()];
+            one_entry_each(
+                copies.to_vec(),
+                natives.to_vec(),
+                &[page("shop")],
+                &answered,
+            )
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} {}{}",
+                    entry["backend"].as_str().unwrap_or_default(),
+                    entry["name"].as_str().unwrap_or_default(),
+                    entry["covered_in_page"]["name"]
+                        .as_str()
+                        .map(|over| format!(" under {over}"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect()
         };
         let buy = [112.421_875, 8.0, 72.312_5, 21.0];
         let bought = [168, 99, 109, 32];
@@ -38995,15 +39049,98 @@ mod ui_match_context_tests {
         // What only the page knew is in the one entry.
         let mut link = copy("Shop", "Buy now", buy, false);
         link["href"] = serde_json::json!("https://shop.example/buy");
-        link["surface"]["url"] = serde_json::json!("https://shop.example/");
         link["enabled"] = serde_json::json!(false);
         link["clickable"] = serde_json::json!(true);
-        let entries = one_entry_each(vec![link], vec![native("Buy now", bought)], &[page("shop")]);
+        let shop = [page("shop")];
+        let entries = one_entry_each(
+            vec![link],
+            vec![native("Buy now", bought)],
+            &shop,
+            &["shop".to_owned()],
+        );
         assert_eq!(entries[0]["href"], "https://shop.example/buy");
         assert_eq!(entries[0]["surface"]["url"], "https://shop.example/");
         assert_eq!(entries[0]["enabled"], false);
         assert_eq!(entries[0]["clickable"], true);
         assert!(entries[0].get("visible_in_page").is_none());
+        // Two steps of a form on each other: accessibility has the one that is seen, and
+        // the hidden one, which the page lists first, keeps an entry of its own.
+        let seen = copy("Shop", "Next", buy, true);
+        let mut hidden = copy("Shop", "Next", buy, false);
+        hidden["visible"] = serde_json::json!(false);
+        let entries = one_entry_each(
+            vec![hidden.clone(), seen],
+            vec![native("Next", bought)],
+            &shop,
+            &["shop".to_owned()],
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], hidden);
+        assert!(entries[1].get("visible_in_page").is_none());
+        assert_eq!(entries[1]["covered_in_page"]["name"], "Notice");
+        // One that is transparent over a drawn one is the one that accessibility has.
+        let entries = one_entry_each(
+            vec![hidden],
+            vec![native("Next", bought)],
+            &shop,
+            &["shop".to_owned()],
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["visible_in_page"], false);
+        // A page of the same title behind another tab, in either order.
+        let front = copy("Shop", "Buy now", buy, false);
+        let mut behind = copy("Shop", "Buy now", buy, false);
+        behind["enabled"] = serde_json::json!(false);
+        behind["surface"]["page_shown"] = serde_json::json!(false);
+        for copies in [
+            [behind.clone(), front.clone()],
+            [front.clone(), behind.clone()],
+        ] {
+            let entries = one_entry_each(
+                copies.to_vec(),
+                vec![native("Buy now", bought)],
+                &shop,
+                &["shop".to_owned()],
+            );
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0], behind);
+            assert!(entries[1]["enabled"].is_null());
+        }
+        // Two windows show pages of one title: nothing is paired.
+        let twice = ["shop".to_owned(), "shop".to_owned()];
+        let entries = one_entry_each(
+            vec![front.clone(), front.clone()],
+            vec![native("Buy now", bought), native("Buy now", bought)],
+            &shop,
+            &twice,
+        );
+        assert_eq!(entries.len(), 4);
+        // A control without a name is none that has one.
+        assert_eq!(
+            listed(
+                &[copy("Shop", "", buy, false)],
+                &[native("Buy now", bought)]
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            listed(&[copy("Shop", "", buy, false)], &[native("", bought)]).len(),
+            1
+        );
+        // The frame stays one surface, whether an entry of it was paired or not.
+        let entries = one_entry_each(
+            vec![front],
+            vec![
+                native("Buy now", bought),
+                native("Reload", [78, 46, 34, 34]),
+            ],
+            &shop,
+            &["shop".to_owned()],
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["surface"], entries[1]["surface"]);
+        assert_eq!(entries[1]["surface"]["url"], "https://shop.example/");
         // The page's search cuts a long name.
         let long = "Buy ".repeat(60);
         let cut: String = long.chars().take(120).collect();

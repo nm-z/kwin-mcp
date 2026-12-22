@@ -1837,7 +1837,9 @@ which is that of the page's document plus the CSS bounds times `devicePixelRatio
 element keeps what only the page knew: `url` in its surface, `clickable: true` when a
 click at its center reaches it, `covered_in_page` with the role and name of what lies
 over it, and `visible_in_page: false` when nothing of it is seen. What the page alone
-reports, such as the controls of a page behind another tab, has `backend: "cdp"`.
+reports, such as the controls of a page behind another tab (`page_shown: false` in the
+surface), has `backend: "cdp"`. While two windows show pages of one title, nothing tells
+whose control an entry of the page is, and both entries stay.
 
 Use a match's `bounds` with `mouse_click` only when `mouse_coordinates_usable` is
 true. Native coordinates are normalized against the accessibility provider's own
