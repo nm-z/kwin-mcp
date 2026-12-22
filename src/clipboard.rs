@@ -552,6 +552,14 @@ impl Clipboard {
         })
     }
 
+    /// Whether an application has asked for a selection written here since then.
+    pub fn read_since(&self, since: Instant) -> bool {
+        self.shared
+            .watch
+            .lock()
+            .is_ok_and(|watch| watch.served.is_some_and(|served| served >= since))
+    }
+
     // Read every MIME type of the current selection.
 
     pub fn read(&self) -> anyhow::Result<ClipContents> {
@@ -732,5 +740,17 @@ impl Clipboard {
             self.label
         );
         Ok(())
+    }
+
+    /// Whether the compositor has closed the connection or ended its clipboard. The
+    /// socket is asked too: the dispatch thread may not have read its end yet.
+    pub fn ended(&self) -> bool {
+        // poll reports a closed socket whatever it is asked for.
+        let mut socket = [PollFd::new(
+            self.dispatch.connection().as_fd(),
+            PollFlags::empty(),
+        )];
+        nix::poll::poll(&mut socket, PollTimeout::ZERO).is_ok_and(|ready| ready > 0)
+            || self.shared.watch.lock().is_ok_and(|watch| watch.ended)
     }
 }
