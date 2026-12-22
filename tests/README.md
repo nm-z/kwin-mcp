@@ -56,6 +56,16 @@ host files byte-identical; a session with `host_browser_profile` must open the p
 signed in. A third case needs no desktop and reads the texts a client gets. Run it
 the same way.
 
+`tests/host_keys_e2e.rs` starts sessions of a user with made-up keys (#1147): a private
+HOME with a file for each name of `host_keys_for`, an SSH agent and an SSH server of
+its own, and a socket and a live database at the top of HOME, for which a session gets
+a bind of all of HOME. A session that names nothing must find no key on any path, and
+`git` over SSH must say that the key is missing; one that names `ssh` must reach the
+repository through the agent and find no other key. One case mounts something below
+HOME in a user namespace, and one looks in a session for the socket of the systemd user
+manager, which the machine must have. A case without a desktop reads the texts. Run
+it the same way.
+
 `remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
 gives a server a list of machines (a listener on loopback and a port nobody
 listens on) and a small daemon that answers `place`, `bind` and `end`. It checks

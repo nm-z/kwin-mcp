@@ -56,6 +56,7 @@ const CORES: u64 = 1;
 /// or directory of it, its user's sign-ins and stored secrets, a key plugged into it.
 const NEEDS_THIS_MACHINE: &[&str] = &[
     "host_browser_profile",
+    "host_keys_for",
     "host_secrets",
     "host_write_paths",
     "writable_paths",
@@ -438,7 +439,9 @@ mod tests {
         let needs = |arguments: serde_json::Value| needs_this_machine(arguments.as_object());
         assert_eq!(needs(serde_json::json!({"width": 800})), None);
         assert_eq!(
-            needs(serde_json::json!({"host_secrets": false, "security_keys": []})),
+            needs(
+                serde_json::json!({"host_secrets": false, "security_keys": [], "host_keys_for": []})
+            ),
             None
         );
         assert_eq!(
@@ -448,6 +451,10 @@ mod tests {
         assert_eq!(
             needs(serde_json::json!({"host_secrets": true})),
             Some("host_secrets")
+        );
+        assert_eq!(
+            needs(serde_json::json!({"host_keys_for": ["ssh"]})),
+            Some("host_keys_for")
         );
         assert_eq!(
             needs(serde_json::json!({"writable_paths": ["/srv/project"]})),
