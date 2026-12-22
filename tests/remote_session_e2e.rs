@@ -1570,6 +1570,9 @@ fn a_reload_that_fails_keeps_the_sessions() {
         1,
         Duration::from_secs(60),
     );
+    // It answers, so it has its handlers for signals by now.
+    let record = record_with_status(&mut server, &session, "running");
+    assert_eq!(record["sandbox_pid"], sandbox, "{record}");
     signal(&server.child, "TERM");
     assert!(
         exited(sandbox, Duration::from_secs(30)),
