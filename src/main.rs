@@ -26990,16 +26990,19 @@ const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other age
 const SESSION_RESUME_GUIDANCE: &str = "Call session_list to inspect sessions owned by this kwin-mcp process. Use session_stop with an ID listed as dead, stopped, expired, or start_blocked to clear it; one listed as unreachable can still come back by itself. If the original process is no longer running and the saved ID is absent, call session_start without session_id to create a new desktop, relaunch the applications, and restore your task. The old desktop cannot be resumed here.";
 const SESSION_CONTROL_SOCKET_PREFIX: &str = "kwin-mcp-control-";
 const SESSION_CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// The longest a server that re-executes itself leaves its control socket unanswered: the
-/// old image waits for the forwarded calls and for the requests to other machines, the new
-/// one for its compositors. A wait that is added between the two sockets counts here.
+/// The longest a server that re-executes itself refuses forwarded calls: the old image
+/// waits for those under way and for the requests to other machines, the new one for its
+/// compositors. A wait that is added between the two control sockets counts here.
 const REEXECUTION_SILENCE: Duration =
     Duration::from_secs(2 * REMOTE_HOLD_WAIT.as_secs() + REATTACH_LIMIT.as_secs());
 /// How long a forwarded call keeps trying to reach an owner that is running
-/// but not answering on its control socket, and how often it tries: longer than a
-/// re-execution takes, with some seconds for the start of the new image.
+/// but refuses it, and how often it tries: longer than a re-execution takes, with
+/// some seconds for the start of the new image.
 const SESSION_CONTROL_RETRY_WAIT: Duration = Duration::from_secs(REEXECUTION_SILENCE.as_secs() + 5);
 const SESSION_CONTROL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// How long an owner may take the connection of a forwarded call and answer nothing. One
+/// that re-executes itself refuses it, so this one hangs, and the caller is told.
+const SESSION_CONTROL_SILENCE: Duration = Duration::from_secs(5);
 const LISTEN_ACCEPT_RETRY: Duration = Duration::from_millis(200);
 const SESSION_CONTROL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a re-execution waits for forwarded calls to end before it goes on without
@@ -27490,17 +27493,26 @@ async fn forward_session_call_checked(
     // An owner that is re-executing itself for a new binary refuses forwarded
     // calls until its new image listens again, which takes a moment. While
     // the owner is running the connection is tried again, so the caller sees
-    // a slower call and not a session that seems to be gone (#867).
+    // a slower call and not a session that seems to be gone (#867). An owner that
+    // takes the connection and says nothing hangs, and is not waited for that long.
     let began = std::time::Instant::now();
-    let mut connected = connect().await;
-    while !matches!(connected, Ok(Some(_)))
-        && began.elapsed() < SESSION_CONTROL_RETRY_WAIT
-        && kwin_mcp_server_running(server_pid)
-    {
+    let mut silence = Duration::ZERO;
+    let connected = loop {
+        let attempt = std::time::Instant::now();
+        match connect().await {
+            Ok(Some(service)) => break Some(service),
+            Ok(None) => silence = Duration::ZERO,
+            Err(_) => silence += attempt.elapsed(),
+        }
+        if silence >= SESSION_CONTROL_SILENCE
+            || began.elapsed() >= SESSION_CONTROL_RETRY_WAIT
+            || !kwin_mcp_server_running(server_pid)
+        {
+            break None;
+        }
         tokio::time::sleep(SESSION_CONTROL_RETRY_INTERVAL).await;
-        connected = connect().await;
-    }
-    let Ok(Some(mut service)) = connected else {
+    };
+    let Some(mut service) = connected else {
         return if expected_owner.is_some() {
             Err(session_attach_error(
                 "attached_session_owner_unavailable",

@@ -1238,7 +1238,9 @@ killed outright records nothing; the later call still names the exited owner.
 A server that re-executes itself for a new binary finishes the calls other
 servers forwarded to it first, and a forwarding server retries for up to
 75 seconds while the owner is running, so such a call is slower, not lost. That is
-longer than a re-execution takes when everything it waits for uses its whole time.
+longer than a re-execution takes when everything it waits for uses its whole time. An
+owner that takes the connection and answers nothing for 5 seconds hangs, and the caller
+is told that it could not be reached.
 
 <a id="compositor-does-not-answer"></a>
 Before it re-executes itself, a server resumes the desktops it froze to save RAM and

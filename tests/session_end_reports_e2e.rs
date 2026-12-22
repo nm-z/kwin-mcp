@@ -192,11 +192,11 @@ impl Server {
             .as_str()
             .unwrap_or_else(|| panic!("no session: {started}"))
             .to_owned();
-        let listed = self.tool("session_list", json!({}));
-        let sandbox = listed["result"]["structuredContent"]["sessions"][0]["sandbox_pid"]
+        let entry = listed_session(self, &session);
+        let sandbox = entry["sandbox_pid"]
             .as_i64()
             .and_then(|pid| i32::try_from(pid).ok())
-            .unwrap_or_else(|| panic!("no sandbox pid: {listed}"));
+            .unwrap_or_else(|| panic!("no sandbox pid: {entry}"));
         (session, sandbox)
     }
 
@@ -542,6 +542,70 @@ fn forwarded_calls_survive_the_owner_re_executing() {
     );
 }
 
+/// The owner refuses forwarded calls while it waits for one under way, here for longer
+/// than a server that hangs is given.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
+fn a_call_forwarded_during_a_long_re_execution_arrives() {
+    let fixture = Fixture::new("end-long-reexec");
+    let binary = server_binary();
+    let copy = installed_copy(&fixture, &binary);
+    let mut owner = Server::start(&fixture, "owner", &copy);
+    let (busy, _) = owner.start_session();
+    let (session, _) = owner.start_session();
+    let mut other = Server::start(&fixture, "other", &binary);
+    let mut late = Server::start(&fixture, "late", &binary);
+
+    let waiting = other.send_tool(
+        "export_file",
+        json!({"session_id":busy, "session_path":"/tmp/never-written",
+            "host_path":fixture.0.join("never-exported"), "timeout_seconds":20}),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    install(&binary, &copy);
+
+    let mut longest = Duration::ZERO;
+    wait_until("the owner re-executed", Duration::from_secs(60), || {
+        let began = Instant::now();
+        assert_serves(&mut late, &session);
+        longest = longest.max(began.elapsed());
+        owner.stderr().contains("reload: reattached 2 sessions")
+    });
+    assert!(
+        longest > Duration::from_secs(8),
+        "no call was refused for long: the longest took {longest:?}"
+    );
+    let finished = other.reply(waiting).expect("answer to the call under way");
+    assert_ne!(
+        finished["error"]["data"]["reason"], "session_owner_connection_failed",
+        "{finished}"
+    );
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
+fn an_owner_that_hangs_is_reported_soon() {
+    let fixture = Fixture::new("end-hangs");
+    let binary = server_binary();
+    let mut owner = Server::start(&fixture, "owner", &binary);
+    let (session, _) = owner.start_session();
+    let mut other = Server::start(&fixture, "other", &binary);
+    assert_serves(&mut other, &session);
+
+    let pid = i32::try_from(owner.pid()).expect("owner pid");
+    signal(pid, nix::libc::SIGSTOP);
+    let began = Instant::now();
+    let refused = other.tool("window_list", json!({"session_id":session}));
+    let took = began.elapsed();
+    signal(pid, nix::libc::SIGCONT);
+    assert_eq!(
+        refused["error"]["data"]["reason"], "different_server_process",
+        "{refused}"
+    );
+    assert!(took < Duration::from_secs(10), "it took {took:?}");
+    assert_serves(&mut other, &session);
+}
+
 // ── A compositor that does not answer a re-executed server (#1150) ──────
 
 fn wait_for_reattachment(server: &Server, times: usize, sessions: usize) {
@@ -644,11 +708,7 @@ fn a_compositor_that_does_not_answer_holds_up_no_other_desktop() {
     let copy = installed_copy(&fixture, &binary);
     let mut server = Server::start(&fixture, "server", &copy);
     let (silent, sandbox) = server.start_session();
-    let started = server.tool("session_start", json!({"width":1280, "height":720}));
-    let running = started["result"]["structuredContent"]["session_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no session: {started}"))
-        .to_owned();
+    let (running, _) = server.start_session();
     let compositors = scope_processes(sandbox, "kwin_wayland");
     assert_eq!(compositors.len(), 1, "{compositors:?}");
     signal(compositors[0], nix::libc::SIGSTOP);
