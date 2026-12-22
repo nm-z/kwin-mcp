@@ -224,24 +224,37 @@ fn refused_uid_map_is_reported(autoclean: bool) {
         .join(".cache/kwin-mcp")
         .join(workdir.file_name().expect("workdir basename"))
         .join("sandbox.log");
-    // Check the real retained log independently of the tool result. The
-    // autoclean mode must remove the same disk twin before replying.
+    // Check the real log independently of the tool result. The autoclean mode
+    // must remove the disk twin before replying. Both keep the log elsewhere, for
+    // this user only (#1116).
+    let kept = home.join(format!(".state/kwin-mcp/failed-starts/{session}.log"));
+    let stderr = std::fs::read_to_string(&kept).expect("read the kept sandbox log");
+    let mode = std::fs::metadata(&kept)
+        .expect("kept log")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
     if autoclean {
         assert!(!workdir.exists(), "autoclean retained the workdir");
         assert!(!log.exists(), "autoclean retained sandbox stderr");
     } else {
         assert!(workdir.is_dir(), "default mode removed the workdir");
-        let stderr = std::fs::read_to_string(&log).expect("read retained sandbox log");
-        assert!(stderr.contains(UID_MAP_REFUSAL), "{stderr}");
-        assert_eq!(data["sandbox_stderr_tail"], stderr, "{response}");
+        let written = std::fs::read_to_string(&log).expect("read retained sandbox log");
+        assert_eq!(stderr, written);
     }
+    assert!(stderr.contains(UID_MAP_REFUSAL), "{stderr}");
+    assert_eq!(data["sandbox_stderr_tail"], stderr.trim_end(), "{response}");
+    assert!(
+        message.contains(&format!("sandbox log: {}", kept.display())),
+        "{message}"
+    );
     assert!(message.contains("before dbus-ready marker"), "{message}");
     assert!(message.contains(UID_MAP_REFUSAL), "{message}");
     assert!(
         message.contains("could not create the session's user namespace"),
         "no guidance in: {message}"
     );
-    assert_eq!(data["sandbox_stderr_path"], json!(log), "{response}");
+    assert_eq!(data["sandbox_stderr_path"], json!(kept), "{response}");
     assert_eq!(data["sandbox_stderr_truncated"], false, "{response}");
     assert!(
         data["sandbox_stderr_tail"]
@@ -255,6 +268,13 @@ fn refused_uid_map_is_reported(autoclean: bool) {
     }
     assert!(data["input_log"].is_string(), "{response}");
 
+    // A later call for the handle says why there is no desktop.
+    let later = server.call(5, "window_list", json!({"session_id":session}));
+    let message = later["error"]["message"].as_str().expect("a later error");
+    assert!(message.contains(UID_MAP_REFUSAL), "{message}");
+    assert!(!message.contains("RAM limit"), "{message}");
+    assert_eq!(later["error"]["data"]["sandbox_stderr_path"], json!(kept));
+
     let stopped = server.call(3, "session_stop", json!({"session_id":session}));
     assert!(stopped["error"].is_null(), "{stopped}");
     assert_eq!(stopped["result"]["isError"], false, "{stopped}");
@@ -267,6 +287,7 @@ fn refused_uid_map_is_reported(autoclean: bool) {
     server.close();
     assert_eq!(workdir.exists(), !autoclean);
     assert_eq!(log.exists(), !autoclean);
+    assert!(kept.exists(), "the kept log went with the server");
 }
 
 #[test]

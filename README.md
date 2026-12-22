@@ -1559,9 +1559,15 @@ operations. If an operation is blocked in the kernel, cleanup retains ownership
 until that operation returns; it then stops preparation and removes the owned
 storage. Do not remove that storage manually while the operation still uses it.
 
-When sandbox startup fails, the response preserves available sandbox stderr
-before autoclean removes its log. Long logs include only a bounded tail and a
-truncation flag. The D-Bus readiness marker is published only after its socket
+When sandbox startup fails, the error ends with the last lines of the sandbox's
+stderr, at most 20 lines and 2 KiB, and names the file with the whole log. In
+those lines a file below `HOME` is named only where the line says why the sandbox
+ended; elsewhere it reads `~/…`. Every later call for the failed handle repeats
+the reason. That file is `${XDG_STATE_HOME:-~/.local/state}/kwin-mcp/failed-starts/SESSION_ID.log`,
+with file permissions `0600`. It has the last 1 MiB of the log and outlives the
+workdir and the server; the newest 20 are kept. The error data has the lines
+as `sandbox_stderr_tail`, the file as `sandbox_stderr_path`, which is null when
+nothing was written, and `sandbox_stderr_truncated`. The D-Bus readiness marker is published only after its socket
 exists; a sandbox that exits before a startup signal reports its exit status. A readiness timeout also reports the owned sandbox PID, its process state, and its kernel wait channel before cleanup. This distinguishes a stopped launcher from a running or blocked one even when stderr is empty. Only bounded process-state fields are captured; command lines and environments are not included.
 Run `ruby tests/startup_diagnostics_e2e.rb SERVER EVIDENCE` to exercise real
 D-Bus failures, noisy diagnostics, normal KWin startup, and cleanup.

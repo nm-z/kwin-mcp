@@ -4040,12 +4040,112 @@ fn sandbox_log_tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> 
     Ok((String::from_utf8_lossy(&bytes).into_owned(), length > limit))
 }
 
-fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> McpError {
-    const DIAGNOSTIC_LIMIT: u64 = 16 * 1024;
+/// How much of a failed start's sandbox.log is read and kept: its end.
+const FAILED_START_LOG_BYTES: u64 = 1024 * 1024;
+/// How many of those logs this machine keeps; the oldest goes when one is added.
+const FAILED_START_LOGS: usize = 20;
+/// How much of that log the error itself shows: its last lines.
+const STARTUP_EXCERPT_LINES: usize = 20;
+const STARTUP_EXCERPT_BYTES: usize = 2048;
 
-    let path = session_disk_path(workdir).join("sandbox.log");
-    let diagnostic = sandbox_log_tail(&path, DIAGNOSTIC_LIMIT);
-    let (tail, truncated) = match diagnostic {
+/// Where the log of a failed start is kept. Its own place goes with the workdir
+/// under --autoclean, and else when a later server sweeps the disk twins of this one.
+fn failed_start_log_path(session_id: &str) -> PathBuf {
+    session_lifecycle_log_path()
+        .with_file_name("failed-starts")
+        .join(format!("{session_id}.log"))
+}
+
+fn keep_failed_start_log(path: &Path, log: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let folder = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the log has no folder"))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?
+        .write_all(log.as_bytes())?;
+    let mut older: Vec<_> = std::fs::read_dir(folder)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path() != path)
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    older.sort();
+    for (_, old) in older.iter().rev().skip(FAILED_START_LOGS - 1) {
+        if let Err(error) = std::fs::remove_file(old)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The last lines of a failed start's log, and whether the log has more. What
+/// lies below HOME is private, so a file there is named only in a line that says
+/// why the sandbox ended: the last one, or one of bwrap or of this program in
+/// its place, which print when they give up.
+fn startup_log_excerpt(log: &str, home: &str) -> (String, bool) {
+    let home = home.trim_end_matches('/');
+    let below_home = format!("{home}/");
+    let says_why = |line: &str| line.starts_with("bwrap: ") || line.starts_with("kwin-mcp: ");
+    let mut shown = std::collections::VecDeque::new();
+    let mut room = STARTUP_EXCERPT_BYTES;
+    let mut more = false;
+    for line in log.lines().rev().map(str::trim_end) {
+        if line.is_empty() {
+            continue;
+        }
+        let mut line = match line.split_once(&below_home) {
+            Some(_) if home.is_empty() => line.to_owned(),
+            Some((before, path)) if !shown.is_empty() && !says_why(line) => {
+                let after = path
+                    .rsplit_once(": ")
+                    .filter(|(_, after)| !after.contains(&below_home))
+                    .map_or_else(String::new, |(_, after)| format!(": {after}"));
+                format!("{before}~/…{after}")
+            }
+            Some(_) => line.replace(&below_home, "~/"),
+            None => line.to_owned(),
+        };
+        if shown.len() == STARTUP_EXCERPT_LINES || (line.len() > room && !shown.is_empty()) {
+            more = true;
+            break;
+        }
+        if line.len() > room {
+            more = true;
+            while line.len() > room {
+                line.pop();
+            }
+        }
+        room = room.saturating_sub(line.len() + 1);
+        shown.push_front(line);
+    }
+    (Vec::from(shown).join("\n"), more)
+}
+
+/// Where the log of a failed start is, as its error names it.
+fn sandbox_log_of(error: &McpError) -> Option<&str> {
+    error.data.as_ref()?["sandbox_stderr_path"].as_str()
+}
+
+/// Adds the end of sandbox.log to the error of a failed start, and keeps the log
+/// at `kept`.
+fn preserve_startup_sandbox_diagnostics(
+    mut error: McpError,
+    workdir: &Path,
+    kept: &Path,
+) -> McpError {
+    let written = session_disk_path(workdir).join("sandbox.log");
+    let (log, cut) = match sandbox_log_tail(&written, FAILED_START_LOG_BYTES) {
         Ok(diagnostic) => diagnostic,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return error,
         Err(source) => {
@@ -4057,18 +4157,27 @@ fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> 
             return error;
         }
     };
-    error.message = if tail.trim().is_empty() {
-        format!("{}; sandbox stderr was empty before cleanup", error.message)
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let (excerpt, more) = startup_log_excerpt(&log, &home.to_string_lossy());
+    let truncated = cut || more;
+    let mut said = if excerpt.is_empty() {
+        "sandbox stderr was empty before cleanup".to_owned()
     } else {
         format!(
-            "{}; sandbox stderr{}: {}",
-            error.message,
-            if truncated { " (truncated tail)" } else { "" },
-            tail.trim()
+            "sandbox stderr{}: {excerpt}",
+            if truncated { " (last lines)" } else { "" }
         )
+    };
+    let mut path = None;
+    if !excerpt.is_empty() {
+        match keep_failed_start_log(kept, &log) {
+            Ok(()) => path = Some(kept),
+            Err(source) => said = format!("{said}; could not keep the log: {source}"),
+        }
     }
-    .into();
-    let guidance = user_namespace_guidance(&tail, &UserNamespaceFacts::read());
+    eprintln!("session_start: {said}");
+    error.message = format!("{}; {said}", error.message).into();
+    let guidance = user_namespace_guidance(&log, &UserNamespaceFacts::read());
     if let Some(guidance) = &guidance {
         error.message = format!("{}; {guidance}", error.message).into();
     }
@@ -4077,7 +4186,7 @@ fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> 
         if let Some(guidance) = guidance {
             data.insert("guidance".to_owned(), serde_json::json!(guidance));
         }
-        data.insert("sandbox_stderr_tail".to_owned(), serde_json::json!(tail));
+        data.insert("sandbox_stderr_tail".to_owned(), serde_json::json!(excerpt));
         data.insert(
             "sandbox_stderr_truncated".to_owned(),
             serde_json::json!(truncated),
@@ -7300,8 +7409,9 @@ fn sandbox_exit_evidence(
     evidence
 }
 
-/// The exit summary of a dead session, as the part of an error message that
-/// follows the reason. Empty for a session that did not die by itself.
+/// The exit summary of a dead session, or the error of a start that failed, as
+/// the part of an error message that follows the reason. Empty for a session that
+/// ended in another way.
 fn death_summary_note(death: &serde_json::Value) -> String {
     death["exit_summary"]
         .as_str()
@@ -8427,13 +8537,22 @@ impl KwinMcp {
         if outcome == session_registry::FailedStart::Forget || self.death_record().is_some() {
             return outcome;
         }
+        // Every later call for the handle returns this record, so it says why.
+        let record = |status, reason| {
+            let mut record = terminal_record(status, reason);
+            record["exit_summary"] = serde_json::json!(error.message);
+            if let Some(path) = sandbox_log_of(error) {
+                record["sandbox_stderr_path"] = serde_json::json!(path);
+            }
+            record
+        };
         match outcome {
-            session_registry::FailedStart::Blocked => self.set_death(terminal_record(
+            session_registry::FailedStart::Blocked => self.set_death(record(
                 session_registry::STATUS_START_BLOCKED,
                 SESSION_LIFECYCLE_REASON_HOST_CALL_BLOCKED,
             )),
             session_registry::FailedStart::Failed => {
-                self.set_death(terminal_record(
+                self.set_death(record(
                     session_registry::STATUS_START_FAILED,
                     SESSION_LIFECYCLE_REASON_START_FAILED,
                 ));
@@ -9043,15 +9162,16 @@ impl KwinMcp {
         // Process guards have stopped startup children, but their disk twin
         // still exists here. Report bounded stderr even when --autoclean is
         // off: workdir ownership controls deletion, not startup diagnostics.
-        // With autoclean, preserve it before removing the only copy. A start
-        // that spawned no sandbox wrote no log: the directory it refused to
-        // reuse may hold another run's.
+        // The log is kept elsewhere before its place goes (#1116). A start that
+        // spawned no sandbox wrote no log: the directory it refused to reuse may
+        // hold another run's.
         let spawned_sandbox = self
             .startup_sandbox_pid
             .lock()
             .is_ok_and(|slot| slot.is_some());
         let error = if self.workdir.owned().is_some() || spawned_sandbox {
-            preserve_startup_sandbox_diagnostics(error, &self.path)
+            let kept = failed_start_log_path(&self.session_id);
+            preserve_startup_sandbox_diagnostics(error, &self.path, &kept)
         } else {
             error
         };
@@ -9078,7 +9198,7 @@ impl KwinMcp {
                     error.message,
                     dir.display()
                 ),
-                None,
+                error.data,
             ),
         }
     }
@@ -30812,12 +30932,12 @@ impl SessionRouter {
             }
             return Err(McpError::internal_error(
                 format!(
-                    "Session {id} is {status}: {}{} (RAM limit {}). Call session_stop, then session_start without session_id; relaunch apps to resume your task.",
+                    "Session {id} is {status}: {}{}{}. Call session_stop, then session_start without session_id; relaunch apps to resume your task.",
                     death["reason"],
                     death_summary_note(&death),
                     death["memory_max_bytes"]
                         .as_u64()
-                        .map_or_else(|| "unknown".to_owned(), |bytes| format!("{bytes} bytes"))
+                        .map_or_else(String::new, |bytes| format!(" (RAM limit {bytes} bytes)"))
                 ),
                 Some(death),
             ));
@@ -31009,9 +31129,15 @@ impl SessionRouter {
             Ok(result) => result,
             Err(mut error) => {
                 if kept_failed_start {
-                    error.message =
-                        format!("{}; retry session_stop with session_id={id}", error.message)
-                            .into();
+                    // Added here and not to the reason itself, which --stats counts
+                    // by its text.
+                    let log = sandbox_log_of(&error)
+                        .map_or_else(String::new, |path| format!("; sandbox log: {path}"));
+                    error.message = format!(
+                        "{}{log}; retry session_stop with session_id={id}",
+                        error.message
+                    )
+                    .into();
                     let mut data = error
                         .data
                         .take()
@@ -33904,6 +34030,111 @@ mod launch_warning_tests {
 }
 
 #[cfg(test)]
+mod failed_start_log_tests {
+    use super::{
+        FAILED_START_LOGS, STARTUP_EXCERPT_BYTES, STARTUP_EXCERPT_LINES, keep_failed_start_log,
+        startup_log_excerpt,
+    };
+
+    const HOME: &str = "/home/someone";
+
+    #[test]
+    fn the_last_line_names_its_file_and_the_lines_before_name_none_below_home() {
+        let log = "kwin: cannot read /home/someone/My Files/a b.conf: No such file or directory\n\
+                   kwin: reading /home/someone/private.conf\n\
+                   kwin: moved /home/someone/one: to /home/someone/two\n\
+                   kwin: using /home/someones/x and /usr/share/x\n\
+                   \n\
+                   dbus-daemon: cannot open /home/someone/.config/bus.conf: Permission denied\n";
+        assert_eq!(
+            startup_log_excerpt(log, HOME),
+            (
+                "kwin: cannot read ~/…: No such file or directory\n\
+                 kwin: reading ~/…\n\
+                 kwin: moved ~/…\n\
+                 kwin: using /home/someones/x and /usr/share/x\n\
+                 dbus-daemon: cannot open ~/.config/bus.conf: Permission denied"
+                    .to_owned(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_line_of_the_program_that_gave_up_names_its_file_wherever_it_stands() {
+        let log =
+            "kwin-mcp: cannot run /home/someone/bin/bwrap: No such file or directory\nended\n";
+        assert_eq!(
+            startup_log_excerpt(log, HOME).0,
+            "kwin-mcp: cannot run ~/bin/bwrap: No such file or directory\nended"
+        );
+        let log = "bwrap: Can't find source path /home/someone/.config/app: No such file or directory\nholder: ended\n";
+        assert_eq!(
+            startup_log_excerpt(log, "/home/someone/").0,
+            "bwrap: Can't find source path ~/.config/app: No such file or directory\nholder: ended"
+        );
+    }
+
+    #[test]
+    fn without_a_home_every_path_stays() {
+        let log = "a: /etc/one: gone\nb: /etc/two: gone\n";
+        assert_eq!(startup_log_excerpt(log, "").0, log.trim_end());
+        assert_eq!(startup_log_excerpt(log, "/").0, log.trim_end());
+        assert_eq!(startup_log_excerpt("\n \n", HOME), (String::new(), false));
+    }
+
+    #[test]
+    fn a_long_log_is_cut_to_its_last_lines() {
+        let log: String = (0..STARTUP_EXCERPT_LINES + 5)
+            .map(|line| format!("line {line}\n"))
+            .collect();
+        let (excerpt, more) = startup_log_excerpt(&log, HOME);
+        assert!(more);
+        assert_eq!(excerpt.lines().count(), STARTUP_EXCERPT_LINES);
+        assert!(
+            excerpt.starts_with("line 5\n") && excerpt.ends_with("line 24"),
+            "{excerpt}"
+        );
+
+        let noise = "é".repeat(STARTUP_EXCERPT_BYTES);
+        let (excerpt, more) = startup_log_excerpt(&format!("{noise}\nthe reason\n"), HOME);
+        assert_eq!((excerpt.as_str(), more), ("the reason", true));
+        let (excerpt, more) = startup_log_excerpt(&format!("the reason {noise}"), HOME);
+        assert!(more && excerpt.starts_with("the reason é"), "{excerpt}");
+        assert!(excerpt.len() <= STARTUP_EXCERPT_BYTES, "{}", excerpt.len());
+    }
+
+    #[test]
+    fn the_newest_logs_are_kept_for_this_user_only() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("kwin-mcp-failed-{}", std::process::id()));
+        let folder = root.join("failed-starts");
+        let path = |number: usize| folder.join(format!("s1-{number}.log"));
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for number in 0..FAILED_START_LOGS + 2 {
+            keep_failed_start_log(&path(number), &format!("reason {number}\n"))?;
+            let age = std::time::Duration::from_secs(u64::try_from(number).unwrap_or(0));
+            std::fs::File::options()
+                .write(true)
+                .open(path(number))?
+                .set_modified(start + age)?;
+        }
+        assert!(
+            !path(0).exists() && !path(1).exists(),
+            "the oldest logs stayed"
+        );
+        assert_eq!(std::fs::read_dir(&folder)?.count(), FAILED_START_LOGS);
+        let newest = path(FAILED_START_LOGS + 1);
+        assert_eq!(std::fs::read_to_string(&newest)?, "reason 21\n");
+        let mode = |path: &std::path::Path| {
+            std::fs::metadata(path).map(|metadata| metadata.permissions().mode() & 0o777)
+        };
+        assert_eq!((mode(&folder)?, mode(&newest)?), (0o700, 0o600));
+        std::fs::remove_dir_all(&root)
+    }
+}
+
+#[cfg(test)]
 mod startup_report_tests {
     use super::{
         ClickRefusal, DisplayConfig, FindMatch, HOST_ACCESS_REPORT, KwinMcp, ResultView,
@@ -34005,6 +34236,26 @@ mod startup_report_tests {
         );
         assert_eq!(again(serde_json::json!({}), hang, 55), None);
         assert_eq!(again(serde_json::json!({}), "hard_timeout", 20), None);
+    }
+
+    #[test]
+    fn a_failed_start_leaves_its_reason_for_every_later_call() {
+        let service = server();
+        // Of the two ends of a start, only this one writes no lifecycle record to
+        // the state folder of the user who runs the test.
+        let error = rmcp::ErrorData::internal_error(
+            "sandbox exited; sandbox stderr: bwrap: no",
+            Some(serde_json::json!({
+                "sandbox_stderr_path": "/state/s1-1.log", "host_call_blocked": true,
+            })),
+        );
+        service.register_failed_start(&error);
+        let record = service.death_record().unwrap_or_default();
+        assert_eq!(record["sandbox_stderr_path"], "/state/s1-1.log");
+        assert_eq!(
+            super::death_summary_note(&record),
+            ": sandbox exited; sandbox stderr: bwrap: no"
+        );
     }
 
     #[test]
