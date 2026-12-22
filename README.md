@@ -18,7 +18,7 @@ MCP server for KWin Wayland GUI automation. Single-binary Rust using `rmcp` + `r
 | `browser_read` | Read the page in the active tab of the focused Chromium-family window through CDP: its text, its outer HTML, or its links with their absolute targets, optionally scoped by a CSS selector, at most 30,000 characters per call with `next_offset` to continue. Never returns cookies, storage or the values of fields. |
 | `browser_eval` | Run JavaScript in the page of the active tab of the focused Chromium-family window through CDP and return its value: a string as it is, anything else as JSON, paged like `browser_read`. It runs in an isolated world that sees the page's DOM but not its scripts' variables, and that the page's scripts do not see; there `document.cookie` reads empty, Web Storage, IndexedDB and Cache Storage are absent, and password fields read empty. For compact rows from a long listing page (#959). An `--app` window, whose class comes from its address, counts as a browser window when its process is the browser the CDP connection reaches; `browser_read` and `browser_navigate` do the same (#1069), and `keyboard_type` asks there for a focused field, as in any browser window (#1088). An Electron app is no browser, also with the CDP port: its page is the program itself (#1089). |
 | `mouse_click` | Click at window-relative coordinates. |
-| `browser_navigate` | Open a URL in the active tab of the focused Chromium-family window and verify where the tab landed. With CDP the tab is navigated directly. Without it, or with `method: address_bar`, the address bar is focused through accessibility, the URL is typed (pasted when longer than 128 characters, restoring the session clipboard), and Return is pressed only once the bar holds exactly the URL. Returns `title`, `url` and `method`, with `redirected: true` after a redirect. A download, Chrome's error page, a tab that kept its page, a tab switch or a search is an error with a `reason`. A URL without a scheme is opened as `http://`. Up to 2097152 characters with CDP, 512000 without. A bot-protected shop answered navigations through CDP with its error page and the same addresses typed with the page, although Chrome sends the same request headers either way (#958): `method: address_bar` types the address as a person does also when CDP is there. |
+| `browser_navigate` | Open a URL in the active tab of the focused Chromium-family window and verify where the tab landed. With CDP the tab is navigated directly. Without it, or with `method: address_bar`, the address bar is focused through accessibility, the URL is typed (pasted when longer than 128 characters, restoring the session clipboard), and Return is pressed only once the bar has the keyboard and holds exactly the URL. Returns `title`, `url` and `method`, with `redirected: true` after a redirect. A download, Chrome's error page, a tab that kept its page, a tab switch or a search is an error with a `reason`. A URL without a scheme is opened as `http://`. Up to 2097152 characters with CDP, 512000 without. A bot-protected shop answered navigations through CDP with its error page and the same addresses typed with the page, although Chrome sends the same request headers either way (#958): `method: address_bar` types the address as a person does also when CDP is there. |
 | `mouse_click_element` | Find an element by name/role at click time (as `find_ui_elements`) and click the center of its bounds; `index` picks among several. For pages whose layout shifts between steps. Activates another window of the session when the match is only there; a refusal says why and the next step. |
 | `mouse_move` | Move pointer to window-relative coordinates. |
 | `mouse_scroll` | Scroll at window-relative coordinates. Reports `view_changed` (false at the end of the content), and with CDP `scroll_y`, `scroll_max_y`, `at_end`. |
@@ -136,7 +136,7 @@ A link's target is part of what the element tools report ([#947](https://github.
 - `find_ui_elements` gives every element of role `link` an `href`, the absolute URL the browser would open: a relative, scheme-relative or fragment-only `href` is resolved against its document (an iframe's links against the iframe's address), and `javascript:` and `mailto:` targets are returned as written. The `cdp` backend reads the element's resolved `href` property; the `atspi` backend reads the URI of the object's AT-SPI Hyperlink interface, which Chrome publishes already resolved (it puts no target in the object attributes). The two agree. An `<a>` without `href` and a `role=link` element have no `href` field. `compact=true` leaves `href` out: compact is the cheap list of click targets, and a tracking URL is longer than everything else it keeps. A target longer than 8,000 characters (a `data:` URL) is cut to its first and last 4,000 with `…[N more characters]…` between, and `href_chars` gives its length.
 - `accessibility_tree` adds the target to link rows only with `show_links=true`, as a last field `href=URL`, so the default tree of a link-heavy page keeps its depth. A target longer than 1,000 characters is shown as its first and last 500 with `…[N more characters]…` between, the rule long names follow at 8,000; the element search returns that target whole. With `role=link` the links of a results page are one level, returned in pages as described above.
 - `accessibility_tree` returns the window tree (AT-SPI: the browser frame, tab strip, toolbar and the page inside them, with AT-SPI role names) whether or not a CDP port is open. `source=page` returns the page tree of the active tab of the focused browser window through CDP, with the browser role names (`RootWebArea`, `StaticText`); a `root=ID` taken from a page tree continues in it. It needs `cdp_port` and refuses with the same reasons as `browser_read`.
-- `browser_read` returns the page itself through CDP, without a save dialog: `format=text` (the text a reader sees, `innerText`; when Chrome has rendered under a quarter of the DOM's text, as on a results page that shows its results some time after load, the DOM's text instead, one block per line and without scripts, styles, templates or field values, with `text_source: dom` and `rendered_chars` in the result, #978), `html` (outer HTML without style sheets and without what scripts hold: code, and JSON data blocks, where a page keeps its state and tokens; only `application/ld+json` metadata stays), or `links` (one line per `a[href]`: its text, a tab, its absolute target; `strip_query=true` drops each target's `?query` and `#fragment`, where shops keep their tracking, and `dedupe=true` keeps one line per target, in the order targets first appear, named by the first of its links with a name). `selector` limits the read to the elements a CSS selector matches. A call returns at most `max_chars` characters (1 to 30,000, counted as JavaScript counts them) starting at `offset`, with `total_chars` and, while more remains, `next_offset`. It reads the active tab of the focused browser window and only its top document. It needs CDP: without a connection the error has `reason: cdp_unavailable` and says how to launch the browser so that one exists; the two tools above work either way. The connection launch_app made is not needed for good: the CDP tools connect again to the session's port when there is no connection (a server reload, which every install causes, keeps none) or the kept one stops answering (#957), and `reason: cdp_unresponsive` means the browser answered on neither; `browser_navigate` then types the address and says why in `cdp_skipped`. It does not read `chrome://` or extension pages.
+- `browser_read` returns the page itself through CDP, without a save dialog: `format=text` (the text a reader sees, `innerText`; when Chrome has rendered under a quarter of the DOM's text, as on a results page that shows its results some time after load, the DOM's text instead, one block per line and without scripts, styles, templates or field values, with `text_source: dom` and `rendered_chars` in the result, #978), `html` (outer HTML without style sheets and without what scripts hold: code, and JSON data blocks, where a page keeps its state and tokens; only `application/ld+json` metadata stays), or `links` (one line per `a[href]`: its text, a tab, its absolute target; `strip_query=true` drops each target's `?query` and `#fragment`, where shops keep their tracking, and `dedupe=true` keeps one line per target, in the order targets first appear, named by the first of its links with a name). `selector` limits the read to the elements a CSS selector matches. A call returns at most `max_chars` characters (1 to 30,000, counted as JavaScript counts them) starting at `offset`, with `total_chars` and, while more remains, `next_offset`. It reads the active tab of the focused browser window and only its top document. It needs CDP: without a connection the error has `reason: cdp_unavailable` and says how to launch the browser so that one exists; the two tools above work either way. The connection launch_app made is not needed for good: the CDP tools connect again to the session's port when there is no connection (a server reload, which every install causes, keeps none) or the kept one stops answering (#957), and `reason: cdp_unresponsive` means the browser answered on neither in time, which says nothing about the page (#1115); `browser_navigate` then types the address and says why in `cdp_skipped`. It does not read `chrome://` or extension pages.
 
 `browser_read` reads the DOM only. It never reads `document.cookie`, `localStorage` or `sessionStorage`, and it returns no field's current value; in `html` the `value` attribute a page wrote on a password field is removed (also on a field that a "show password" switch turned into a text field, recognised by `autocomplete`, `name` or `id`, and inside a `<template>`). `format=links` lists every `a[href]` of the document, including links the accessibility tree leaves out (collapsed menus, links without a name), so it can list more targets than the tree does; every target the tree shows is in it.
 
@@ -183,9 +183,30 @@ KWin's own menus have no accessibility tree, but each menu and submenu is a `pop
 
 A successful `org.kde.kwin.Script.run` response does not verify the resulting window geometry. Check `window_list` or screenshot metadata before reporting a resize as successful.
 
-`session_start` leaves the host viewer closed. Work without a viewer unless the user must act on the session (for example, Duo, OTP, CAPTCHA, or approval) or asks to watch. Before asking for information, put the relevant form or empty entry on screen, take a screenshot and look at it, then call `viewer_open` with a short `reason` explaining what the user should do. A new viewer opens only when the last call to the session was a successful `screenshot` whose result was sent at least one second before `viewer_open` arrived; a call sent together with the screenshot was written before its image could be read. Otherwise the result is `not_opened` with `retry_safe: true` and the reason, and no window opens. A refused call does not count as the last one, so it can be repeated after looking at the image. A viewer that is already open stays open. Never assume the viewer is already open. You can keep your turn open and poll screenshots for completion instead of requiring a chat confirmation. Continue when the screen shows that the step is complete. Viewer input is forwarded immediately. If it arrives during an agent mouse or keyboard operation, the remaining agent operation is cancelled and reports `retry_safe: false` because partial input may already have arrived; inspect the target before retrying. Agent mouse and keyboard calls return a retry-safe error for one second after the latest viewer input; retry after one second without viewer input. The viewer may remain open while agent input resumes, and the user can close it directly. Use `viewer_close` when the user asks. If a Duo push expires, tell the user in one line and leave the page on the resend option so they can retry; continue when the page advances. `session_start` reports the viewer as `closed`; `viewer_open` reports `ready` after the host renderer successfully submits the first PipeWire frame for presentation, or `unavailable` with a reason (for example, no active host Wayland session when serving over SSH). This reports renderer submission, not compositor acknowledgement. The old `--no-viewer` argument remains accepted for existing server commands.
+`session_start` leaves the host viewer closed. Work without a viewer unless the user must act on the session (for example, Duo, OTP, CAPTCHA, or approval) or asks to watch. Before asking for information, put the relevant form or empty entry on screen, take a screenshot and look at it, then call `viewer_open` with a short `reason` explaining what the user should do and with `shot`, the word in the screenshot's result. A new viewer opens only when the last call to the session was that `screenshot` and the user has not used a viewer since. A call written before the result was there does not know the word, whatever ran in between. Otherwise the result is `not_opened` with `retry_safe: true` and the reason, and no window opens. A refused call does not count as the last one, so it can be repeated with the word. A viewer that is already open stays open. Never assume the viewer is already open. You can keep your turn open and poll screenshots for completion instead of requiring a chat confirmation. Continue when the screen shows that the step is complete. Viewer input is forwarded immediately. If it arrives during an agent mouse or keyboard operation, the remaining agent operation is cancelled and reports `retry_safe: false` because partial input may already have arrived; inspect the target before retrying. Agent mouse and keyboard calls return a retry-safe error for one second after the latest viewer input; retry after one second without viewer input. The viewer may remain open while agent input resumes, and the user can close it directly. Use `viewer_close` when the user asks. If a Duo push expires, tell the user in one line and leave the page on the resend option so they can retry; continue when the page advances. `session_start` reports the viewer as `closed`; `viewer_open` reports `ready` after the host renderer successfully submits the first PipeWire frame for presentation, `starting` when that takes longer than 6 seconds, or `unavailable` with a reason (for example, no active host Wayland session when serving over SSH). This reports renderer submission, not compositor acknowledgement. The old `--no-viewer` argument remains accepted for existing server commands.
 
 **Starting kwin-mcp from a sandboxed client.** A client that runs inside its own sandbox (for example a Codex worker under `bwrap`) starts the server with `NoNewPrivs=1`, as does anything that client starts in turn (a mux, its shims, a test runner). `session_start` works there: the server starts the session's namespaces in an order that needs no privilege from `exec` (see `src/netns_holder.rs`), inside the client's sandbox, with the same scope, limits and teardown. The session is built on what that sandbox sees, not on the host outside it. `session_start` still fails with `setting up uid map: Operation not permitted` or `cannot create the session's user and network namespaces` when the client's sandbox forbids nested user namespaces altogether (`bwrap --disable-userns`, a seccomp filter, `user.max_user_namespaces=0`); the error reports the settings it saw. Start the server outside such a sandbox: set the client's server command to `systemd-run --user --quiet --wait --pipe --collect /path/to/kwin-mcp --width 1920 --height 1080 …` (`--pipe` keeps the stdio transport; the unit runs from the user manager).
+
+**A viewer that starts slowly.** `viewer_open` ends no viewer that is still starting. It returns `starting` with what the viewer waits for, and the viewer goes on. The results that follow say `viewer: starting since …, no picture yet` until the first picture is there and `viewer: open since …` from then on, and the client gets a `notifications/message` with logger `viewer` at that moment. Another `viewer_open` waits for the same viewer again. The viewer ends itself, with that step as the reason, when one step of its start does not come within 20 seconds: an answer from the desktop its window opens on, an answer from the session or its machine, a size for its window, a picture from the session, or its first draw. The limit counts only while the viewer gets CPU time, and starts again with every step.
+
+**When the viewer ends.** The server watches the viewer's process and tells its end, with the time, the title of the active window, a picture of the whole screen (`viewer-end-TIME.png` beside `viewer.log`) and one of these reasons:
+
+| Reason | What happened |
+| --- | --- |
+| `closed_by_user` | The window was closed. |
+| `closed_by_agent` | `viewer_close`. |
+| `crashed` | The viewer failed, or another program ended it; `detail` has the error, exit status or signal. |
+| `connection_lost` | The viewer lost the session's picture, the connection to the session's machine, or the desktop it was on, and the session did not end with it. |
+| `session_ended` | The session stopped, expired or died, or its server exited. |
+| `not_reopened` | `viewer_open` closed a viewer that did not answer for a new one, and the new one did not open. |
+
+The agent hears it in three ways:
+
+- `viewer_open` returns `on_end.run_in_background_now`, the command `kwin-mcp --viewer-end SERVER_PID SESSION_ID`. It returns the moment the viewer ends and prints one line, for example `viewer: closed by the user at 5:52:10 PM, 2 s ago; on the screen: "Sign in"; picture: /…/viewer-end-1.png`. A client that tells its agent when a background command ends wakes an idle agent this way.
+- Every result and error of that session starts with the viewer's state, from `viewer_open` until `viewer_close`: `viewer: starting since …`, `viewer: open since …`, or the line above. Structured results have it in `_viewer`. `clipboard_write target=host` also says when no viewer is open to paste into.
+- The client gets a `notifications/message` with logger `viewer`.
+
+When what the user waits for is ready after a viewer was closed, click its box, take a screenshot, and call `viewer_open` with its `shot` and with `clipboard`: it fills this desktop's clipboard and then opens the window. When the clipboard cannot be filled, the viewer opens all the same and the result says why in `clipboard_error`.
 
 **Viewer on a host with no desktop.** `viewer_open` shows the session on the screen of the host the server runs on. When that host has no desktop session (a headless build or GPU box, or a worker that cannot reach one), it reports `unavailable` with the reason and a ready command: `kwin-viewer --remote HOST /tmp/kwin-mcp-<pid>-<n> WIDTH HEIGHT`. Run that command on the machine whose screen should show the session, inside its logged-in desktop session (from an SSH shell there it finds the user's `wayland-N` socket in `XDG_RUNTIME_DIR` or `/run/user/<uid>` by itself; with no live socket it says so). That machine must reach HOST over SSH without a prompt (`BatchMode=yes`, so key or agent authentication; a password prompt makes it fail immediately), and `kwin-viewer` must exist at the same path on HOST (set `KWIN_VIEWER_REMOTE_BIN` otherwise). The viewer shows the session and forwards input to it; closing it or stopping the session ends it. The server reaches the desktop even when logind lists no active Wayland session, as long as a live `wayland-N` socket is in the runtime directory.
 
@@ -223,11 +244,21 @@ Without `host`, or with `host: "local"`, the session runs on this machine.
 
 **A lost graphics card.** A card that dropped off the PCI bus keeps its device nodes, and KWin hangs in the driver when it opens them. `session_start` hides such a card from the session. When KWin stays in one wait of the graphics driver for 15 seconds, or runs but does not draw, the start ends and names the card. If another render device is left (a second card, or the software device `vgem` when it is loaded), the start is made once more on it, within the caller's `startup_timeout_seconds`: the result then has `graphics_retry` with the cause, `graphics_warning` names the hidden card, and later sessions of this server skip it too. If none is left, the error says so. From 6.8 on KWin's virtual desktop needs a render device: without one KWin runs and answers, but crashes when the first program opens a window, so `session_start` does not report such a desktop as started.
 
-**Lifetime.** The listener keeps no session alive by itself. A session it starts belongs to the connection that asked for it: `session_stop` and `--ttl` end it as they do locally, and when that WebSocket drops — the local server's MCP client closed, the local server exited or was killed, or the machine vanished (TCP keepalive notices within about 25 seconds) — the listener stops every session that connection started, as a stdio server does when its client exits. The local server closes its remote connections when its own client closes, even with `--keep-sessions`. An in-place reload of the local server (it re-executes itself when its binary changes, which every install causes) keeps them: once no request to the listener is under way and the control socket stands between two WebSocket messages, the new process image inherits the socket's descriptor and continues on the same TCP connection without a new handshake, so the listener sees no disconnect, the session IDs keep working, `session_list` still shows the sessions with their `host`, and an open viewer window, with its own frame socket, runs on. The listener has no part in this and no grace period. The connections close with the old image as before, and the local server's log says why, when a connection is not between two messages within 2 seconds, when a request to a listener has not returned after 30 seconds, or when the new binary is a build without this handover (an older one installed over a newer one). The descriptor becomes inheritable only in the exec call itself, so no process the server starts ever holds the connection, and a server that exits or is killed hands nothing over. After a drop, calls with the old ID report `remote_connection_lost`, `session_list` shows `connection_lost`, and `session_stop` clears the handle. The next `session_start` with that `host` dials the listener again, also when the drop was the listener's own restart, and a start whose connection ends before the listener answers goes once more on a new connection; the sessions of the ended connection stay `connection_lost` (#960). A peer reaches only the sessions its own connection started; `session_attach` and forwarding to other processes are unavailable over the socket.
+**Lifetime.** A session belongs to the server that asked for it. `session_stop` and `--ttl` end it as they do locally. A server whose MCP client closes, or that is asked to end, says goodbye, and the listener stops its sessions at once, also with `--keep-sessions`.
+
+A connection that ends without a goodbye was lost ([#1082](https://github.com/nm-z/kwin-mcp/issues/1082)). The listener keeps the sessions for 10 minutes. The server opens the connection again by itself, tries every 2 seconds, and takes up its sessions under the same IDs, with their applications. It proves that it is the same server with a random token it made for this listener; another server gets none of them, although it has the shared secret. Meanwhile `session_list` shows `reconnecting` with `lost_seconds`. A call for such a session waits up to 20 seconds and then answers `remote_connection_reconnecting`: it was not sent and can be repeated. A call that was running when the connection was lost answers `remote_connection_failed`, since nobody knows whether it was carried out. A `session_start` whose connection was lost is made once more on a new one, and a desktop that the first one still started is stopped. An open viewer window does not outlive the loss of its own connection.
+
+The listener cannot tell a broken network from a server that was killed, so the sessions of a killed server also stay for 10 minutes, and so do those of one that ends while the listener cannot be reached. TCP keepalive notices a vanished machine after about 25 seconds.
+
+When the listener no longer has a session, or could not be reached for 10 minutes, calls with the ID report `remote_connection_lost`, `session_list` shows `connection_lost`, and `session_stop` clears the handle. It also tells the listener to stop what may be left of the session (`listener_told`). The next `session_start` with that `host` works as before (#960).
+
+An in-place reload of the local server (it re-executes itself when its binary changes, which every install causes) keeps the connections: once no request to the listener is under way and the control socket stands between two WebSocket messages, the new process image inherits the socket's descriptor and continues on the same TCP connection without a new handshake, and an open viewer window runs on. A connection that is not between two messages within 2 seconds, or a request that has not returned after 30 seconds, closes the connection with the old image, and the new one opens it again. A build that does not know the token (an older one) could not come back for the sessions, so for it they end with their connection. When a reload fails, the listeners are told that the server goes on, and nothing is stopped. A file that is no program, such as an empty one, is not executed. The descriptor becomes inheritable only in the exec call itself, so no process the server starts ever holds the connection.
+
+An older listener ignores the token and stops the sessions when the connection ends. An older server sends neither token nor goodbye, and a listener stops its sessions when its connection ends. A peer reaches only its own sessions; `session_attach` and forwarding to other processes are unavailable over the socket.
 
 **Paths.** A remote session's files are on the remote machine: `host_shared_dir`, screenshot `path`s, `export_file` destinations and `import_file` sources all name that machine's filesystem. Use `screenshot` with `inline=true` to receive the image itself.
 
-**Viewer.** `viewer_open` on a remote session opens the viewer window on the local machine (the one whose server received the call), and `viewer_close` closes it; both report `ready`, `unavailable` with a reason, or `closed` as they do for a local session, plus the `host`. The local server starts `kwin-viewer --stream HOST:PORT DIR`, which opens a second WebSocket to the listener (path `/frames`, same shared secret) carrying a one-time ticket; the `viewer_open` call forwarded on the control socket carries the same ticket, which binds the frame socket to that session of that control connection. The listener hands the socket to `kwin-viewer --stream-serve`, a child process beside the session that captures its PipeWire stream. No SSH is involved, and MCP calls stay on the control socket, so frames never delay a tool call.
+**Viewer.** `viewer_open` on a remote session opens the viewer window on the local machine (the one whose server received the call), and `viewer_close` closes it; both report `ready`, `starting`, `unavailable` with a reason, or `closed` as they do for a local session, plus the `host`. The local server starts `kwin-viewer --stream HOST:PORT DIR`, which opens a second WebSocket to the listener (path `/frames`, same shared secret) carrying a one-time ticket; the `viewer_open` call forwarded on the control socket carries the same ticket, which binds the frame socket to that session of that control connection. The listener hands the socket to `kwin-viewer --stream-serve`, a child process beside the session that captures its PipeWire stream. No SSH is involved, and MCP calls stay on the control socket, so frames never delay a tool call.
 
 The stream puts colour accuracy first, then reasonable use of the hardware, then stability. It has no frame-rate target.
 
@@ -449,8 +480,45 @@ owned desktops; the attachment response identifies the selected foreign desktop.
 Only stop an attached session when the user requests it. An exited owner or a
 stopped session cannot be revived by attachment.
 
-Nested mounts under HOME require separate overlays. Regular files directly in
-their ancestor directories are copied into the private session. For files larger
+### Mounts below HOME
+
+A session gets one overlay over HOME. The kernel refuses it when a mount lies
+below HOME (a network share, a FUSE mount, another overlay): a user namespace may
+not see what such a mount covers. Each folder beside the mounts then gets an
+overlay of its own, several hundred in a large HOME, and the kernel logs two lines
+for each.
+
+Root can end this once per machine by mounting HOME a second time, read-only and
+without the mounts below it, where kwin-mcp looks for it. The mounts themselves
+still show in the session, read-only as before. In a checkout of this repository:
+
+```bash
+unit=$(systemd-escape -p --suffix=mount /run/kwin-mcp/home)
+sed "s/USER/$USER/g" systemd/kwin-mcp-home.conf |
+    sudo install -m 644 /dev/stdin /etc/tmpfiles.d/kwin-mcp-home.conf
+sed "s|/home/USER|$HOME|" systemd/kwin-mcp-home.mount |
+    sudo install -m 644 /dev/stdin "/etc/systemd/system/$unit"
+sudo systemd-tmpfiles --create kwin-mcp-home.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now "$unit"
+```
+
+`home_overlays` in the `session_start` result says which way a session took. A
+session uses the view only while it is mounted, shows the same directory as HOME
+and has no mounts below it; otherwise each folder gets its overlay as described.
+No session sees the view itself.
+
+To undo it:
+
+```bash
+unit=$(systemd-escape -p --suffix=mount /run/kwin-mcp/home)
+sudo systemctl disable --now "$unit"
+sudo rm "/etc/systemd/system/$unit" /etc/tmpfiles.d/kwin-mcp-home.conf
+sudo systemctl daemon-reload
+```
+
+Without the view, regular files directly in the ancestor directories of a mount
+are copied into the private session. For files larger
 than 64 MiB, kwin-mcp first tries a copy-on-write reflink. If the filesystem cannot
 clone the file, it uses a read-only bind instead of copying its data during
 startup. Other files and directory overlays keep their existing write behavior.
@@ -603,6 +671,51 @@ stopped), not that the desktop finished. `scope_properties` holds only
 `LoadState` once systemd has forgotten the scope: its other properties would be
 defaults, and `Result=success` among them says nothing.
 
+### When the host runs short of RAM
+
+A desktop far below its own limits still ends when the whole machine runs out of
+RAM: tasks wait while the kernel swaps, and a memory watchdog or the kernel's OOM
+killer then ends whole sessions, idle ones included. Each server therefore looks at
+the host once a second and makes room with its own idle desktops first (#1066):
+
+| Host | What happens |
+|------|--------------|
+| any, for a desktop idle ten times as long as needed (10 minutes by default) | It is paged out to swap once, so that a sudden job finds the RAM free. It runs on afterwards. |
+| under 25% of RAM available | Every idle desktop is paged out once, the longest idle first and one at a time, until enough is available. It runs on afterwards. |
+| under 10%, or under 25% with tasks waiting on memory for 10% of the last 10 s | Idle desktops are also frozen, so their timers do not bring the pages back. |
+| under 5%, and under 5% of swap free, for 10 s | One idle desktop is stopped; at most one on the machine in 30 s. It is the longest idle of those whose RAM and swap end the shortage, or the largest when none is enough. |
+
+A desktop is idle when it has had no tool call for `--idle-reclaim SECONDS` (default
+60; 0 turns all of this off), has no open viewer, and used less than a tenth of a CPU
+core over the last 5 s. The next tool call for a frozen desktop resumes it before
+anything else happens; so does 35% of the RAM being available again. A download or a
+connection in a frozen desktop stands still until then, and the other side can close it.
+A desktop is also frozen for the time it is being paged out, seconds to a minute
+depending on the swap device; a tool call ends that at once.
+
+Paging out needs swap: with less than 10% of it free, or none, desktops are only
+frozen. Swap that is compressed RAM (zram) frees less than the desktop's size. The work
+goes through `memory.reclaim`, which the kernel does not count as memory pressure
+(`/proc/pressure/memory`), unlike the same work done while an allocation waits.
+
+A desktop that is stopped for its RAM is killed without closing its browser, which would
+first need its memory back. What was not saved in it is lost, and so is a cookie that a
+page changed in the last 30 s before the desktop was frozen; Chrome has written older ones.
+
+This makes a stall less likely; it does not stop a watchdog that ends every session
+when one happens. A job that takes all the RAM within seconds still causes one while the
+desktops are in use, or have only just become idle and are still being written to swap:
+that took 34 to 38 s for 1.3 to 1.9 GB on a virtual disk that wrote 43 MB/s in a test of
+its own. A server that was itself killed takes its sessions with it.
+
+`session_list` shows for each running desktop, under `memory`, its anonymous, file,
+shared and unreclaimable bytes and, in `parts`, the anonymous and swapped bytes of
+the browser, the compositor and everything else; `viewer_memory` for an open viewer;
+and `memory_saver` with whether it is frozen and what was last paged out.
+`server_memory` is this server's own, screen captures included. A desktop that was
+stopped for its RAM is listed as `dead` with the reason `host_memory_exhausted` and
+what the host looked like. The server's stderr has a line for each of these actions.
+
 `session_stop` answers within 30 seconds. It normally takes a fraction of a
 second; a stop that took over 2 seconds returns `stages`, the time of each
 teardown stage, and names the slowest in its text. The graceful part (KWin
@@ -682,28 +795,52 @@ namespace; they do not restore the hidden host runtime bus, keyring, or p11-kit.
 Startup timeout errors name the active preparation stage: host mounts, HOME
 overlays, host sockets and processes, or browser profiles.
 
-### Web resource timing
+### Recording network activity
 
-`network_start` begins an interval in the focused web tab. Pass `reload=true`
-to include the next document load. Chrome keeps its normal cache settings.
-Finish in the same tab with `network_stop` and an absolute host directory in
-`destination`. The session ID selects the isolated desktop as usual.
+`network_start` records everything Chrome reports about the network until
+`network_stop`: every tab, frame, worker and popup of the session's browser,
+from its first request on. With `reload=true` the active tab is reloaded once
+the recording runs, so its document is recorded too. The recording has a CDP
+connection of its own, changes no request and leaves the cache on. It needs a
+browser that `launch_app` started with a `cdp_port`.
 
-The two new files, `capture.har` and `events.ndjson`, have mode 0600.
-The first contains HAR 1.2 timing entries. The second has one Resource
-Timing summary per entry. If either name already exists, choose another
-directory and retry the stop call. The browser's timeline stays intact.
-The server writes one batch at a time. Closing the recorded tab lets
-you start another interval. Switching tabs alone keeps the interval
-associated with the original tab.
+`network_stop` writes two new files into `destination`, an absolute host
+directory:
 
-This reports completed HTTP(S) loads in the current document's timing
-buffer. Navigation replaces that buffer. Other tabs, previous documents,
-pending loads, headers, cookies, message contents, URL paths and query
-strings are outside this view. Chrome can withhold cross-origin details,
-including status and sizes. The HAR method is `UNKNOWN` because the
-Resource Timing API does not provide it. A null pending count means
-the number is unknown.
+- `capture.har`: HAR 1.2 with the fields of DevTools' "Export HAR (with
+  sensitive data)" and, under names with an underscore, what that export leaves
+  out: the target, blocked cookies and their reasons, security details,
+  certificates and early hints. Bodies that are not UTF-8 text are base64.
+- `events.ndjson`: every protocol event in order, one JSON object on a line,
+  with the ID of its target.
+
+**Both files hold cookies, login tokens and message contents.** They have mode
+0600, as does the private copy on the session's disk while the recording runs.
+Bodies go to that disk as they arrive, not into the server's memory. Nothing is
+sent anywhere, and closing the session or restarting the server discards a
+recording that was not written out. Existing files are not overwritten: the
+call fails, the recording is kept, and another `destination` can be given.
+
+The result has the paths, the sizes, `entry_count`, `response_bodies_saved`,
+the requests still `pending`, and `missing`: each part Chrome did not provide,
+with its error and the entries it concerns. In the HAR file `_missing` of such an
+entry says the same, and `comment` of its content why a body is absent. Known
+limits:
+
+- Chrome discards the body of a redirect and has none for a preflight.
+- Of a request that began before the recording, only the later events are kept.
+- Chrome reports no raw headers for requests of a shared worker, and no response
+  for the main script of a new service worker. `missing` names both.
+- What the browser asks for by itself, such as a new version of a service worker,
+  is in no event of the protocol. The pages of its own user interface are not
+  recorded.
+- A body that ends before its stream begins passes through the server's memory
+  once, in one message of Chrome.
+- A response that ends before its body can be streamed is read from Chrome's
+  buffer; when Chrome has already removed it, `missing` names it.
+- `_initiator` has the stack Chrome sends, without the parents of asynchronous
+  calls that DevTools looks up.
+- Direct Sockets traffic is in `events.ndjson` only.
 
 ### Two-phase D-Bus startup
 
@@ -901,6 +1038,16 @@ holds more than 5,000 elements before the paste, or 20,000 after it, is not read
 the result says so at once. With `verify: false` the call
 returns once KWin has acknowledged the shortcut, for a caller that checks the
 field itself ([#1077](https://github.com/nm-z/kwin-mcp/issues/1077)).
+
+A terminal shows its text on screen only, so a paste into one is `unverified`.
+`delivery.method` says what is known ([#1111](https://github.com/nm-z/kwin-mcp/issues/1111)):
+`terminal` (it took the clipboard and opened no dialog), `paste_dialog` (it asks
+first; Konsole does so for control characters and for more than 8,000 characters),
+`paste_not_taken` (no application asked for the clipboard within 10 seconds),
+`terminal_unanswered`, or `terminal_unobserved` when it does not tell its windows or
+another program owns the clipboard. kwin-mcp asks the terminal after it took the clipboard, so
+a slow one gives the same answer later. A terminal without accessibility, such as
+xterm, is `paste_target_unobservable`.
 
 For a terminal command, paste without a trailing newline, inspect the terminal,
 and use `keyboard_key({"key":"Return"})` when you intend to execute it. Pasted
@@ -1501,9 +1648,15 @@ operations. If an operation is blocked in the kernel, cleanup retains ownership
 until that operation returns; it then stops preparation and removes the owned
 storage. Do not remove that storage manually while the operation still uses it.
 
-When sandbox startup fails, the response preserves available sandbox stderr
-before autoclean removes its log. Long logs include only a bounded tail and a
-truncation flag. The D-Bus readiness marker is published only after its socket
+When sandbox startup fails, the error ends with the last lines of the sandbox's
+stderr, at most 20 lines and 2 KiB, and names the file with the whole log. In
+those lines a file below `HOME` is named only where the line says why the sandbox
+ended; elsewhere it reads `~/…`. Every later call for the failed handle repeats
+the reason. That file is `${XDG_STATE_HOME:-~/.local/state}/kwin-mcp/failed-starts/SESSION_ID.log`,
+with file permissions `0600`. It has the last 1 MiB of the log and outlives the
+workdir and the server; the newest 20 are kept. The error data has the lines
+as `sandbox_stderr_tail`, the file as `sandbox_stderr_path`, which is null when
+nothing was written, and `sandbox_stderr_truncated`. The D-Bus readiness marker is published only after its socket
 exists; a sandbox that exits before a startup signal reports its exit status. A readiness timeout also reports the owned sandbox PID, its process state, and its kernel wait channel before cleanup. This distinguishes a stopped launcher from a running or blocked one even when stderr is empty. Only bounded process-state fields are captured; command lines and environments are not included.
 Run `ruby tests/startup_diagnostics_e2e.rb SERVER EVIDENCE` to exercise real
 D-Bus failures, noisy diagnostics, normal KWin startup, and cleanup.
@@ -1627,7 +1780,22 @@ window captioned "Google Chrome") is paired with the window of the same process 
 size that no other unpaired frame could be; `window_association` then says
 `process_and_frame_size`. Frames whose caption several windows share
 (`caption_shared_by_windows`: two browser windows on one page), other frames that
-stay ambiguous, and unmatched dimensions do not produce usable mouse coordinates. The active window's elements are searched
+stay ambiguous, and unmatched dimensions do not produce usable mouse coordinates.
+Chrome draws its own sign-in and permission prompts into the browser window, so KWin
+lists no window for them, and accessibility reports them unchanged while another tab
+hides them. Such a frame belongs to the window of its application whose picture shows
+its elements at their places (`seen_in_window_picture`); one that no picture shows is
+`not_seen_in_window_pictures`. `prompt` is its title. The prompts of two tabs can have
+one place: the elements that only one of them has there tell which one is shown, and
+where they differ in their words alone, the title that names the site of the page in
+front does. When neither tells, they are `prompts_look_alike` and `other_prompts` has
+the titles of the others. An untitled frame is a popup of the active window
+(`popup_of_active_window`) when KWin lists a window for it, as for a menu, or when the
+active window's picture shows its elements, as for a bubble, an extension's popup or the
+list below the address bar. Chrome keeps a popup of its address bar loaded before it is
+first shown: the elements of one that is not open have `visible: false` and are not
+clicked. When KWin gives no picture, the association is `window_picture_unavailable`,
+`picture_error` has the reason and nothing is clicked. The active window's elements are searched
 and listed first, so a time limit cuts off other windows. `role: "text"` includes
 static text, labels, paragraphs and headings. With a `role` and `exact` or
 `whole_word`, a control of that role is also returned for a label inside it
@@ -1645,7 +1813,10 @@ and positive clickability unknown. Inspect the screenshot for those cases.
 `mouse_click_element` clicks a match shown in the active window, a control before
 plain text that mentions the same words. When the only shown matches are in another
 window of the session it activates that window first and reports it as
-`activated_window`. A refusal carries `reason: "no_clickable_element"`, a `cause`
+`activated_window`. For an element of a prompt that the browser draws into its window,
+`clicked.prompt` is the title of the prompt, such as "Sign in to shop.example with
+id.example". Where it is not known which of several prompts is shown, nothing is
+clicked and the refusal names them all. A refusal carries `reason: "no_clickable_element"`, a `cause`
 (`role_excluded`, `exact_excluded`, `role_and_exact_excluded`, `not_shown`,
 `other_window`, `covered`, `page_dom_only`, `frame_not_paired_with_window`,
 `index_out_of_range`, `search_unfinished`, `no_match`), up to five elements it saw

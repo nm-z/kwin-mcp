@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod viewer;
+
 /// Length of the header before each frame's pixels.
 fn header_bytes() -> u64 {
     u64::try_from(kwin_mcp::viewer_stream::HEADER_BYTES).expect("header length")
@@ -93,6 +95,8 @@ impl Listener {
         let mut child = command
             .args(["--listen", &address, "--autoclean"])
             .args(options)
+            // A killed caller's sessions wait this long, not ten minutes.
+            .env("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", "5")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log_file(home, &format!("listener-{port}.log")))
@@ -232,16 +236,46 @@ impl Server {
 
     /// Calls a tool and returns its structured content.
     fn tool(&mut self, name: &str, arguments: Value) -> Value {
-        let reply = self.request("tools/call", json!({"name":name, "arguments":arguments}));
+        let reply = viewer::shown(name, || self.once(name, arguments.clone()));
         assert!(reply["error"].is_null(), "{name} failed: {reply}");
         reply["result"]["structuredContent"].clone()
     }
 
+    /// The whole reply to one call, after which a viewer may still be starting.
+    fn once(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name":name, "arguments":arguments}))
+    }
+
     /// viewer_open as an agent calls it that has looked at a screenshot (#1063).
-    fn open_viewer(&mut self, arguments: Value) -> Value {
-        self.tool("screenshot", json!({"session_id":arguments["session_id"]}));
-        std::thread::sleep(Duration::from_millis(1200));
+    fn open_viewer(&mut self, mut arguments: Value) -> Value {
+        arguments["shot"] = self.look(&arguments["session_id"]);
         self.tool("viewer_open", arguments)
+    }
+
+    /// Takes a screenshot and returns the word in its result (#1106).
+    fn look(&mut self, session: &Value) -> Value {
+        self.tool("screenshot", json!({"session_id":session}))["shot"].clone()
+    }
+
+    /// How the viewer of `session` ended, as the next result or error says it
+    /// (#1081).
+    fn viewer_end(&mut self, session: &str) -> String {
+        wait_for(
+            "the viewer's end in a result",
+            Duration::from_secs(10),
+            || {
+                let reply = self.request(
+                    "tools/call",
+                    json!({"name":"window_list", "arguments":{"session_id":session}}),
+                );
+                let told = if reply["error"].is_null() {
+                    &reply["result"]["structuredContent"]["_viewer"]
+                } else {
+                    &reply["error"]["data"]["_viewer"]
+                };
+                told["reason"].as_str().map(str::to_owned)
+            },
+        )
     }
 
     /// Starts a session and returns its ID and work directory.
@@ -309,9 +343,9 @@ impl Desk {
                         .is_some_and(|shown| shown.starts_with(&title))
                 })
             },
-        )["id"]
-            .clone();
-        self.tool("window_activate", json!({"window_id":window}));
+        );
+        assert_eq!(window["resourceClass"], "kwin-viewer", "{window}");
+        self.tool("window_activate", json!({"window_id":window["id"]}));
     }
 
     /// Drags the active window's bottom right corner from one size to another.
@@ -675,8 +709,8 @@ fn a_remote_session_streams_changed_frames_to_a_viewer_on_the_callers_machine() 
         json!({"session_id":session, "command":"konsole", "window_timeout_seconds":40}),
     );
 
-    // Sent with the screenshot, viewer_open opens no window here, and the
-    // session's machine starts no frame sender (#1063).
+    // Written before the screenshot's result was there, viewer_open opens no
+    // window here, and the session's machine starts no frame sender (#1063).
     server.tool("screenshot", json!({"session_id":session}));
     let refused = server.tool("viewer_open", json!({"session_id":session}));
     assert_eq!(refused["status"], "not_opened", "{refused}");
@@ -1069,18 +1103,33 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
     let (viewer, sender) = open(&mut server, &mut desk);
     signal(sender, "KILL");
     stopped("the window to close when its sender is killed", viewer.pid);
+    assert_eq!(server.viewer_end(&session), "connection_lost");
     assert!(alive(sandbox), "the session ended with its sender");
 
     // The viewer is killed outright: the sender stops.
     let (viewer, sender) = open(&mut server, &mut desk);
     signal(viewer.pid, "KILL");
     stopped("the sender to stop when its viewer is killed", sender);
+    assert_eq!(server.viewer_end(&session), "crashed");
     assert!(alive(sandbox), "the session ended with its viewer");
 
-    // The user closes the window.
+    // The user closes the window, with keys that reach the session as well. So
+    // the agent's screenshot from before that does not count, nor does the
+    // picture the server takes then, while the sender may still run (#1105).
     let (viewer, sender) = open(&mut server, &mut desk);
+    let shot = server.look(&json!(session));
+    assert!(shot.is_string(), "{shot}");
     desk.tool("keyboard_key", json!({"key":"alt+F4"}));
     stopped("the viewer to exit when its window is closed", viewer.pid);
+    let changed = server.tool("viewer_open", json!({"session_id":session, "shot":shot}));
+    assert_eq!(changed["status"], "not_opened", "{changed}");
+    assert!(
+        changed["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("used the viewer")),
+        "{changed}"
+    );
+    assert_eq!(server.viewer_end(&session), "closed_by_user");
     stopped("the sender to stop when the window is closed", sender);
     assert!(alive(sandbox), "the session ended with its window");
 
@@ -1138,6 +1187,7 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
     listener.child.wait().expect("reap the listener");
     stopped("the sender to end with its listener", sender);
     stopped("the window to close when the listener is gone", viewer.pid);
+    assert_eq!(server.viewer_end(&session), "connection_lost");
     wait_for(
         "the session to end with its listener",
         Duration::from_secs(30),
@@ -1165,6 +1215,83 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
         },
     );
     drop(sweeper);
+    std::fs::remove_dir_all(home).expect("remove the test HOME");
+}
+
+// #1112: the window on this machine gets no CPU time while it starts. Neither
+// this server nor the session's machine ends it, and the next viewer_open
+// finds the same window.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Konsole, Vulkan, and input devices"]
+fn a_remote_viewer_that_starts_slowly_is_left_to_start() {
+    let home = home_with_secret("slow", "shared-secret-0123456789");
+    let desk = Desk::start(&home, 1600, 1000);
+    let listener = Listener::start(&home, &[]);
+    let host = listener.address.clone();
+    let mut server = Server::start(&home, "server", Some(&desk.display()), None);
+    let (session, workdir) = server.start_session(json!({"host":host, "width":1280, "height":720}));
+    server.tool(
+        "launch_app",
+        json!({"session_id":session, "command":scrolling_text(3600, 1), "window_timeout_seconds":40}),
+    );
+    // Held between its frame socket and its first picture.
+    let holding = std::thread::spawn({
+        let home = home.clone();
+        move || {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while Instant::now() < deadline {
+                for (pid, command) in viewers_under(&home) {
+                    let log = command
+                        .split_once(" --stream ")
+                        .and_then(|(_, rest)| rest.split(' ').nth(1))
+                        .and_then(|dir| {
+                            std::fs::read_to_string(Path::new(dir).join("viewer.log")).ok()
+                        });
+                    if log.is_some_and(|log| log.contains("waiting for a size for its window")) {
+                        signal(pid, "STOP");
+                        return pid;
+                    }
+                }
+            }
+            panic!("no viewer waited for its window");
+        }
+    });
+    let shot = server.look(&json!(session));
+    let open = |server: &mut Server| {
+        let reply = server.once("viewer_open", json!({"session_id":session, "shot":shot}));
+        reply["result"]["structuredContent"].clone()
+    };
+    let shown = open(&mut server);
+    let held = holding.join().expect("the viewer's process");
+    for shown in [shown, open(&mut server)] {
+        assert_eq!(shown["status"], "starting", "{shown}");
+        assert_eq!(shown["viewer"]["state"], "starting", "{shown}");
+        assert_eq!(shown["viewer"]["pid"], held, "{shown}");
+        assert_eq!(shown["host"], host, "{shown}");
+    }
+
+    signal(held, "CONT");
+    let mut again = Value::Null;
+    for _ in 0..5 {
+        again = open(&mut server);
+        if again["status"] != "starting" {
+            break;
+        }
+    }
+    let viewer = Viewer::opened(&again, "already_open", &host);
+    assert_eq!(viewer.pid, held, "another window took its place: {again}");
+    let sender = sender_pid(&workdir);
+    wait_for("frames, presented", Duration::from_secs(10), || {
+        (viewer.frames() > 0 && viewer.count("presented") > 0).then_some(())
+    });
+    let closed = server.tool("viewer_close", json!({"session_id":session}));
+    assert_eq!(closed["status"], "closed", "{closed}");
+    stopped("the viewer to exit after viewer_close", viewer.pid);
+    stopped("the sender to stop after viewer_close", sender);
+    server.tool("session_stop", json!({"session_id":session}));
+    desk.stop();
+    drop(server);
+    drop(listener);
     std::fs::remove_dir_all(home).expect("remove the test HOME");
 }
 
@@ -1339,7 +1466,10 @@ fn a_remote_session_and_its_viewer_survive_the_callers_reexecution() {
             Duration::from_secs(10),
             || (viewer.frames() > frames && viewer.count("presented") > presented).then_some(()),
         );
-        // And the server still knows it as this session's viewer.
+        // And the server still knows it as this session's viewer, and tells
+        // its state with every result (#1081).
+        let listed = server.tool("window_list", json!({"session_id":session}));
+        assert_eq!(listed["_viewer"]["state"], "open", "{listed}");
         let again = server.tool("viewer_open", json!({"session_id":session}));
         assert_eq!(
             Viewer::opened(&again, "already_open", &host).pid,
@@ -1393,12 +1523,12 @@ fn a_remote_session_and_its_viewer_survive_the_callers_reexecution() {
     server.child.kill().expect("kill the calling server");
     server.child.wait().expect("reap the calling server");
     wait_for(
-        "the listener to notice its peer is gone",
-        Duration::from_secs(5),
+        "the listener to give up on its peer",
+        Duration::from_secs(20),
         || {
             (logged(
                 &listener_log,
-                "disconnected; stopping the sessions it started",
+                "did not come back; stopping the sessions it started",
             ) == 1)
                 .then_some(())
         },
@@ -1455,15 +1585,19 @@ fn a_reexecution_into_a_binary_without_the_handover_closes_the_connection() {
     let (session, workdir) = server.start_session(json!({"host":host, "width":1280, "height":720}));
     let sandbox = server.sandbox(&session);
 
-    // The same build without the text that marks the handover: to the running
-    // server, a binary that would not continue on its sockets.
-    let mark = kwin_mcp::remote::ADOPTS_CONTROL_MARK.as_bytes();
+    // The same build without the texts that mark the handover and the token: to
+    // the running server, a binary from before both.
     let mut image = std::fs::read(&program).expect("read the server binary");
-    let at = image
-        .windows(mark.len())
-        .position(|window| window == mark)
-        .expect("the server binary carries the handover mark");
-    image[at] ^= 0x20;
+    for mark in [
+        kwin_mcp::remote::ADOPTS_CONTROL_MARK,
+        kwin_mcp::remote::COMES_BACK_MARK,
+    ] {
+        let at = image
+            .windows(mark.len())
+            .position(|window| window == mark.as_bytes())
+            .expect("the server binary carries the mark");
+        image[at] ^= 0x20;
+    }
     let replacement = program.with_extension("new");
     std::fs::write(&replacement, image).expect("write the replacement binary");
     std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755))

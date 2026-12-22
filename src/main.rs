@@ -8,6 +8,7 @@ macro_rules! eprintln {
 }
 
 mod browser_address;
+mod drawn_frame;
 mod file_import;
 
 mod fuse_bridge {
@@ -306,11 +307,13 @@ mod host_folders;
 mod input_bridge;
 mod kwin_discovery;
 mod loopback_forward;
+mod memory_pressure;
 mod mount_calls;
 mod netns_holder;
 mod network;
 mod placement;
 mod portal_eis;
+mod script_check;
 mod secret_service;
 mod security_keys;
 mod serial_devices;
@@ -318,6 +321,7 @@ mod session_dev;
 mod session_registry;
 mod session_udev;
 mod ui_names;
+mod viewer_end;
 use kwin_mcp::input_clock;
 use kwin_mcp::remote;
 mod kwin_script {
@@ -1949,6 +1953,7 @@ use serde_aux::field_attributes::deserialize_number_from_string;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 type McpError = rmcp::ErrorData;
 
@@ -3431,6 +3436,7 @@ impl Eis {
     }
 
     fn from_fd(fd: std::os::fd::OwnedFd) -> anyhow::Result<Self> {
+        use std::os::fd::AsFd;
         let stream = std::os::unix::net::UnixStream::from(fd);
         let context = reis::ei::Context::new(stream)?;
         let resp = reis::handshake::ei_handshake_blocking(
@@ -3447,12 +3453,6 @@ impl Eis {
         let (mut abs, mut bt, mut sc, mut kb) = (None, None, None, None);
         let deadline = std::time::Instant::now() + EIS_NEGOTIATION_TIMEOUT;
         loop {
-            if dev.is_some() && kb.is_some() {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                anyhow::bail!("EIS negotiation timed out");
-            }
             context.read()?;
             while let Some(pending) = context.pending_event() {
                 match pending {
@@ -3530,7 +3530,21 @@ impl Eis {
                     | reis::event::EiEvent::TouchCancel(_) => {}
                 }
             }
-            std::thread::sleep(EIS_NEGOTIATION_POLL);
+            if dev.is_some() && kb.is_some() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                anyhow::bail!("EIS negotiation timed out");
+            }
+            // KWin answers each round at once, so wait for the answer and not
+            // for a fixed time (#1095).
+            let mut fds = [nix::poll::PollFd::new(
+                context.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            let wait = u16::try_from(left.as_millis()).unwrap_or(u16::MAX);
+            let _ = nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(wait));
         }
         Ok(Self {
             audit: None,
@@ -4028,12 +4042,112 @@ fn sandbox_log_tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> 
     Ok((String::from_utf8_lossy(&bytes).into_owned(), length > limit))
 }
 
-fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> McpError {
-    const DIAGNOSTIC_LIMIT: u64 = 16 * 1024;
+/// How much of a failed start's sandbox.log is read and kept: its end.
+const FAILED_START_LOG_BYTES: u64 = 1024 * 1024;
+/// How many of those logs this machine keeps; the oldest goes when one is added.
+const FAILED_START_LOGS: usize = 20;
+/// How much of that log the error itself shows: its last lines.
+const STARTUP_EXCERPT_LINES: usize = 20;
+const STARTUP_EXCERPT_BYTES: usize = 2048;
 
-    let path = session_disk_path(workdir).join("sandbox.log");
-    let diagnostic = sandbox_log_tail(&path, DIAGNOSTIC_LIMIT);
-    let (tail, truncated) = match diagnostic {
+/// Where the log of a failed start is kept. Its own place goes with the workdir
+/// under --autoclean, and else when a later server sweeps the disk twins of this one.
+fn failed_start_log_path(session_id: &str) -> PathBuf {
+    session_lifecycle_log_path()
+        .with_file_name("failed-starts")
+        .join(format!("{session_id}.log"))
+}
+
+fn keep_failed_start_log(path: &Path, log: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let folder = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the log has no folder"))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?
+        .write_all(log.as_bytes())?;
+    let mut older: Vec<_> = std::fs::read_dir(folder)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path() != path)
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    older.sort();
+    for (_, old) in older.iter().rev().skip(FAILED_START_LOGS - 1) {
+        if let Err(error) = std::fs::remove_file(old)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The last lines of a failed start's log, and whether the log has more. What
+/// lies below HOME is private, so a file there is named only in a line that says
+/// why the sandbox ended: the last one, or one of bwrap or of this program in
+/// its place, which print when they give up.
+fn startup_log_excerpt(log: &str, home: &str) -> (String, bool) {
+    let home = home.trim_end_matches('/');
+    let below_home = format!("{home}/");
+    let says_why = |line: &str| line.starts_with("bwrap: ") || line.starts_with("kwin-mcp: ");
+    let mut shown = std::collections::VecDeque::new();
+    let mut room = STARTUP_EXCERPT_BYTES;
+    let mut more = false;
+    for line in log.lines().rev().map(str::trim_end) {
+        if line.is_empty() {
+            continue;
+        }
+        let mut line = match line.split_once(&below_home) {
+            Some(_) if home.is_empty() => line.to_owned(),
+            Some((before, path)) if !shown.is_empty() && !says_why(line) => {
+                let after = path
+                    .rsplit_once(": ")
+                    .filter(|(_, after)| !after.contains(&below_home))
+                    .map_or_else(String::new, |(_, after)| format!(": {after}"));
+                format!("{before}~/…{after}")
+            }
+            Some(_) => line.replace(&below_home, "~/"),
+            None => line.to_owned(),
+        };
+        if shown.len() == STARTUP_EXCERPT_LINES || (line.len() > room && !shown.is_empty()) {
+            more = true;
+            break;
+        }
+        if line.len() > room {
+            more = true;
+            while line.len() > room {
+                line.pop();
+            }
+        }
+        room = room.saturating_sub(line.len() + 1);
+        shown.push_front(line);
+    }
+    (Vec::from(shown).join("\n"), more)
+}
+
+/// Where the log of a failed start is, as its error names it.
+fn sandbox_log_of(error: &McpError) -> Option<&str> {
+    error.data.as_ref()?["sandbox_stderr_path"].as_str()
+}
+
+/// Adds the end of sandbox.log to the error of a failed start, and keeps the log
+/// at `kept`.
+fn preserve_startup_sandbox_diagnostics(
+    mut error: McpError,
+    workdir: &Path,
+    kept: &Path,
+) -> McpError {
+    let written = session_disk_path(workdir).join("sandbox.log");
+    let (log, cut) = match sandbox_log_tail(&written, FAILED_START_LOG_BYTES) {
         Ok(diagnostic) => diagnostic,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return error,
         Err(source) => {
@@ -4045,18 +4159,27 @@ fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> 
             return error;
         }
     };
-    error.message = if tail.trim().is_empty() {
-        format!("{}; sandbox stderr was empty before cleanup", error.message)
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let (excerpt, more) = startup_log_excerpt(&log, &home.to_string_lossy());
+    let truncated = cut || more;
+    let mut said = if excerpt.is_empty() {
+        "sandbox stderr was empty before cleanup".to_owned()
     } else {
         format!(
-            "{}; sandbox stderr{}: {}",
-            error.message,
-            if truncated { " (truncated tail)" } else { "" },
-            tail.trim()
+            "sandbox stderr{}: {excerpt}",
+            if truncated { " (last lines)" } else { "" }
         )
+    };
+    let mut path = None;
+    if !excerpt.is_empty() {
+        match keep_failed_start_log(kept, &log) {
+            Ok(()) => path = Some(kept),
+            Err(source) => said = format!("{said}; could not keep the log: {source}"),
+        }
     }
-    .into();
-    let guidance = user_namespace_guidance(&tail, &UserNamespaceFacts::read());
+    eprintln!("session_start: {said}");
+    error.message = format!("{}; {said}", error.message).into();
+    let guidance = user_namespace_guidance(&log, &UserNamespaceFacts::read());
     if let Some(guidance) = &guidance {
         error.message = format!("{}; {guidance}", error.message).into();
     }
@@ -4065,7 +4188,7 @@ fn preserve_startup_sandbox_diagnostics(mut error: McpError, workdir: &Path) -> 
         if let Some(guidance) = guidance {
             data.insert("guidance".to_owned(), serde_json::json!(guidance));
         }
-        data.insert("sandbox_stderr_tail".to_owned(), serde_json::json!(tail));
+        data.insert("sandbox_stderr_tail".to_owned(), serde_json::json!(excerpt));
         data.insert(
             "sandbox_stderr_truncated".to_owned(),
             serde_json::json!(truncated),
@@ -4504,6 +4627,40 @@ fn descriptors_hidden(readable: usize, refused: usize) -> bool {
     refused > readable
 }
 
+/// Where root can mount HOME without the mounts below it
+/// (`systemd/kwin-mcp-home.mount`). The kernel refuses an overlay over a
+/// directory that has mounts below it to a user namespace, which may not see
+/// what they cover; over this view one overlay is enough (#1094).
+const HOME_VIEW: &str = "/run/kwin-mcp/home";
+
+/// [`HOME_VIEW`], which a test may put elsewhere.
+fn home_view_path() -> PathBuf {
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("KWIN_MCP_TEST_HOME_VIEW")
+    {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(HOME_VIEW)
+}
+
+/// Whether both paths lead to one directory.
+fn same_directory(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+    };
+    identity(left).is_some_and(|directory| identity(right) == Some(directory))
+}
+
+/// Whether `view` is a mount of `target` that has no mounts below it. An
+/// unmounted view leaves its mount point behind, which is another directory.
+fn is_home_view(target: &Path, view: &Path, mounts: &[procfs::process::MountInfo]) -> bool {
+    mounts.iter().any(|mount| mount.mount_point == view)
+        && mount_descendants(mounts, view).is_empty()
+        && same_directory(target, view)
+}
+
 fn mount_descendants(mounts: &[procfs::process::MountInfo], path: &Path) -> Vec<PathBuf> {
     let mut descendants: Vec<PathBuf> = mounts
         .iter()
@@ -4871,6 +5028,22 @@ impl OverlayPlan {
                 .join(path.strip_prefix(&overlay.destination).ok()?),
             overlay,
         ))
+    }
+
+    /// How HOME is laid out in the session, for the session_start result.
+    fn home_layout(&self, target: &Path) -> String {
+        match self
+            .overlays
+            .iter()
+            .find(|overlay| overlay.destination == target)
+        {
+            Some(overlay) if overlay.lower == target => "one overlay".to_owned(),
+            Some(overlay) => format!("one overlay, over the view {}", overlay.lower.display()),
+            None => format!(
+                "{} overlays, since mounts lie below HOME and no view of it is mounted at {HOME_VIEW}",
+                self.overlays.len()
+            ),
+        }
     }
 
     /// Whether the session sees `folder`, or a folder above it, empty. An alias
@@ -5638,13 +5811,19 @@ fn prepare_overlay_plan(
     live_databases: &[PathBuf],
 ) -> anyhow::Result<OverlayPlan> {
     let excluded_mounts = mount_descendants(mounts, target);
-    if excluded_mounts.is_empty() {
+    let view = home_view_path();
+    let lower = if excluded_mounts.is_empty() {
+        Some(target.to_path_buf())
+    } else {
+        is_home_view(target, &view, mounts).then_some(view)
+    };
+    if let Some(lower) = lower {
         let upper = session_tmp.join("overlay-upper");
         let work = session_tmp.join("overlay-work");
         std::fs::create_dir_all(&upper)?;
         std::fs::create_dir_all(&work)?;
         let overlay = OverlayMount {
-            lower: target.to_path_buf(),
+            lower,
             upper,
             work,
             destination: target.to_path_buf(),
@@ -5653,7 +5832,7 @@ fn prepare_overlay_plan(
             host_write_paths: host_write_paths.to_vec(),
             staging_root: None,
             overlays: vec![overlay],
-            read_only_binds: Vec::new(),
+            read_only_binds: excluded_mounts,
             socket_binds: Vec::new(),
             graphical_socket_paths: Vec::new(),
             absent_socket_paths: Vec::new(),
@@ -6881,6 +7060,7 @@ fn stop_session_scope(unit: &str) {
         eprintln!("cleanup: invalid session scope name; retaining process-group fallback");
         return;
     }
+    memory_pressure::thaw_unit(unit);
     let environment = (|| -> anyhow::Result<_> {
         let runtime = host_environment::runtime_dir()?;
         let bus = host_environment::session_bus_address(&runtime)?;
@@ -7082,17 +7262,17 @@ impl SessionScope {
             .trim()
             .parse()
             .ok()?;
-        let high = read_cgroup_limit(&directory, "memory.high");
+        let high = read_cgroup_number(&directory, "memory.high");
         let swap_current = std::fs::read_to_string(directory.join("memory.swap.current"))
             .ok()
             .and_then(|value| value.trim().parse().ok());
-        let swap_max = read_cgroup_limit(&directory, "memory.swap.max");
+        let swap_max = read_cgroup_number(&directory, "memory.swap.max");
         let pressure_full_avg10 = std::fs::read_to_string(directory.join("memory.pressure"))
             .ok()
             .and_then(|pressure| parse_pressure_avg10(&pressure, "full"));
         let high_events = std::fs::read_to_string(directory.join("memory.events"))
             .ok()
-            .and_then(|events| parse_memory_event(&events, "high"));
+            .and_then(|events| parse_keyed_value(&events, "high"));
         Some(SessionMemorySnapshot {
             current,
             high,
@@ -7232,8 +7412,9 @@ fn sandbox_exit_evidence(
     evidence
 }
 
-/// The exit summary of a dead session, as the part of an error message that
-/// follows the reason. Empty for a session that did not die by itself.
+/// The exit summary of a dead session, or the error of a start that failed, as
+/// the part of an error message that follows the reason. Empty for a session that
+/// ended in another way.
 fn death_summary_note(death: &serde_json::Value) -> String {
     death["exit_summary"]
         .as_str()
@@ -7509,7 +7690,7 @@ fn session_scope_cgroup_directory(pid: u32, unit: &str) -> Option<PathBuf> {
     None
 }
 
-fn read_cgroup_limit(directory: &Path, name: &str) -> Option<u64> {
+fn read_cgroup_number(directory: &Path, name: &str) -> Option<u64> {
     let value = std::fs::read_to_string(directory.join(name)).ok()?;
     value.trim().parse().ok()
 }
@@ -7532,7 +7713,7 @@ fn parse_pressure_average(pressure: &str, kind: &str, window: &str) -> Option<f6
     (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
 }
 
-fn parse_memory_event(events: &str, name: &str) -> Option<u64> {
+fn parse_keyed_value(events: &str, name: &str) -> Option<u64> {
     events.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         let event = fields.next()?;
@@ -7622,6 +7803,9 @@ struct DisplayConfig {
     memory_high: Option<u64>,
     memory_max: u64,
     memory_swap_max: u64,
+    /// How long a desktop goes without a tool call before it may be paged out, and
+    /// frozen, while the host is short of RAM; None leaves idle desktops alone.
+    idle_reclaim: Option<Duration>,
     /// Open viewers without a window frame or title bar by default.
     viewer_frameless: bool,
 }
@@ -7672,6 +7856,12 @@ fn terminate_child(child: impl Into<SessionProcess>, process_group: bool, label:
         .spawn(move || {
             let _ = child.wait();
         });
+}
+
+/// Terminates a viewer. `plan` tells whoever watches it why it ends.
+fn end_viewer(viewer: SessionProcess, plan: viewer_end::Plan, label: &str) {
+    viewer_end::plan(viewer.id(), plan);
+    terminate_child(viewer, false, label);
 }
 
 /// Resources created while session_start is still unpublished. The guard owns
@@ -7959,7 +8149,7 @@ struct KwinMcp {
     input_gate: Arc<tokio::sync::Mutex<()>>,
     input_order: Arc<InputOrder>,
     /// Whether a screenshot shows the screen as the last call left it.
-    screen: Arc<std::sync::Mutex<ScreenChanges>>,
+    screen: Arc<std::sync::Mutex<Screen>>,
     session: Arc<tokio::sync::RwLock<Option<Session>>>,
     /// Cleanup ownership of the session workdir under --autoclean. Claimed
     /// before session_start creates the directory and released only once the
@@ -7991,6 +8181,8 @@ struct KwinMcp {
     /// The cleanup of a stop that answered before it had ended. The next
     /// session_stop, or shutdown, waits for it here.
     pending_stop: Arc<tokio::sync::Mutex<Option<PendingStop>>>,
+    /// Tool calls under way, and what a shortage of RAM on the host did to the desktop.
+    saver: Arc<memory_pressure::Saver>,
     display: DisplayConfig,
     /// Set for a session a `--listen` peer started: its viewer window is on
     /// the peer's machine, and viewer_open takes the peer's frame socket here.
@@ -8353,13 +8545,22 @@ impl KwinMcp {
         if outcome == session_registry::FailedStart::Forget || self.death_record().is_some() {
             return outcome;
         }
+        // Every later call for the handle returns this record, so it says why.
+        let record = |status, reason| {
+            let mut record = terminal_record(status, reason);
+            record["exit_summary"] = serde_json::json!(error.message);
+            if let Some(path) = sandbox_log_of(error) {
+                record["sandbox_stderr_path"] = serde_json::json!(path);
+            }
+            record
+        };
         match outcome {
-            session_registry::FailedStart::Blocked => self.set_death(terminal_record(
+            session_registry::FailedStart::Blocked => self.set_death(record(
                 session_registry::STATUS_START_BLOCKED,
                 SESSION_LIFECYCLE_REASON_HOST_CALL_BLOCKED,
             )),
             session_registry::FailedStart::Failed => {
-                self.set_death(terminal_record(
+                self.set_death(record(
                     session_registry::STATUS_START_FAILED,
                     SESSION_LIFECYCLE_REASON_START_FAILED,
                 ));
@@ -8413,33 +8614,58 @@ impl KwinMcp {
             return;
         }
         let expired_at = unix_now();
-        // The expired status is recorded before the desktop is released.
-        self.set_death(serde_json::json!({
+        let expired = serde_json::json!({
             "status": "expired",
             "session_status": "expired",
             "reason": SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
             "session_expired_at_unix_seconds": expired_at,
             "session_ended_at_unix_seconds": expired_at,
             "session_available_here": false,
-        }));
-        let stopped = guard.take();
-        drop(guard);
-        if let Some(session) = stopped {
-            teardown_blocking(session).await;
+        });
+        self.end_desktop(
+            guard,
+            expired,
+            false,
+            SESSION_LIFECYCLE_STATE_SESSION_EXPIRED,
+            SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
+        )
+        .await;
+    }
+
+    /// Ends a desktop that nobody asked to end: records why, releases it and cleans
+    /// up after it. `death` is recorded first, so a reader sees the desktop or its
+    /// status, never neither. Its applications are closed first unless they were
+    /// `killed` already.
+    async fn end_desktop(
+        &self,
+        mut desktop: tokio::sync::RwLockWriteGuard<'_, Option<Session>>,
+        death: serde_json::Value,
+        killed: bool,
+        state: &str,
+        reason: &str,
+    ) {
+        self.set_death(death);
+        let ended = desktop.take();
+        drop(desktop);
+        if let Some(session) = ended {
+            if killed {
+                let _ = tokio::task::spawn_blocking(move || {
+                    teardown(session, &StopProgress::default())
+                })
+                .await;
+            } else {
+                teardown_blocking(session).await;
+            }
         }
         let workdir_cleanup = match self.workdir.remove() {
             WorkdirCleanup::Retained { dir, error } => {
-                eprintln!("ttl: retained {}: {error}", dir.display());
+                eprintln!("{reason}: retained {}: {error}", dir.display());
                 "retained"
             }
             WorkdirCleanup::NothingOwned => "not_owned",
             WorkdirCleanup::Removed(_) => "removed",
         };
-        self.record_lifecycle(
-            SESSION_LIFECYCLE_STATE_SESSION_EXPIRED,
-            SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
-            workdir_cleanup,
-        );
+        self.record_lifecycle(state, reason, workdir_cleanup);
     }
 
     fn record_lifecycle(&self, state: &str, reason: &str, workdir_cleanup: &str) {
@@ -8488,7 +8714,11 @@ impl KwinMcp {
             ),
             Some(session_registry::STATUS_DEAD) => (
                 SESSION_LIFECYCLE_STATE_SESSION_DIED,
-                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED,
+                if terminal["reason"] == SESSION_LIFECYCLE_REASON_HOST_MEMORY {
+                    SESSION_LIFECYCLE_REASON_HOST_MEMORY
+                } else {
+                    SESSION_LIFECYCLE_REASON_SANDBOX_EXITED
+                },
             ),
             Some(session_registry::STATUS_START_FAILED) => (
                 SESSION_LIFECYCLE_STATE_START_FAILED,
@@ -8559,6 +8789,24 @@ impl KwinMcp {
         Some(diagnostic)
     }
 
+    /// Why the session ended, if it does so within `limit`.
+    async fn ended_within(&self, limit: Duration) -> Option<String> {
+        let sandbox = self
+            .session
+            .read()
+            .await
+            .as_ref()
+            .map(|session| session.sandbox_child.id());
+        if let Some(sandbox) = sandbox {
+            let _ = tokio::time::timeout(limit, viewer_end::exited(sandbox)).await;
+        }
+        let death = self.check_liveness().await?;
+        Some(format!(
+            "the session ended: {}",
+            death["reason"].as_str().unwrap_or("no reason recorded")
+        ))
+    }
+
     async fn refresh_viewer_child(&self) -> Result<(), String> {
         let mut guard = self.session.write().await;
         let Some(session) = guard.as_mut() else {
@@ -8569,7 +8817,8 @@ impl KwinMcp {
             Some(Ok(None)) => {
                 let report =
                     viewer_report(&session.host_xdg_dir, session.viewer_child.as_mut(), None);
-                if report["state"] == "unavailable" || report["input_activity_reporting"] != true {
+                // One that still starts has no window that takes input.
+                if report["state"] == "unavailable" {
                     return Err(format!(
                         "The open viewer cannot report current input activity: {}. Let the user's current interaction finish, then call viewer_open to refresh it before sending agent input.",
                         report["reason"]
@@ -8618,12 +8867,12 @@ impl KwinMcp {
         self.viewer_input_pause().await
     }
 
-    /// Why no screenshot shows the screen as it is now, if none does. The
-    /// transport only knows its own client's calls; this also counts those of
-    /// other clients, and a call that still ran when the screenshot was taken.
-    fn screen_unseen(&self) -> Option<String> {
-        let screen = lock_plain(&self.screen);
-        (screen.seen != Some(screen.started)).then(|| "No screenshot was taken after the last call that can change this session's screen had finished.".to_owned())
+    /// Why nobody has looked at the screen as it is now, if so: after the calls
+    /// of every client, and what the user did in a viewer on any machine.
+    fn screen_unseen(&self, word: Option<&str>) -> Option<String> {
+        let marker = std::fs::metadata(self.path.join(VIEWER_INPUT_ACTIVITY_FILE));
+        let user_input = marker.and_then(|marker| marker.modified()).ok();
+        lock_plain(&self.screen).unseen(word, user_input)
     }
 
     fn new(display: DisplayConfig) -> Self {
@@ -8654,6 +8903,7 @@ impl KwinMcp {
             pending_cleanup: Arc::new(std::sync::Mutex::new(None)),
             launches: Arc::default(),
             pending_stop: Arc::default(),
+            saver: Arc::default(),
             display,
             frame_sockets: None,
         }
@@ -8857,6 +9107,97 @@ impl KwinMcp {
             )),
         }
     }
+    /// Resume the desktop if the host's shortage of RAM had frozen it.
+    async fn wake(&self) {
+        let Some(directory) = self.session.read().await.as_ref().and_then(|session| {
+            session_scope_cgroup_directory(session.sandbox_child.id(), &session.scope.unit)
+        }) else {
+            return;
+        };
+        if self.saver.wake(&directory) {
+            eprintln!("memory: resumed {} for a tool call", self.session_id);
+        }
+    }
+    /// Whether the host may take this desktop's RAM: nobody uses it, and nobody has
+    /// for `idle`.
+    fn unused(&self, session: &Session, idle: Duration) -> bool {
+        let viewer = session
+            .viewer_child
+            .as_ref()
+            .is_some_and(|viewer| viewer.status.is_none());
+        self.saver
+            .eligible(session.last_activity.elapsed(), idle, viewer)
+    }
+    fn unused_for(&self, idle: Duration) -> bool {
+        self.session.try_read().is_ok_and(|session| {
+            session
+                .as_ref()
+                .is_some_and(|session| self.unused(session, idle))
+        })
+    }
+    /// Stop this idle desktop because the host has neither RAM nor swap left.
+    /// False when it came into use since it was chosen.
+    async fn stop_for_memory(
+        &self,
+        host: memory_pressure::HostMemory,
+        threshold: Duration,
+    ) -> bool {
+        let Ok(_gate) = self.start_gate.try_lock() else {
+            return false;
+        };
+        let Ok(guard) = tokio::time::timeout(REAPER_LOCK_WAIT, self.session.write()).await else {
+            return false;
+        };
+        let Some(session) = guard.as_ref() else {
+            return false;
+        };
+        if !self.unused(session, threshold) {
+            return false;
+        }
+        let (ram, swap) = session
+            .scope
+            .memory_snapshot(session.sandbox_child.id())
+            .map_or((0, 0), |memory| {
+                (memory.current, memory.swap_current.unwrap_or(0))
+            });
+        let summary = format!(
+            "this server stopped the desktop, idle for {} s, for the {} MiB of RAM and {} MiB of swap it held, because the host has been out of both for {} s and no idle desktop could be paged out any further: the {}",
+            session.last_activity.elapsed().as_secs(),
+            ram >> 20,
+            swap >> 20,
+            memory_pressure::EXHAUSTED_BEFORE_STOP.as_secs(),
+            host.describe()
+        );
+        eprintln!("memory: {}: {summary}", self.session_id);
+        let mut death = serde_json::json!({
+            "status": session_registry::STATUS_DEAD,
+            "reason": SESSION_LIFECYCLE_REASON_HOST_MEMORY,
+            "exit_summary": summary,
+            "session_ended_at_unix_seconds": unix_now(),
+            "session_available_here": false,
+            "resume_guidance": "Call session_stop for this handle. Before a new session_start, free RAM or add swap on this host, or start the desktop on another one.",
+        });
+        if session.scope.memory_max != 0 {
+            death["memory_max_bytes"] = serde_json::json!(session.scope.memory_max);
+        }
+        // Closing the browser first would need its pages back in RAM, of which there is
+        // none. Chrome writes a cookie to disk within 30 s, so what a page changed by
+        // itself right before the desktop was frozen is all that can be lost.
+        if let Some(directory) =
+            session_scope_cgroup_directory(session.sandbox_child.id(), &session.scope.unit)
+        {
+            kill_scope(&directory);
+        }
+        self.end_desktop(
+            guard,
+            death,
+            true,
+            SESSION_LIFECYCLE_STATE_SESSION_DIED,
+            SESSION_LIFECYCLE_REASON_HOST_MEMORY,
+        )
+        .await;
+        true
+    }
     async fn session_memory_snapshot(&self) -> Option<SessionMemorySnapshot> {
         let guard = self.session.read().await;
         let session = guard.as_ref()?;
@@ -8950,15 +9291,16 @@ impl KwinMcp {
         // Process guards have stopped startup children, but their disk twin
         // still exists here. Report bounded stderr even when --autoclean is
         // off: workdir ownership controls deletion, not startup diagnostics.
-        // With autoclean, preserve it before removing the only copy. A start
-        // that spawned no sandbox wrote no log: the directory it refused to
-        // reuse may hold another run's.
+        // The log is kept elsewhere before its place goes (#1116). A start that
+        // spawned no sandbox wrote no log: the directory it refused to reuse may
+        // hold another run's.
         let spawned_sandbox = self
             .startup_sandbox_pid
             .lock()
             .is_ok_and(|slot| slot.is_some());
         let error = if self.workdir.owned().is_some() || spawned_sandbox {
-            preserve_startup_sandbox_diagnostics(error, &self.path)
+            let kept = failed_start_log_path(&self.session_id);
+            preserve_startup_sandbox_diagnostics(error, &self.path, &kept)
         } else {
             error
         };
@@ -8985,7 +9327,7 @@ impl KwinMcp {
                     error.message,
                     dir.display()
                 ),
-                None,
+                error.data,
             ),
         }
     }
@@ -9995,6 +10337,12 @@ fn stop_pending_report(
 /// time to flush their cookies while the compositor, the network and the
 /// wallet still run. Each stage is bounded; nothing on the host is touched.
 async fn close_session_apps(sess: &mut Session, progress: &StopProgress) -> Vec<String> {
+    // A desktop that a shortage of RAM froze answers none of the requests below.
+    if let Some(directory) =
+        session_scope_cgroup_directory(sess.sandbox_child.id(), &sess.scope.unit)
+    {
+        memory_pressure::thaw(&directory);
+    }
     progress.begin(STAGE_KWIN_CLOSE);
     let kwin_windows_closed =
         match tokio::time::timeout(STOP_KWIN_CLOSE_LIMIT, request_kwin_browser_close(sess)).await {
@@ -10469,6 +10817,14 @@ fn scope_processes_by_cgroup(directory: &Path) -> Vec<i32> {
         .collect()
 }
 
+/// The kernel's own kill of a whole scope. It reaches members that left the process
+/// group, and frozen ones without running them.
+fn kill_scope(directory: &Path) {
+    if let Err(error) = std::fs::write(directory.join("cgroup.kill"), "1") {
+        eprintln!("cleanup: could not kill {}: {error}", directory.display());
+    }
+}
+
 /// Wait up to `wait` for a stopped session's scope to empty. Returns what is
 /// still in it afterwards, or None once it is empty or gone.
 fn wait_for_scope_exit(unit: &str, directory: &Path, wait: Duration) -> Option<serde_json::Value> {
@@ -10482,12 +10838,11 @@ fn wait_for_scope_exit(unit: &str, directory: &Path, wait: Duration) -> Option<s
         if started.elapsed() >= wait {
             break members;
         }
-        // The scope was stopped and its group killed. Whatever is left gets
-        // the kernel's own kill of the whole cgroup once more, which reaches
-        // members that left the process group.
+        // The scope was stopped and its group killed. Whatever is left is killed
+        // with the scope once more.
         if !killed && started.elapsed() >= wait / 4 {
             killed = true;
-            let _ = std::fs::write(directory.join("cgroup.kill"), "1");
+            kill_scope(directory);
         }
         std::thread::sleep(SCOPE_EXIT_POLL);
     };
@@ -10552,7 +10907,11 @@ fn teardown(mut sess: Session, progress: &StopProgress) -> TeardownReport {
     // before the container's compositor disappears.
     if let Some(viewer) = sess.viewer_child.take() {
         progress.begin(STAGE_VIEWER);
-        terminate_child(viewer, false, "viewer");
+        end_viewer(
+            viewer,
+            viewer_end::Plan::End(viewer_end::Reason::SessionEnded),
+            "viewer",
+        );
     }
     drop(sess.sandbox_stdin);
     let scope_directory = session_scope_cgroup_directory(sess.sandbox_child.id(), &sess.scope.unit);
@@ -12042,6 +12401,11 @@ if [[ -z $real ]]; then
   esac
 fi
 [[ -n $real ]] || exit 127
+# The "Can't update Chrome" notice of a build a few months old. It takes the keyboard
+# some seconds after the launch, in a bubble or, over an --app window, in a window of
+# its own (#1079, #1085).
+notice=OutdatedBuildDetector
+args=()
 ozone=0 wallet=0 a11y=0 silent_debugger=0 test_type=0 custom_profile=0 profile_value=0
 first_run=0 default_check=0 profile_named=0
 for arg in "$@"; do
@@ -12060,8 +12424,12 @@ for arg in "$@"; do
     --test-type) test_type=1 ;;
     --no-first-run) first_run=1 ;;
     --no-default-browser-check) default_check=1 ;;
+    # Chrome reads one --disable-features, the last: this one instead of ours.
+    --disable-features=*) arg+=,$notice ;;
   esac
+  args+=("$arg")
 done
+set -- "${args[@]}"
 flags=()
 (( ozone )) || flags+=(--ozone-platform=wayland)
 (( wallet )) || flags+=(--password-store=kwallet6)
@@ -12083,11 +12451,7 @@ case "$name" in
     # documents never drew while a plain WebGL clear did (#1003). ANGLE on
     # OpenGL draws them. These follow the launcher's flags file, so they win
     # over it, and come before the caller's arguments, which win over them.
-    # OutdatedBuildDetector is the "Can't update Chrome" notice of a build a few
-    # months old. Over an --app window it is a window of its own, which takes
-    # the focus from the page a moment after the launch (#1079). Chrome reads
-    # one --disable-features, the last, so all of them stand in this one.
-    flags+=(--use-angle=gl --disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,OutdatedBuildDetector)
+    flags+=(--use-angle=gl "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,$notice")
     ;;
 esac
 # With two or more profiles a browser may open its profile picker, a window
@@ -12583,7 +12947,8 @@ fn recent_viewer_input(
 }
 const VIEWER_INPUT_CHECK_INTERVAL: Duration = Duration::from_millis(20);
 /// How long viewer_open waits for the first successful host render submission
-/// before reporting the viewer as still starting.
+/// before reporting the viewer as still starting. It ends no viewer: one that
+/// cannot show a picture ends itself and says why (`Start` in kwin-viewer).
 const VIEWER_READY_WAIT: Duration = Duration::from_secs(6);
 const VIEWER_READY_POLL: Duration = Duration::from_millis(50);
 const VIEWER_STATUS_STALE_AFTER: Duration = Duration::from_secs(3);
@@ -12867,13 +13232,29 @@ fn viewer_report(
         "failed" | "closed" => {
             serde_json::json!({"state": "unavailable", "reason": field("detail"), "pid": child.id(), "log": log})
         }
-        phase => serde_json::json!({
-            "state": "starting",
-            "phase": if phase.is_empty() { "launching" } else { phase },
-            "pid": child.id(),
-            "log": log,
-            "input_activity_reporting": input_activity_reporting,
-        }),
+        _ => {
+            let mut phase = field("detail");
+            if phase.is_empty() {
+                phase = "launching".to_owned();
+            }
+            if let Ok(stream) = std::fs::read_to_string(host_xdg_dir.join("viewer-pipewire.json")) {
+                phase.push_str(&format!("; last PipeWire state: {}", stream.trim()));
+            }
+            serde_json::json!({
+                "state": "starting", "phase": phase, "pid": child.id(), "log": log,
+            })
+        }
+    }
+}
+
+/// The status of a viewer_open that ends with `viewer`, which was there before
+/// the call when it is `reused`.
+fn opened_status(viewer: &serde_json::Value, reused: bool) -> &'static str {
+    match viewer["state"].as_str() {
+        Some("unavailable") => "unavailable",
+        Some("starting") => "starting",
+        _ if reused => "already_open",
+        _ => "opened",
     }
 }
 
@@ -12895,7 +13276,7 @@ fn viewer_summary(report: &serde_json::Value) -> String {
         "ready" => "viewer=ready".to_owned(),
         "closed" => "viewer=closed".to_owned(),
         "starting" => format!(
-            "viewer=starting ({})",
+            "viewer=starting ({}). It goes on without this call: the next results say when it shows the session, or why it ended. viewer_open waits for it again",
             report["phase"].as_str().unwrap_or_default()
         ),
         state => format!(
@@ -14243,6 +14624,34 @@ async fn host_clipboard_socket() -> Result<PathBuf, McpError> {
     })
 }
 
+/// Puts `text`, if any, on the clipboard of the desktop a viewer opens on.
+/// Returns why it could not: the viewer opens all the same.
+async fn clipboard_for_viewer(
+    store: &Arc<std::sync::Mutex<ClipboardStore>>,
+    text: Option<String>,
+) -> Option<String> {
+    let text = text?;
+    let label = ClipboardTarget::Host.label();
+    let filled = async {
+        let socket = host_clipboard_socket().await?;
+        write_clipboard(store.clone(), socket, label, text, false, false).await
+    };
+    filled.await.err().map(|error| error.message.to_string())
+}
+
+/// Names in viewer_open's `result` why the clipboard was not filled, if so.
+fn with_clipboard(mut result: CallToolResult, failed: Option<String>) -> CallToolResult {
+    if let Some(reason) = failed {
+        result.content.push(Content::text(format!(
+            "the clipboard was not filled: {reason}"
+        )));
+        if let Some(serde_json::Value::Object(data)) = result.structured_content.as_mut() {
+            data.insert("clipboard_error".to_owned(), reason.into());
+        }
+    }
+    result
+}
+
 /// Makes `text` the selection of the compositor at `socket` and returns its
 /// length in characters.
 async fn write_clipboard(
@@ -14299,12 +14708,23 @@ struct ClipboardStore {
     entries: std::collections::BTreeMap<PathBuf, ClipboardEntry>,
 }
 impl ClipboardStore {
+    /// Forgets the connections that have ended. A desktop that was started again
+    /// under the same name is another one and holds nothing written before (#1127).
+    fn forget_ended(&mut self) {
+        self.entries.retain(|_, entry| !entry.clipboard.ended());
+    }
     fn entry(&mut self, socket: &Path, label: &'static str) -> anyhow::Result<&mut ClipboardEntry> {
         use std::collections::btree_map::Entry;
+        self.forget_ended();
         Ok(match self.entries.entry(socket.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let stream = std::os::unix::net::UnixStream::connect(socket)?;
+                let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|error| {
+                    anyhow::anyhow!(
+                        "cannot reach the {label} clipboard at {}: {error}",
+                        socket.display()
+                    )
+                })?;
                 let conn = wayland_client::Connection::from_socket(stream)?;
                 let clipboard = kwin_mcp::clipboard::Clipboard::spawn(
                     conn,
@@ -14349,6 +14769,21 @@ impl ClipboardStore {
         ));
         Ok(length)
     }
+    /// Whether the session's CLIPBOARD selection is still the one written here.
+    fn serves(&mut self, socket: &Path) -> anyhow::Result<bool> {
+        let entry = self.entry(socket, "session")?;
+        let current = entry.clipboard.generation()?;
+        Ok(entry
+            .saved
+            .as_ref()
+            .is_some_and(|(written, _, _)| *written == current))
+    }
+    /// Whether an application asked since then for a selection written here.
+    fn read_since(&self, socket: &Path, since: std::time::Instant) -> bool {
+        self.entries
+            .get(socket)
+            .is_some_and(|entry| entry.clipboard.read_since(since))
+    }
     /// Make `text` the session's CLIPBOARD selection for one paste by a tool, and
     /// return what the agent had there so `take_back` can restore it.
     fn lend(&mut self, socket: &Path, text: &str) -> anyhow::Result<ClipboardLoan> {
@@ -14378,7 +14813,8 @@ impl ClipboardStore {
         }
         Ok(())
     }
-    fn saved(&self) -> anyhow::Result<Vec<ClipboardRestore>> {
+    fn saved(&mut self) -> anyhow::Result<Vec<ClipboardRestore>> {
+        self.forget_ended();
         let mut saved = Vec::new();
         for entry in self.entries.values() {
             if let Some((generation, primary_generation, contents)) = &entry.saved {
@@ -14404,16 +14840,24 @@ struct ViewerOpenParams {
     /// server's `--viewer-frameless` setting. The window can still be moved
     /// with Meta+drag, and all window controls are in the taskbar entry menu.
     frameless: Option<bool>,
+    /// The word named shot in the result of your last screenshot of this
+    /// session. Needed to open a new viewer, not for one that is open.
+    shot: Option<String>,
+    /// Text to put on this server's desktop clipboard before the window opens,
+    /// so that the user can paste it at once: clipboard_write target=host in the
+    /// same call. Click the box it belongs in before the screenshot.
+    clipboard: Option<String>,
     /// Sent by the kwin-mcp server that started this session on a `--listen`
     /// server: the ticket of the frame socket its viewer opens.
     #[schemars(skip)]
     #[serde(default)]
     frame_ticket: Option<String>,
-    /// Set by the kwin-mcp server the agent calls, never by the agent: why the
-    /// order of its calls allows no new viewer ([`LastCalls::refusal`]).
+    /// Sent by the kwin-mcp server on whose desktop the window of a session on
+    /// this machine is: whether that window is open. The frame sender here can
+    /// outlast it for a moment.
     #[schemars(skip)]
     #[serde(default)]
-    refusal: Option<String>,
+    window_open: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -14609,13 +15053,29 @@ impl ClickRefusal<'_> {
         } else if self.matches.is_empty() {
             self.explain_no_match()
         } else {
+            let name = |element: &serde_json::Value| {
+                find_ui_search_text(element["name"].as_str().unwrap_or_default())
+            };
+            // With CDP the search lists a page element from both sources. What
+            // accessibility lists too is not known from the DOM alone, and the
+            // reason against the click is the accessible match's.
+            let accessible: Vec<String> = self
+                .matches
+                .iter()
+                .filter(|element| click_block(element) != Some(ClickBlock::PageDom))
+                .map(name)
+                .collect();
             let mut cause = "";
             let mut parts = Vec::new();
             for block in ClickBlock::ALL {
                 let blocked: Vec<&serde_json::Value> = self
                     .matches
                     .iter()
-                    .filter(|element| click_block(element) == Some(block))
+                    .filter(|&element| {
+                        click_block(element) == Some(block)
+                            && (block != ClickBlock::PageDom
+                                || !accessible.contains(&name(element)))
+                    })
                     .collect();
                 let Some(first) = blocked.first() else {
                     continue;
@@ -14630,7 +15090,7 @@ impl ClickRefusal<'_> {
                         first["window_id"].as_str().unwrap_or_default()
                     ),
                     ClickBlock::NotShown => format!(
-                        "{named}: not shown (scrolled out of view, in a collapsed part, or in a minimized window); scroll to it or open what holds it, then retry"
+                        "{named}: not shown (scrolled out of view, in a collapsed part, in a popup that is not open, or in a minimized window); scroll to it or open what holds it, then retry"
                     ),
                     ClickBlock::Covered => format!(
                         "{named}: under another window; close that window or activate the one wanted with window_activate, then retry"
@@ -14641,6 +15101,24 @@ impl ClickRefusal<'_> {
                     ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_SHARED_CAPTION => format!(
                         "{named}: several windows of the session have its frame's caption, so it is not known which of them shows it; take a screenshot of the window wanted and use mouse_click with the position seen there"
                     ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_UNSEEN => format!(
+                        "{named}: its frame has no window of its own, as with a browser's prompt, and no picture of a window of its application shows it; bring the tab it belongs to to the front and retry, or take a screenshot and use mouse_click with the position seen there"
+                    ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_NO_PICTURE => format!(
+                        "{named}: it is in a popup without a window of its own, and whether that is open is read from the picture of the browser window, which could not be taken ({}); retry",
+                        first["picture_error"].as_str().unwrap_or_default()
+                    ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_RIVALS => {
+                        let titles: Vec<String> = std::iter::once(&first["prompt"])
+                            .chain(first["other_prompts"].as_array().into_iter().flatten())
+                            .filter_map(serde_json::Value::as_str)
+                            .map(|title| format!("'{title}'"))
+                            .collect();
+                        format!(
+                            "{named}: the window shows one of the prompts {}, and neither its picture nor the address of its page tells which; read the title in a screenshot and use mouse_click with the position seen there, or close the tab of the other prompt and retry",
+                            titles.join(" and ")
+                        )
+                    }
                     ClickBlock::Unmapped => format!(
                         "{named}: its frame could not be paired with a KWin window, so its bounds are not window pixels; take a screenshot and use mouse_click with the position seen there"
                     ),
@@ -14906,6 +15384,9 @@ const NAVIGATION_POLL: Duration = Duration::from_millis(200);
 const CDP_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the address bar may take to report focus after it was asked for.
 const ADDRESS_FOCUS_WAIT: Duration = Duration::from_millis(1500);
+/// How often an address is entered when the address bar does not get all of it, because
+/// something else in the window takes the keyboard meanwhile.
+const ADDRESS_ATTEMPTS: u32 = 2;
 /// How long the address bar may take to show a typed address.
 const ADDRESS_TEXT_WAIT: Duration = Duration::from_secs(2);
 /// The same for a pasted address, which can be hundreds of thousands of characters.
@@ -14947,7 +15428,7 @@ async fn address_entered(
 ) -> Result<(), Option<String>> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let text = ui.address_text(wait).await;
+        let text = ui.address_text().await;
         if text.as_deref() == Some(address) {
             return Ok(());
         }
@@ -15139,7 +15620,7 @@ fn session_cdp_ports() -> std::sync::MutexGuard<'static, std::collections::BTree
 /// connection, or when the kept one stops answering (#957). The slot holds
 /// the session's port in [`SESSION_CDP_PORTS`] for as long as it lives.
 struct CdpSlot {
-    timings: tokio::sync::Mutex<Option<network::Interval>>,
+    recording: tokio::sync::Mutex<Option<network::Recording>>,
     link: std::sync::Mutex<Option<CdpLink>>,
     /// Held while a new connection is dialed, so concurrent calls make one.
     dialing: tokio::sync::Mutex<()>,
@@ -15156,7 +15637,7 @@ impl CdpSlot {
     fn new(port: u16) -> Self {
         session_cdp_ports().insert(port);
         Self {
-            timings: tokio::sync::Mutex::new(None),
+            recording: tokio::sync::Mutex::default(),
             link: std::sync::Mutex::default(),
             dialing: tokio::sync::Mutex::default(),
             port,
@@ -15251,29 +15732,55 @@ impl CdpSlot {
         Ok((link, targets))
     }
 
-    /// After tab `target` gave no answer in time: whether a new connection to
-    /// the browser on `port` runs script in it. `answering` only asks the kept
-    /// connection for the browser's targets, which the browser process
+    /// After tab `target` gave no answer in time: whether its page runs script
+    /// on a new connection to the browser on `port`. `answering` only asks the
+    /// kept connection for the browser's targets, which the browser process
     /// answers itself, so a connection whose requests to the tab no longer come
-    /// back stays in place for every later call (#1015). When the new one runs
-    /// the tab's script, it replaces the kept one.
+    /// back stays in place for every later call (#1015). When the page runs
+    /// script, a new link replaces the kept one. The script goes first, on a
+    /// plain connection to the tab: a link sends none before it has set the tab
+    /// up, which it never has with a page that hangs and only late on a slow
+    /// machine (#1115).
     async fn replace_stalled(
         &self,
         port: u16,
         target: chromiumoxide::cdp::browser_protocol::target::TargetId,
     ) -> PageStall {
         let _dialing = self.dialing.lock().await;
-        let Ok(link) = cdp_dial(port).await else {
-            return PageStall::Page;
-        };
-        let Ok(Ok(page)) =
-            tokio::time::timeout(CDP_STEP_TIMEOUT, link.browser.get_page(target)).await
-        else {
-            return PageStall::Page;
-        };
-        if !page_runs_script(&page).await {
-            return PageStall::Page;
+        match script_check::script_check(port, target.inner()).await {
+            script_check::ScriptCheck::Ran => {}
+            script_check::ScriptCheck::Held => return PageStall::Page,
+            script_check::ScriptCheck::Unfinished(why) => return PageStall::Unknown(why),
         }
+        let link = match cdp_dial(port).await {
+            Ok(link) => link,
+            Err(error) => {
+                return PageStall::Unknown(format!(
+                    "the page runs script, but a new connection to the browser failed ({error})"
+                ));
+            }
+        };
+        let reached = tokio::time::timeout(PAGE_READ_TIMEOUT, async {
+            // The link has the tab once it has attached to it.
+            let page = loop {
+                if let Ok(page) = link.browser.get_page(target.clone()).await {
+                    break page;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            page_runs_script(&page, PAGE_READ_TIMEOUT)
+                .await
+                .then_some(page)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(page) = reached else {
+            return PageStall::Unknown(format!(
+                "the page runs script, but a new connection to the browser did not reach it within {} seconds",
+                PAGE_READ_TIMEOUT.as_secs()
+            ));
+        };
         eprintln!(
             "cdp: the kept connection on port {port} stopped answering the tab while a new one runs its script; the new one replaces it"
         );
@@ -15320,11 +15827,10 @@ async fn isolated_context(
 }
 
 /// Whether a tab runs a one-line script the way browser_eval runs one, in a
-/// world of its own and in REPL mode with the promise awaited, within
-/// `CDP_STEP_TIMEOUT`.
-async fn page_runs_script(page: &chromiumoxide::Page) -> bool {
+/// world of its own and in REPL mode with the promise awaited, within `wait`.
+async fn page_runs_script(page: &chromiumoxide::Page, wait: Duration) -> bool {
     use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
-    tokio::time::timeout(CDP_STEP_TIMEOUT, async {
+    tokio::time::timeout(wait, async {
         let context = isolated_context(page, PAGE_EVAL_WORLD).await.ok()?;
         let probe = EvaluateParams::builder()
             .expression("1")
@@ -15345,13 +15851,17 @@ async fn page_runs_script(page: &chromiumoxide::Page) -> bool {
 
 /// Why a tab gave no answer within a call's budget.
 enum PageStall {
-    /// A new connection to the same tab runs script at once, so the kept
-    /// connection was the part that stalled. The new one has replaced it;
-    /// this is the tab on it.
+    /// A new connection to the same tab runs script, so the kept connection
+    /// was the part that stalled. The new one has replaced it; this is the
+    /// tab on it.
     Connection(chromiumoxide::Page),
-    /// A new connection gets no answer either: the page's own script thread
-    /// is busy or held, by a JavaScript dialog or a paused debugger for one.
+    /// A script sent on a new connection got no answer either, while the
+    /// browser itself answered there: the page's own script thread is busy
+    /// or held, by a JavaScript dialog or a paused debugger for one.
     Page,
+    /// The check did not come to an end, for this reason. It says nothing
+    /// about the page.
+    Unknown(String),
 }
 
 /// The committed entry of a tab, from the browser process: it answers while the
@@ -16914,12 +17424,33 @@ struct FrameFacts<'a> {
     bounds: (i32, i32, i32, i32),
     /// Process of the application that owns the frame, when the bus reports it.
     pid: Option<u32>,
+    /// The application's place on the accessibility bus, the same for all its frames.
+    app: usize,
+}
+
+impl FrameFacts<'_> {
+    /// Whether the window is one of the frame's process, as far as that is known.
+    fn may_own(&self, window: &WindowSnapshot) -> bool {
+        self.pid
+            .is_none_or(|pid| i64::from(window.pid) == i64::from(pid))
+    }
 }
 
 const FRAME_LINK_TITLE: &str = "unique_title_and_frame_size";
 const FRAME_LINK_PROCESS: &str = "process_and_frame_size";
+/// The frame is a menu, a list or a bubble that opened from the active window.
+const FRAME_LINK_POPUP: &str = "popup_of_active_window";
 /// Several windows carry the frame's caption and nothing tells which one it is.
 const FRAME_LINK_SHARED_CAPTION: &str = "caption_shared_by_windows";
+/// The frame has no window of its own, and this one's picture shows it.
+const FRAME_LINK_PICTURE: &str = "seen_in_window_picture";
+/// The frame has no window of its own, and its application's windows do not show it.
+const FRAME_LINK_UNSEEN: &str = "not_seen_in_window_pictures";
+/// The popup has no window of its own, and KWin gave no picture of the active window
+/// that would tell whether it is open.
+const FRAME_LINK_NO_PICTURE: &str = "window_picture_unavailable";
+/// The frame has no window of its own, and a window shows it or another one like it.
+const FRAME_LINK_RIVALS: &str = "prompts_look_alike";
 
 /// The KWin window of each frame, with how it was paired.
 ///
@@ -16966,9 +17497,7 @@ fn pair_frames_with_windows<'a>(
                     !window.popup
                         && !taken(window)
                         && find_ui_frame_aligned(window, frame.bounds)
-                        && frame
-                            .pid
-                            .is_none_or(|pid| i64::from(window.pid) == i64::from(pid))
+                        && frame.may_own(window)
                         && if captioned.is_empty() {
                             !claimed(window)
                         } else {
@@ -16996,6 +17525,58 @@ fn pair_frames_with_windows<'a>(
         };
         paired[index] = Some((window, FRAME_LINK_PROCESS));
     }
+}
+
+/// Where the elements of a frame are.
+struct FramePlace<'a> {
+    /// The window whose pixels they get, and the bounds of that window's own frame, from
+    /// which their bounds are measured.
+    window: Option<&'a WindowSnapshot>,
+    origin: drawn_frame::Bounds,
+    link: &'static str,
+    /// The windows that can cover them.
+    others: std::borrow::Cow<'a, [WindowSnapshot]>,
+    /// Why there is no picture, for `FRAME_LINK_NO_PICTURE`.
+    trouble: Option<String>,
+}
+
+/// KWin's own window of a popup with these bounds, which opened from `window`, whose own
+/// frame has the bounds `origin`. Chrome's menus and the lists of its pages have one. The
+/// bounds of a menu include its shadow, as KWin's buffer geometry does.
+fn popup_surface<'a>(
+    stack: &'a [StackedWindow],
+    window: &WindowSnapshot,
+    origin: drawn_frame::Bounds,
+    bounds: drawn_frame::Bounds,
+) -> Option<&'a StackedWindow> {
+    let expected = [
+        window.x + f64::from(bounds.0) - f64::from(origin.0),
+        window.y + f64::from(bounds.1) - f64::from(origin.1),
+        f64::from(bounds.2),
+        f64::from(bounds.3),
+    ];
+    let fits = |area: &[f64; 4]| {
+        area.iter()
+            .zip(expected)
+            .all(|(side, expected)| (side - expected).abs() <= 2.0)
+    };
+    own_surfaces(stack, &window.id)
+        .into_iter()
+        .find(|surface| fits(&surface.buffer) || fits(&surface.frame))
+}
+
+/// The windows of `windows` that lie above `surface` and so can cover a popup in it. The
+/// popup's own window does not cover it, though it lies above the window it opened from.
+fn windows_above(windows: &[WindowSnapshot], surface: &StackedWindow) -> Vec<WindowSnapshot> {
+    let level = windows
+        .iter()
+        .find(|window| window.id == surface.id)
+        .map(|window| window.stacking_order);
+    windows
+        .iter()
+        .filter(|window| level.is_some_and(|level| window.stacking_order > level))
+        .cloned()
+        .collect()
 }
 
 /// The windows whose caption is the frame's name.
@@ -17476,6 +18057,7 @@ const SESSION_LIFECYCLE_STATE_SESSION_EXPIRED: &str = "session_expired";
 const SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT: &str = "idle_timeout";
 const SESSION_LIFECYCLE_STATE_SESSION_DIED: &str = "session_dead";
 const SESSION_LIFECYCLE_REASON_SANDBOX_EXITED: &str = "sandbox_exited";
+const SESSION_LIFECYCLE_REASON_HOST_MEMORY: &str = "host_memory_exhausted";
 const SESSION_LIFECYCLE_STATE_START_FAILED: &str = "session_start_failed";
 const SESSION_LIFECYCLE_REASON_START_FAILED: &str = "start_failed";
 const SESSION_LIFECYCLE_STATE_START_ABANDONED: &str = "session_start_abandoned";
@@ -17544,7 +18126,7 @@ impl SessionLifecycleRecord {
                 SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT
             ) | (
                 SESSION_LIFECYCLE_STATE_SESSION_DIED,
-                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED
+                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED | SESSION_LIFECYCLE_REASON_HOST_MEMORY
             ) | (
                 SESSION_LIFECYCLE_STATE_START_FAILED,
                 SESSION_LIFECYCLE_REASON_START_FAILED
@@ -19988,6 +20570,7 @@ impl KwinMcp {
             "height": screen_h,
             "viewer": viewer,
             "browser_profile": browser_profile_label(host_browser_profile),
+            "home_overlays": overlay_plan.home_layout(&overlay_target),
             "chrome_profiles": chrome_profiles,
             "cookie_errors": cookie_errors,
             "host_access": host_access,
@@ -20119,7 +20702,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "viewer_open",
-        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. It opens a new viewer only when your last call to this session was a screenshot that succeeded and whose image you have received: call viewer_open in a later response than the screenshot, never in the same one. Otherwise it returns not_opened with the reason, and you can call it again. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
+        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. It opens a new viewer only when your last call to this session was a screenshot: look at the image, then pass the shot named in its result. Otherwise it returns not_opened with the reason, and you can call it again. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, starting if that takes over 6 s, or unavailable with the startup failure. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). Later results carry the viewer's state, also how and when it ended. Run the result's on_end command in the background: it returns the moment the viewer ends."
     )]
     async fn viewer_open(
         &self,
@@ -20181,32 +20764,36 @@ impl KwinMcp {
                 None
             };
             // A new frame socket replaces whatever served the previous one.
+            let shown = params.window_open != Some(false);
             if frames.is_none()
+                && shown
                 && let Some(viewer) = viewer.as_ref()
                 && viewer["state"] == "ready"
             {
                 let message = format!("viewer already open: {}", viewer_summary(viewer));
                 drop(guard);
-                return Ok(structured_result(
+                let failed = clipboard_for_viewer(&self.clipboards, params.clipboard).await;
+                let result = structured_result(
                     &peer,
                     message,
                     serde_json::json!({"status": "already_open", "viewer": viewer}),
-                )
-                .await);
+                );
+                return Ok(with_clipboard(result.await, failed));
             }
             let reuse = frames.is_none()
+                && shown
                 && viewer
                     .as_ref()
                     .is_some_and(|viewer| viewer["state"] == "starting");
             // A ticket comes from the server that already asked without one.
             if frames.is_none()
                 && !reuse
-                && let Some(reason) = params.refusal.or_else(|| self.screen_unseen())
+                && let Some(reason) = self.screen_unseen(params.shot.as_deref())
             {
                 drop(guard);
                 return Ok(viewer_not_opened(&peer, reason).await);
             }
-            if remote_window && frames.is_none() {
+            if remote_window && frames.is_none() && !reuse {
                 let viewer = serde_json::json!({
                     "state": "unavailable",
                     "reason": "no frame socket is open for this session; the server that started it opens one when its viewer_open is called",
@@ -20219,6 +20806,9 @@ impl KwinMcp {
                     serde_json::json!({"status": "unavailable", "viewer": viewer}),
                 )
                 .await);
+            }
+            if !running {
+                lock_plain(&self.screen).call("viewer_open");
             }
             let (existing, stale) = if running {
                 let child = sess.viewer_child.take();
@@ -20234,10 +20824,13 @@ impl KwinMcp {
                 stale,
             )
         };
+        let clipboard_failed = clipboard_for_viewer(&self.clipboards, params.clipboard).await;
         if let Some(stale) = stale {
-            tokio::task::spawn_blocking(move || terminate_child(stale, false, "stale viewer"))
-                .await
-                .map_err(|error| KwinError::Msg(format!("viewer cleanup task failed: {error}")))?;
+            tokio::task::spawn_blocking(move || {
+                end_viewer(stale, viewer_end::Plan::Replaced, "stale viewer")
+            })
+            .await
+            .map_err(|error| KwinError::Msg(format!("viewer cleanup task failed: {error}")))?;
         }
         let reused = existing.is_some();
         let input_log = self.input_log.as_ref().map(|log| log.path.clone());
@@ -20295,32 +20888,12 @@ impl KwinMcp {
         let mut child = sess.viewer_child.take();
         let unavailable = sess.viewer_unavailable.clone();
         drop(guard);
-        let mut viewer = match child.as_mut() {
+        let viewer = match child.as_mut() {
             Some(child) if unavailable.is_none() => wait_for_viewer(&host_xdg_dir, child).await,
             _ => viewer_report(&host_xdg_dir, None, unavailable.as_deref()),
         };
-        if viewer["state"] == "starting" {
-            let pipewire = std::fs::read_to_string(host_xdg_dir.join("viewer-pipewire.json"))
-                .unwrap_or_else(|_| "not connected".to_owned());
-            let reason = format!(
-                "viewer did not submit a frame within {} seconds; last PipeWire state: {}",
-                VIEWER_READY_WAIT.as_secs(),
-                pipewire.trim()
-            );
-            if let Some(stalled) = child.take() {
-                tokio::task::spawn_blocking(move || {
-                    terminate_child(stalled, false, "stalled viewer")
-                })
-                .await
-                .map_err(|error| KwinError::Msg(format!("viewer cleanup task failed: {error}")))?;
-            }
-            std::fs::write(
-                host_xdg_dir.join(VIEWER_STATUS_FILE),
-                serde_json::json!({"state":"failed","detail":reason}).to_string(),
-            )
-            .map_err(KwinError::from)?;
-            viewer = serde_json::json!({"state":"unavailable","reason":reason,"log":host_xdg_dir.join("viewer.log")});
-        }
+        // It has said why it failed and is leaving. No plan is made for its
+        // end, so whoever waits for it gets that reason.
         if viewer["state"] == "unavailable"
             && let Some(mut failed) = child.take()
             && matches!(failed.try_wait(), Ok(None))
@@ -20347,24 +20920,18 @@ impl KwinMcp {
             }
         }
         drop(guard);
-        let status = if viewer["state"] == "unavailable" {
-            "unavailable"
-        } else if reused {
-            "already_open"
-        } else {
-            "opened"
-        };
-        Ok(structured_result(
+        let status = opened_status(&viewer, reused);
+        let result = structured_result(
             &peer,
             format!("viewer {status}: {}", viewer_summary(&viewer)),
             serde_json::json!({"status": status, "viewer": viewer}),
-        )
-        .await)
+        );
+        Ok(with_clipboard(result.await, clipboard_failed))
     }
 
     #[rmcp::tool(
         name = "viewer_close",
-        description = "Close the host viewer window when the user asks, without stopping the isolated session. Completing a user-facing step does not require closing the viewer; the user may keep watching or close it directly. No-op if the viewer is already closed, also for a session that ended or whose owning server exited: the result then reports already_closed with that session_status. Call viewer_open again if the user needs to act or asks to watch later."
+        description = "Close the host viewer window when the user asks, without stopping the isolated session. Completing a user-facing step does not require closing the viewer; the user may keep watching or close it directly. After it, results no longer carry the viewer's state. No-op if the viewer is already closed, also for a session that ended or whose owning server exited: the result then reports already_closed with that session_status. Call viewer_open again if the user needs to act or asks to watch later."
     )]
     async fn viewer_close(
         &self,
@@ -20387,7 +20954,11 @@ impl KwinMcp {
         let host_xdg_dir = sess.host_xdg_dir.clone();
         drop(guard);
         let status = if let Some(child) = child {
-            terminate_child(child, false, "viewer");
+            end_viewer(
+                child,
+                viewer_end::Plan::End(viewer_end::Reason::ClosedByAgent),
+                "viewer",
+            );
             "closed"
         } else {
             "already_closed"
@@ -21493,9 +22064,64 @@ impl KwinMcp {
             .with_session(|s| Ok((s.cdp.clone(), s.cdp_forward_port)))
             .await
         else {
-            return PageStall::Page;
+            return PageStall::Unknown("the session has ended".to_owned());
         };
         cdp.replace_stalled(port, page.target_id().clone()).await
+    }
+
+    /// Where the elements of `popup`, an untitled frame with its bounds, are. It opened
+    /// from the active window `window`, whose own frame and its bounds are `own`. KWin
+    /// has a window for a menu and for the list of a page's field. What Chrome draws into
+    /// its window has none, and that window's picture shows whether it is open.
+    async fn place_popup<'a>(
+        &self,
+        bus: &zbus::Connection,
+        popup: (&atspi::ObjectRefOwned, drawn_frame::Bounds),
+        window: &'a WindowSnapshot,
+        own: (&atspi::ObjectRefOwned, drawn_frame::Bounds),
+        windows: &'a [WindowSnapshot],
+        errors: &mut Vec<String>,
+    ) -> Result<FramePlace<'a>, McpError> {
+        let conn = self.kwin_conn().await?;
+        let unique = self.kwin_unique_name().await?;
+        let runtime = self.host_xdg_dir().await?;
+        let others = match active_window_and_stack(&conn, &unique, &runtime).await {
+            Ok((_, stack)) => popup_surface(&stack, window, own.1, popup.1)
+                .map(|surface| windows_above(windows, surface)),
+            Err(error) => {
+                errors.push(format!("KWin's popups unavailable: {error}"));
+                None
+            }
+        };
+        if let Some(others) = others {
+            return Ok(FramePlace {
+                window: Some(window),
+                origin: own.1,
+                link: FRAME_LINK_POPUP,
+                others: std::borrow::Cow::Owned(others),
+                trouble: None,
+            });
+        }
+        let screenshots = KWinScreenShot2Proxy::builder(&conn)
+            .destination(unique)
+            .map_err(KwinError::from)?
+            .build()
+            .await
+            .map_err(KwinError::from)?;
+        let shown =
+            drawn_frame::shows_popup(bus, popup.0, popup.1, window, own, &screenshots).await;
+        let (window, origin, link, trouble) = match shown {
+            Ok(true) => (Some(window), own.1, FRAME_LINK_POPUP, None),
+            Ok(false) => (None, popup.1, FRAME_LINK_UNSEEN, None),
+            Err(reason) => (None, popup.1, FRAME_LINK_NO_PICTURE, Some(reason)),
+        };
+        Ok(FramePlace {
+            window,
+            origin,
+            link,
+            others: std::borrow::Cow::Borrowed(windows),
+            trouble,
+        })
     }
 
     /// The tab the active window shows, when that window's process is the
@@ -21989,35 +22615,64 @@ impl KwinMcp {
             }
             let facts: Vec<FrameFacts> = tops
                 .iter()
-                .map(|(_, _, pid, _, _, node)| FrameFacts {
+                .map(|(app, _, pid, _, _, node)| FrameFacts {
                     name: &node.name,
                     bounds: node.bounds,
                     pid: *pid,
+                    app: *app,
                 })
                 .collect();
             let paired = pair_frames_with_windows(&windows, &facts);
             // A Chrome menu or extension popup is an untitled frame of the same
-            // application with no KWin window of its own (#836). It reports screen
-            // coordinates like the frame of the active window it opened from.
+            // application (#836). It reports screen coordinates like the frame of the
+            // active window it opened from.
             let parents: Vec<_> = tops
                 .iter()
                 .map(|(app, ..)| {
-                    tops.iter().zip(&paired).find_map(|((other, .., node), pair)| {
+                    tops.iter().zip(&paired).find_map(|((other, _, _, object, _, node), pair)| {
                         pair.filter(|(window, _)| other == app && window.active && find_ui_frame_aligned(window, node.bounds))
-                            .map(|(window, _)| (window, node.bounds))
+                            .map(|(window, _)| (window, node.bounds, object))
                     })
                 })
                 .collect();
             let is_popup = |index: usize| paired[index].is_none() && tops[index].5.name.is_empty() && parents[index].is_some();
+            // A titled frame that is no window's is drawn into one, as Chrome's sign-in
+            // prompt is (#1110). Unlike a menu it stays when another window or another
+            // tab comes to the front, so it need not be the active window that shows it.
+            let mut drawn = Vec::new();
+            for (index, frame) in facts.iter().enumerate() {
+                if paired[index].is_some()
+                    || frame.name.is_empty()
+                    || !find_ui_captioned_windows(&windows, frame.name).is_empty()
+                {
+                    continue;
+                }
+                let hosts = drawn_frame::hosts(&windows, &facts, &paired, frame.app);
+                if hosts.is_empty() {
+                    continue;
+                }
+                let screenshots = KWinScreenShot2Proxy::builder(&conn)
+                    .destination(self.kwin_unique_name().await?).map_err(KwinError::from)?
+                    .build().await.map_err(KwinError::from)?;
+                let look = drawn_frame::DrawnFrame::look(
+                    &bus, &tops[index].3, frame, &hosts, &screenshots, &mut errors,
+                );
+                drawn.push((index, look.await));
+            }
+            let places = drawn_frame::places(&drawn, &address, &mut errors).await;
+            let is_drawn = |index: usize| drawn.iter().any(|(other, _)| *other == index);
             let mut order: Vec<usize> = (0..tops.len()).collect();
-            order.sort_by_key(|&index| !(is_popup(index) || paired[index].is_some_and(|(window, _)| window.active)));
+            order.sort_by_key(|&index| !(is_popup(index) || is_drawn(index) || paired[index].is_some_and(|(window, _)| window.active)));
             for index in order {
                 {
                     let (_, app_name, _, frame_obj, (bus_name, frame_path), frame_node) = &tops[index];
                     let popup = is_popup(index);
-                    let (associated, origin, link) = match parents[index] {
-                        Some((window, bounds)) if popup => (Some(window), bounds, "popup_of_active_window"),
-                        _ => (
+                    let place = places.iter().find(|(other, _)| *other == index).map(|(_, place)| place);
+                    let (window, origin, link) = match place {
+                        Some(drawn_frame::Place::Shown(window, bounds)) => (Some(*window), *bounds, FRAME_LINK_PICTURE),
+                        Some(drawn_frame::Place::Unseen) => (None, frame_node.bounds, FRAME_LINK_UNSEEN),
+                        Some(drawn_frame::Place::Rivals(_)) => (None, frame_node.bounds, FRAME_LINK_RIVALS),
+                        None => (
                             paired[index].map(|(window, _)| window),
                             frame_node.bounds,
                             match paired[index] {
@@ -22027,23 +22682,38 @@ impl KwinMcp {
                             },
                         ),
                     };
+                    let mut placed = FramePlace { window, origin, link, others: std::borrow::Cow::Borrowed(&windows), trouble: None };
+                    // A popup that has a match still has to be found on the screen.
+                    let mut unplaced = parents[index].filter(|_| popup);
                     let surface = serde_json::json!({"application":app_name,"frame_title":frame_node.name,
                         "frame_screen_bounds":frame_node.bounds,"bus":bus_name,"frame_path":frame_path});
                     // Popup nodes omit the Visible state; inside the shown popup frame,
-                    // they are on screen.
-                    let listed = |mut node: AtspiNode, path: String| {
+                    // they are on screen. In one that is not open they have it (#1122).
+                    let listed = |placed: &FramePlace, mut node: AtspiNode, path: String| {
                         let (x, y, w, h) = node.bounds;
                         let (fx, fy, fw, fh) = frame_node.bounds;
-                        if popup
+                        if popup && placed.link == FRAME_LINK_UNSEEN {
+                            node.states.retain(|state| state != "visible");
+                        } else if popup
                             && x + w / 2 >= fx && y + h / 2 >= fy
                             && x + w / 2 < fx + fw && y + h / 2 < fy + fh
                             && !node.states.iter().any(|state| state == "visible")
                         {
                             node.states.push("visible".to_owned());
                         }
-                        let mut matched = find_ui_native_match(&node, associated, &windows, origin);
-                        if link != FRAME_LINK_TITLE {
-                            matched["window_association"] = serde_json::json!(link);
+                        let mut matched = find_ui_native_match(&node, placed.window, &placed.others, placed.origin);
+                        if placed.link != FRAME_LINK_TITLE {
+                            matched["window_association"] = serde_json::json!(placed.link);
+                        }
+                        if let Some(reason) = &placed.trouble {
+                            matched["picture_error"] = serde_json::json!(reason);
+                        }
+                        // Which prompt it is: the buttons of two sites' prompts are named alike.
+                        if place.is_some() {
+                            matched["prompt"] = serde_json::json!(frame_node.name);
+                        }
+                        if let Some(drawn_frame::Place::Rivals(titles)) = place {
+                            matched["other_prompts"] = serde_json::json!(titles);
                         }
                         matched["surface"] = surface.clone();
                         matched["object_path"] = serde_json::json!(path);
@@ -22076,10 +22746,18 @@ impl KwinMcp {
                         let name = find_ui_search_text(&node.name);
                         let named = node.is_useful() && asked(&name);
                         let role_fits = find_ui_role_matches(params.role.as_deref(), &node.role);
-                        if node.is_useful()
+                        let matches = node.is_useful()
                             && role_fits
-                            && (earlier_name.is_some() || ui_names::query_matches(&asked, &node.name, &node.role))
+                            && (earlier_name.is_some() || ui_names::query_matches(&asked, &node.name, &node.role));
+                        let labels = label_search && named && folds_into_ancestor(&node.role);
+                        if (matches || labels)
+                            && let Some((window, origin, own)) = unplaced.take()
                         {
+                            placed = self.place_popup(
+                                &bus, (frame_obj, frame_node.bounds), window, (own, origin), &windows, &mut errors,
+                            ).await?;
+                        }
+                        if matches {
                             if let Some(ancestor) = matched_ancestor
                                 && folds_into_ancestor(&node.role)
                             {
@@ -22088,7 +22766,7 @@ impl KwinMcp {
                             } else {
                                 let current_name = node.name.clone();
                                 let link = node.role == "link";
-                                let mut matched = listed(node, acc.inner().path().to_string());
+                                let mut matched = listed(&placed, node, acc.inner().path().to_string());
                                 if !visible_only || matched["visible"] == true {
                                     if link
                                         && let Some(target) =
@@ -22105,13 +22783,13 @@ impl KwinMcp {
                                     owned_by = None;
                                 }
                             }
-                        } else if label_search && named && folds_into_ancestor(&node.role) {
+                        } else if labels {
                             if let Some((control, path, shown)) = owner.and_then(|owner| owners.get_mut(owner))
                                 && !*shown
                                 && find_ui_search_text(&control.name).contains(&name)
                             {
                                 *shown = true;
-                                let mut matched = listed(control.clone(), path.clone());
+                                let mut matched = listed(&placed, control.clone(), path.clone());
                                 matched["matched_label"] = serde_json::json!(node.name);
                                 if !visible_only || matched["visible"] == true {
                                     if control.role == "link"
@@ -22248,37 +22926,49 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "network_start",
-        description = "Start a Resource Timing interval in the active web tab. Optional reload keeps the browser cache enabled. This is a timing summary of the current document, without URL paths, query strings, cookies, headers or payloads. Use network_stop on the same tab."
+        description = "Record all network activity of the session's Chromium-family browser until network_stop: every tab, frame, worker and popup, with raw headers, cookies, complete request and response bodies, WebSocket frames and event streams. The recording changes no request and keeps the cache on. reload=true then reloads the active tab, so its document is recorded too. Needs CDP (launch_app reported cdp_port). The recording holds cookies and login tokens: it stays in a private directory on the session's machine, and closing the session or reloading the server discards it."
     )]
     async fn network_start(
         &self,
         peer: rmcp::Peer<rmcp::RoleServer>,
         Parameters(params): Parameters<network::NetworkStartParams>,
     ) -> Result<CallToolResult, McpError> {
+        let refuse =
+            |detail: String| McpError::invalid_params(format!("Cannot record: {detail}."), None);
         self.touch_activity().await;
         self.settle_input().await?;
-        let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
-        let mut interval = slot.timings.lock().await;
-        let page = self
-            .active_browser_page("Cannot start network timing")
+        let (cdp, port, workdir) = self
+            .with_session(|s| Ok((s.cdp.clone(), s.cdp_forward_port, s.host_xdg_dir.clone())))
             .await?;
-        if let Some(current) = interval.as_ref()
-            && !current.tab_closed(&slot).await
-        {
-            return Err(McpError::invalid_params(
-                "network timing already active",
-                None,
+        let mut recording = cdp.recording.lock().await;
+        if recording.is_some() {
+            return Err(refuse(
+                "a recording is active, end it with network_stop".to_owned(),
             ));
         }
-        *interval = Some(network::start(&page, params.reload).await?);
-        drop(interval);
-        let data = serde_json::json!({"recording": true, "reload": params.reload, "scope": network::SCOPE});
-        Ok(structured_result(&peer, network::SCOPE.to_owned(), data).await)
+        let tab = if params.reload {
+            Some(self.active_browser_page("Cannot record").await?)
+        } else {
+            None
+        };
+        let (link, _) = cdp.answering(port).await.map_err(|trouble| {
+            refuse(match trouble {
+                CdpTrouble::NoBrowser => "this session has no CDP connection to a browser. Start one with launch_app by its command name, without cdp=false".to_owned(),
+                CdpTrouble::Unresponsive(detail) => detail,
+            })
+        })?;
+        let tab = tab.as_ref().map(|page| page.target_id().inner().as_str());
+        let disk = session_disk_path(&workdir);
+        let started = network::Recording::start(link.browser.websocket_address(), &disk, tab);
+        *recording = Some(started.await.map_err(refuse)?);
+        drop(recording);
+        let data = serde_json::json!({"recording": true, "reloaded": params.reload});
+        Ok(structured_result(&peer, "recording the browser's network activity", data).await)
     }
 
     #[rmcp::tool(
         name = "network_stop",
-        description = "Save this tab's completed navigation and resource timing summaries to new capture.har and events.ndjson files in an absolute host directory. Both files are private. Returns coverage limits, counts and byte sizes. No headers, credentials, URL paths or message contents."
+        description = "End the recording of network_start and write capture.har (HAR 1.2 with every body) and events.ndjson (each protocol event with its target) into destination, both readable by their owner only. They hold cookies and login tokens. Returns the paths, bytes, entry_count, response_bodies_saved, the requests still pending, and missing: everything Chrome did not provide, by part and error, with the entry number and address (without its query) of each request. If the files cannot be written, the recording is kept: call again with another destination."
     )]
     async fn network_stop(
         &self,
@@ -22286,30 +22976,24 @@ impl KwinMcp {
         Parameters(params): Parameters<network::NetworkStopParams>,
     ) -> Result<CallToolResult, McpError> {
         self.touch_activity().await;
-        let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
-        let mut interval = slot.timings.lock().await;
-        let current = interval
-            .as_ref()
-            .ok_or_else(|| McpError::invalid_params("no network timing active", None))?;
-        let page = self
-            .active_browser_page("Cannot finish network timing")
-            .await?;
-        let data = network::finish(&page, current, params.destination).await?;
-        *interval = None;
-        drop(interval);
-        let message = format!(
-            "Saved {} timing entries to {} and {}. {}",
-            data["entry_count"],
-            data["har_path"],
-            data["events_path"],
-            network::SCOPE
-        );
-        Ok(structured_result(&peer, message, data).await)
+        let cdp = self.with_session(|s| Ok(s.cdp.clone())).await?;
+        let mut recording = cdp.recording.lock().await;
+        let current = recording
+            .as_mut()
+            .ok_or_else(|| McpError::invalid_params("No recording is active.", None))?;
+        let data = current
+            .stop(params.destination)
+            .await
+            .map_err(|error| McpError::invalid_params(error, None))?;
+        *recording = None;
+        drop(recording);
+        // A client may show only the text, so it names what is missing as well.
+        Ok(structured_result(&peer, data.to_string(), data).await)
     }
 
     #[rmcp::tool(
         name = "browser_read",
-        description = "Read the page in the active tab of the focused Chromium-family browser window through CDP, without a save dialog. format=text (default) is the text a reader sees, or the DOM's text when Chrome has rendered under a quarter of it (text_source=dom: a page still revealing its content); html is the outer HTML without the contents of scripts (ld+json metadata stays) and style sheets; links is one line per link: its text, a tab, its absolute href (as find_ui_elements reports it); for links, strip_query=true drops each href's ?query and #fragment and dedupe=true keeps one line per href. selector is a CSS selector: only the elements it matches are read (outermost matches, joined by newlines; matched counts them), else the whole document. One call returns at most max_chars characters (1 to 30000, the default; JavaScript string units) from offset; the result has url, title, offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same arguments. The page is read again on every call, so a page that changed in between shows as a different total_chars. Reads the top document only: an iframe's content, cookies, storage and the values typed into fields are never returned, and the value attribute of a password field is removed from html. Needs CDP (launch_app reported cdp_port; pass cdp=false there to go without): without it the error has reason cdp_unavailable and nothing is read. A connection that stopped answering, or that a server reload dropped, is made again on the same port; cdp_unresponsive means the browser answered on neither. Other reasons: not_a_browser, tab_not_found (the active window is a dialog or shows no page of the connected browser), internal_page (chrome:// and extension pages are not read), invalid_selector, invalid_option, no_match, page_unresponsive.",
+        description = "Read the page in the active tab of the focused Chromium-family browser window through CDP, without a save dialog. format=text (default) is the text a reader sees, or the DOM's text when Chrome has rendered under a quarter of it (text_source=dom: a page still revealing its content); html is the outer HTML without the contents of scripts (ld+json metadata stays) and style sheets; links is one line per link: its text, a tab, its absolute href (as find_ui_elements reports it); for links, strip_query=true drops each href's ?query and #fragment and dedupe=true keeps one line per href. selector is a CSS selector: only the elements it matches are read (outermost matches, joined by newlines; matched counts them), else the whole document. One call returns at most max_chars characters (1 to 30000, the default; JavaScript string units) from offset; the result has url, title, offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same arguments. The page is read again on every call, so a page that changed in between shows as a different total_chars. Reads the top document only: an iframe's content, cookies, storage and the values typed into fields are never returned, and the value attribute of a password field is removed from html. Needs CDP (launch_app reported cdp_port; pass cdp=false there to go without): without it the error has reason cdp_unavailable and nothing is read. A connection that stopped answering, or that a server reload dropped, is made again on the same port; cdp_unresponsive means the browser answered on neither in time, so call again. Other reasons: not_a_browser, tab_not_found (the active window is a dialog or shows no page of the connected browser), internal_page (chrome:// and extension pages are not read), invalid_selector, invalid_option, no_match, page_unresponsive.",
         annotations(read_only_hint = true)
     )]
     async fn browser_read(
@@ -22390,11 +23074,24 @@ impl KwinMcp {
                 PageStall::Connection(fresh) => {
                     tokio::time::timeout(PAGE_READ_TIMEOUT, read_in_isolated_world(&fresh, script))
                         .await
-                        .map_err(|_| unresponsive(", also on a new connection"))?
+                        .map_err(|_| {
+                            unresponsive(
+                                ", also on a new connection, on which it ran a one-line script: it is slow, not held",
+                            )
+                        })?
                 }
                 PageStall::Page => {
                     return Err(unresponsive(
-                        ", and a new connection to the same tab got no answer to a one-line script either: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger",
+                        ", and a new connection to the same tab got no answer to a one-line script either, while the browser itself answered there: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger",
+                    ));
+                }
+                PageStall::Unknown(why) => {
+                    return Err(refuse(
+                        "cdp_unresponsive",
+                        format!(
+                            "the page did not hand over its content within {} seconds, and whether the page or the connection to it is the cause is not known: {why}. Call browser_read again",
+                            PAGE_READ_TIMEOUT.as_secs()
+                        ),
                     ));
                 }
             },
@@ -22557,21 +23254,34 @@ impl KwinMcp {
             })?,
             // The expression is not run again: it may have run, with its effects.
             Err(_) => {
-                let replaced = matches!(self.page_stall(&page).await, PageStall::Connection(_));
                 let seconds = PAGE_READ_TIMEOUT.as_secs();
-                let detail = if replaced {
-                    format!(
-                        "the page gave no value within {seconds} seconds on the connection kwin-mcp kept to the browser, while a new connection to the same tab ran a one-line script at once. The new connection has replaced the kept one, so the next call reaches the page; whether this expression ran is unknown, so check its effect before calling browser_eval again"
-                    )
-                } else {
-                    format!(
-                        "the page gave no value within {seconds} seconds, and a new connection to the same tab got no answer to a one-line script either: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger"
-                    )
+                let (reason, replaced, detail) = match self.page_stall(&page).await {
+                    PageStall::Connection(_) => (
+                        "page_unresponsive",
+                        true,
+                        format!(
+                            "the page gave no value within {seconds} seconds on the connection kwin-mcp kept to the browser, while a new connection to the same tab ran a one-line script. The new connection has replaced the kept one, so the next call reaches the page; whether this expression ran is unknown, so check its effect before calling browser_eval again"
+                        ),
+                    ),
+                    PageStall::Page => (
+                        "page_unresponsive",
+                        false,
+                        format!(
+                            "the page gave no value within {seconds} seconds, and a new connection to the same tab got no answer to a one-line script either, while the browser itself answered there: the page's own script thread is busy or held, for example by a JavaScript dialog (a screenshot shows it) or a paused debugger"
+                        ),
+                    ),
+                    PageStall::Unknown(why) => (
+                        "cdp_unresponsive",
+                        false,
+                        format!(
+                            "the page gave no value within {seconds} seconds, and whether the page or the connection to it is the cause is not known: {why}. Whether this expression ran is unknown too, so check its effect before calling browser_eval again"
+                        ),
+                    ),
                 };
                 return Err(McpError::invalid_params(
-                    format!("Nothing was evaluated: {detail}."),
+                    format!("No value came back: {detail}."),
                     Some(serde_json::json!({
-                        "reason": "page_unresponsive",
+                        "reason": reason,
                         "connection_replaced": replaced,
                     })),
                 ));
@@ -22616,7 +23326,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "browser_navigate",
-        description = "Open a URL in the active tab of the focused Chromium-family browser window and verify where the tab landed. With CDP (launch_app reported cdp_port) the tab is navigated directly: no keys are sent, the clipboard is untouched, and the page gets keyboard focus. Some bot-protected sites answer such navigations with an error page and typed ones with the page. With method=address_bar, or without CDP, the address bar is focused through accessibility (ctrl+l as fallback, so a page that delays or consumes the shortcut cannot swallow the address), the URL is typed, or pasted when longer than 128 characters (the session clipboard is restored), inline completion is removed with Delete, and Return is pressed only after the bar's text equals the URL. Success means the tab reached the address or the page that address redirected to: title, url, method, and redirected=true with requested_url after a redirect; loading=true if the page still loads; script_ready=false (CDP) if the page does not run script yet; window_active=false if another window took focus meanwhile. Anything else is an error whose reason says what happened: download (the tab keeps its page), load_failed (Chrome's error page; the net error with CDP), not_navigated, pending, tab_changed (another tab was selected before the page could be read), searched, unverified, address_bar_unavailable, address_bar_not_focused, address_not_entered (Return was not pressed), url_too_long_for_address_bar. navigation_submitted tells whether the browser was asked to open the address. A URL without a scheme is opened as http:// (Chrome upgrades to https where the site answers there), so a bare host or IP is never searched for; a leading / is a file path. url is printable ASCII without spaces, at most 2097152 characters with CDP (Chrome's own limit) and 512000 without."
+        description = "Open a URL in the active tab of the focused Chromium-family browser window and verify where the tab landed. With CDP (launch_app reported cdp_port) the tab is navigated directly: no keys are sent, the clipboard is untouched, and the page gets keyboard focus. Some bot-protected sites answer such navigations with an error page and typed ones with the page. With method=address_bar, or without CDP, the address bar is focused through accessibility (ctrl+l as fallback, so a page that delays or consumes the shortcut cannot swallow the address), the URL is typed, or pasted when longer than 128 characters (the session clipboard is restored), inline completion is removed with Delete, and Return is pressed only after the bar's text equals the URL. Success means the tab reached the address or the page that address redirected to: title, url, method, and redirected=true with requested_url after a redirect; loading=true if the page still loads; script_ready=false (CDP) if the page does not run script yet, null if unknown; window_active=false if another window took focus meanwhile. Anything else is an error whose reason says what happened: download (the tab keeps its page), load_failed (Chrome's error page; the net error with CDP), not_navigated, pending, tab_changed (another tab was selected before the page could be read), searched, unverified, address_bar_unavailable, address_bar_not_focused, address_not_entered (Return was not pressed), url_too_long_for_address_bar. navigation_submitted tells whether the browser was asked to open the address. A URL without a scheme is opened as http:// (Chrome upgrades to https where the site answers there), so a bare host or IP is never searched for; a leading / is a file path. url is printable ASCII without spaces, at most 2097152 characters with CDP (Chrome's own limit) and 512000 without."
     )]
     async fn browser_navigate(
         &self,
@@ -22826,16 +23536,29 @@ impl KwinMcp {
                 let script_ready = BROWSER_OWN_PAGES
                     .iter()
                     .any(|scheme| landed.starts_with(scheme))
-                    || page_runs_script(&page).await
-                    || matches!(self.page_stall(&page).await, PageStall::Connection(_));
+                    || page_runs_script(&page, CDP_STEP_TIMEOUT).await;
+                let stall = if script_ready {
+                    None
+                } else {
+                    Some(self.page_stall(&page).await)
+                };
                 let (title, window_active) = window_caption(&conn, &unique, &runtime, &active.id)
                     .await
                     .unwrap_or((entry_title, true));
                 let (mut text, mut data) =
                     navigation_result("cdp", &title, &target, &landed, !loaded, window_active);
-                if !script_ready {
-                    data["script_ready"] = serde_json::json!(false);
-                    text.push_str(". The page does not run script yet, on kwin-mcp's connection or on a new one: its script thread is busy or held (a JavaScript dialog shows in a screenshot), so browser_eval and browser_read wait for it");
+                match stall {
+                    None | Some(PageStall::Connection(_)) => {}
+                    Some(PageStall::Page) => {
+                        data["script_ready"] = serde_json::json!(false);
+                        text.push_str(". The page does not run script yet, on kwin-mcp's connection or on a new one: its script thread is busy or held (a JavaScript dialog shows in a screenshot), so browser_eval and browser_read wait for it");
+                    }
+                    Some(PageStall::Unknown(why)) => {
+                        data["script_ready"] = serde_json::Value::Null;
+                        text.push_str(&format!(
+                            ". Whether the page runs script yet is not known: {why}"
+                        ));
+                    }
                 }
                 return Ok(structured_result(&peer, text, data).await);
             }
@@ -22881,30 +23604,47 @@ impl KwinMcp {
             window_id: &active.id,
             browser_title: None,
         };
-        // Asked for also when the bar already reports focus: the report can be
-        // stale, and asking again changes nothing in a bar that has it.
-        ui.focus_address().await;
-        let mut focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await;
-        if !focused {
-            navigation_key(&sess.eis, "ctrl+l", pace).await?;
-            focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT).await;
-        }
-        if !focused {
-            return Err(navigation_error(
+        let mut clipboard_kept = true;
+        let mut attempts = 0;
+        let entered = loop {
+            attempts += 1;
+            // Asked for also when the bar already reports focus: the report can be
+            // stale, and asking again changes nothing in a bar that has it.
+            ui.focus_address().await;
+            let mut focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await;
+            if !focused {
+                navigation_key(&sess.eis, "ctrl+l", pace).await?;
+                focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT).await;
+            }
+            if !focused {
+                if attempts > 1 {
+                    break Err(ui.address_text().await);
+                }
+                return Err(navigation_error(
                 "address_bar_not_focused",
                 "The address bar did not take keyboard focus, neither when asked through accessibility nor with ctrl+l (a dialog may hold the window, or the page may consume the shortcut). The address was not typed. Click the address bar and call browser_navigate again: it continues from a focused address bar.".to_owned(),
                 false,
                 true,
                 requested,
             ));
-        }
-        check_typing_window(&typing_window)
-            .await
-            .map_err(|error| refuse(error.reason(), error.to_string()))?;
-        navigation_key(&sess.eis, "ctrl+a", pace).await?;
-        let mut clipboard_kept = true;
-        let entered = if typed {
-            type_with_profile(&sess.eis, &target, &keys, pace, None, &typing_window)
+            }
+            check_typing_window(&typing_window).await.map_err(|error| {
+                if attempts == 1 {
+                    return refuse(error.reason(), error.to_string());
+                }
+                navigation_error(
+                    error.reason(),
+                    format!(
+                        "{error}, before {shown_target} was entered a second time. Some of it may be in the address bar. Return was not pressed, and the tab keeps its page."
+                    ),
+                    false,
+                    false,
+                    requested.clone(),
+                )
+            })?;
+            navigation_key(&sess.eis, "ctrl+a", pace).await?;
+            let entered = if typed {
+                type_with_profile(&sess.eis, &target, &keys, pace, None, &typing_window)
                 .await
                 .map_err(|mut error| {
                     error.message = format!(
@@ -22917,44 +23657,55 @@ impl KwinMcp {
                     }
                     error
                 })?;
-            // The address bar completes the typed text inline; the completion is
-            // selected, so Delete removes it and leaves what was typed.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            navigation_key(&sess.eis, "Delete", pace).await?;
-            address_entered(&ui, &target, ADDRESS_TEXT_WAIT).await
-        } else {
-            let socket = sess.host_xdg_dir.join("wayland-0");
-            let (store, text) = (self.clipboards.clone(), target.clone());
-            let loan = tokio::task::spawn_blocking(move || {
-                store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
-                    .lend(&socket, &text)
-            })
-            .await
-            .map_err(|error| KwinError::Msg(format!("clipboard task failed: {error}")))?
-            .map_err(KwinError::from)?;
-            let pasted = navigation_key(&sess.eis, KEYBOARD_PASTE_SHORTCUT, pace).await;
-            // Chrome reads the selection after the shortcut; it is the agent's again
-            // only once the address bar shows the address.
-            let entered = match &pasted {
-                Ok(()) => address_entered(&ui, &target, ADDRESS_PASTE_WAIT).await,
-                Err(_) => Err(None),
+                // The address bar completes the typed text inline; the completion is
+                // selected, so Delete removes it and leaves what was typed.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                navigation_key(&sess.eis, "Delete", pace).await?;
+                address_entered(&ui, &target, ADDRESS_TEXT_WAIT).await
+            } else {
+                let socket = sess.host_xdg_dir.join("wayland-0");
+                let (store, text) = (self.clipboards.clone(), target.clone());
+                let loan = tokio::task::spawn_blocking(move || {
+                    store
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
+                        .lend(&socket, &text)
+                })
+                .await
+                .map_err(|error| KwinError::Msg(format!("clipboard task failed: {error}")))?
+                .map_err(KwinError::from)?;
+                let pasted = navigation_key(&sess.eis, KEYBOARD_PASTE_SHORTCUT, pace).await;
+                // Chrome reads the selection after the shortcut; it is the agent's again
+                // only once the address bar shows the address.
+                let entered = match &pasted {
+                    Ok(()) => address_entered(&ui, &target, ADDRESS_PASTE_WAIT).await,
+                    Err(_) => Err(None),
+                };
+                let store = self.clipboards.clone();
+                clipboard_kept &= tokio::task::spawn_blocking(move || {
+                    store
+                        .lock()
+                        .is_ok_and(|mut store| store.take_back(loan).is_ok())
+                })
+                .await
+                .unwrap_or(false);
+                pasted?;
+                entered
             };
-            let store = self.clipboards.clone();
-            clipboard_kept = tokio::task::spawn_blocking(move || {
-                store
-                    .lock()
-                    .is_ok_and(|mut store| store.take_back(loan).is_ok())
-            })
-            .await
-            .unwrap_or(false);
-            pasted?;
-            entered
+            // The browser can open a bubble of its own at any moment, and that takes the
+            // keyboard: the keys after it do not arrive here, and Return would press its
+            // button. So Return needs the whole address and the keyboard (#1085).
+            if entered.is_ok() && address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await {
+                break Ok(());
+            }
+            if attempts == ADDRESS_ATTEMPTS {
+                break Err(ui.address_text().await);
+            }
         };
         if let Err(held_text) = entered {
             // Put the page's own address back, if the keys can still reach the bar.
-            if ui.address_focused().await {
+            let has_keyboard = ui.address_focused().await;
+            if has_keyboard {
                 let _ = navigation_key(&sess.eis, "Escape", pace).await;
                 let _ = navigation_key(&sess.eis, "Escape", pace).await;
             }
@@ -22962,12 +23713,18 @@ impl KwinMcp {
                 Some(text) => format!("held {:?}", browser_address::shown_url(&text)),
                 None => "could not be read".to_owned(),
             };
+            let way = if typed { "typed" } else { "pasted" };
             return Err(navigation_error(
                 "address_not_entered",
-                format!(
-                    "The address bar {held_text} instead of {shown_target} after the address was {}, so Return was not pressed and the tab keeps its page. Some of the text may have reached the page; take a screenshot before retrying.",
-                    if typed { "typed" } else { "pasted" }
-                ),
+                if has_keyboard {
+                    format!(
+                        "The address bar {held_text} instead of {shown_target} after the address was {way}, so Return was not pressed and the tab keeps its page. Some of the text may have reached the page; take a screenshot before retrying."
+                    )
+                } else {
+                    format!(
+                        "Something else in the window took the keyboard while {shown_target} was {way} into the address bar, which {held_text}. Return was not pressed, and the tab keeps its page. Take a screenshot, close what has the keyboard, such as a bubble of the browser, and retry."
+                    )
+                },
                 false,
                 false,
                 requested,
@@ -23277,7 +24034,7 @@ impl KwinMcp {
                 .map(|element| {
                     let mut seen =
                         serde_json::json!({"role": element["role"], "name": element["name"]});
-                    for key in ["visible", "window_id"] {
+                    for key in ["visible", "window_id", "prompt"] {
                         if !element[key].is_null() {
                             seen[key] = element[key].clone();
                         }
@@ -23298,7 +24055,10 @@ impl KwinMcp {
                 ));
             }
         };
-        let clicked = serde_json::json!({"role": element["role"], "name": element["name"]});
+        let mut clicked = serde_json::json!({"role": element["role"], "name": element["name"]});
+        if element["prompt"].is_string() {
+            clicked["prompt"] = element["prompt"].clone();
+        }
         let clickable = candidates.len();
         let disabled = element["enabled"] == false;
         self.mouse_click(
@@ -24004,12 +24764,15 @@ impl KwinMcp {
         stage("field read before");
         let mut shortcut_submitted = false;
         let mut submission_complete = false;
+        let mut pressed = std::time::Instant::now();
         let sent: anyhow::Result<()> = async {
             let mut sent = SentInput::new(&sess.eis);
             for modifier in &mods {
                 sent.key(*modifier, true, None)?;
             }
             tokio::time::sleep(pace.hold()?).await;
+            // A program that reads every new clipboard has done so by now.
+            pressed = std::time::Instant::now();
             sent.key(main, true, None)?;
             shortcut_submitted = true;
             tokio::time::sleep(pace.key_hold()?).await;
@@ -24040,19 +24803,25 @@ impl KwinMcp {
             ));
         }
         stage("shortcut");
-        let mut delivery = finish_prepared_paste(preparation).await;
+        let mut delivery = finish_prepared_paste(preparation, || {
+            self.clipboards
+                .lock()
+                .is_ok_and(|store| store.read_since(&sess.host_xdg_dir.join("wayland-0"), pressed))
+        })
+        .await;
         stage("confirmation");
-        let dialog = match &active {
-            Some(target) if verify && delivery.status != "verified" => {
+        let dialog = match (&active, paste_dialog_wait(&delivery)) {
+            (Some(target), Some(wait)) if verify => {
                 paste_dialog(
                     &sess.kwin_conn,
                     &sess.kwin_unique_name,
                     &sess.host_xdg_dir,
                     &target.id,
+                    wait,
                 )
                 .await
             }
-            Some(_) | None => None,
+            (Some(_) | None, _) => None,
         };
         if let Some(dialog) = &dialog {
             paste_dialog_delivery(&mut delivery, dialog);
@@ -24173,17 +24942,26 @@ impl KwinMcp {
                         .await?;
                     let store = self.clipboards.clone();
                     let snapshot = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                        store
+                        let mut store = store
                             .lock()
-                            .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
-                            .entry(&socket, "session")?
-                            .clipboard
-                            .read_text()
+                            .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?;
+                        let served_here = store.serves(&socket)?;
+                        let text = store.entry(&socket, "session")?.clipboard.read_text()?;
+                        Ok((text, served_here))
                     })
                     .await;
                     Some(match snapshot {
-                        Ok(Ok(snapshot)) => {
-                            prepare_paste_text(snapshot, &address, geometry.text_window()).await
+                        Ok(Ok((snapshot, served_here))) => {
+                            let prepared =
+                                prepare_paste_text(snapshot, &address, geometry.text_window())
+                                    .await;
+                            // Nobody tells this server when another program's
+                            // clipboard is read.
+                            if !served_here && matches!(prepared, PreparedPaste::Terminal { .. }) {
+                                terminal_unobserved()
+                            } else {
+                                prepared
+                            }
                         }
                         _ => PreparedPaste::Unavailable {
                             method: "paste_text_unavailable",
@@ -24211,6 +24989,7 @@ impl KwinMcp {
             tokio::time::sleep(pace.hold().map_err(KwinError::from)?).await;
         }
         let k = main;
+        let pressed = std::time::Instant::now();
         sent.key(k, true, None).map_err(KwinError::from)?;
         tokio::time::sleep(pace.key_hold().map_err(KwinError::from)?).await;
         sent.key(k, false, None).map_err(KwinError::from)?;
@@ -24251,10 +25030,16 @@ impl KwinMcp {
         }
         let paste_delivery = match paste_preparation {
             Some(preparation) => {
-                let mut delivery = finish_prepared_paste(preparation).await;
-                if delivery.status != "verified"
+                let mut delivery = finish_prepared_paste(preparation, || {
+                    self.clipboards
+                        .lock()
+                        .is_ok_and(|store| store.read_since(&xdg.join("wayland-0"), pressed))
+                })
+                .await;
+                if let Some(wait) = paste_dialog_wait(&delivery)
                     && let Ok(target) = &active
-                    && let Some(dialog) = paste_dialog(&conn, &kwin_unique, &xdg, &target.id).await
+                    && let Some(dialog) =
+                        paste_dialog(&conn, &kwin_unique, &xdg, &target.id, wait).await
                 {
                     paste_dialog_delivery(&mut delivery, &dialog);
                 }
@@ -25508,7 +26293,7 @@ impl KwinMcp {
     }
 }
 
-const CLI_USAGE: &str = "Usage: kwin-mcp [OPTIONS]\n       kwin-mcp --listen ADDRESS[:PORT] [OPTIONS]\n       kwin-mcp --describe [OPTIONS]\n       kwin-mcp --stats [SECONDS]";
+const CLI_USAGE: &str = "Usage: kwin-mcp [OPTIONS]\n       kwin-mcp --listen ADDRESS[:PORT] [OPTIONS]\n       kwin-mcp --describe [OPTIONS]\n       kwin-mcp --stats [SECONDS]\n       kwin-mcp --viewer-end SERVER_PID SESSION_ID";
 
 // A short reader such as head can finish before a CLI report does. Only
 // suppress that case on CLI stdout. MCP transport errors remain observable.
@@ -25528,6 +26313,8 @@ Options:\n\
   -h, --help             Print this help and exit\n\
   -V, --version          Print package version, build number, and Git commit\n\
   --describe             Print MCP initialization and tool schemas as JSON, then exit\n\
+  --viewer-end PID ID    Wait until the viewer that server PID shows for session ID ends,\n\
+                         then print how, when and what was on the screen\n\
   --width N              Default session width in pixels (default: {VIRTUAL_SCREEN_WIDTH})\n\
   --height N             Default session height in pixels (default: {VIRTUAL_SCREEN_HEIGHT})\n\
   --no-override          Prevent session_start from overriding display dimensions\n\
@@ -25542,7 +26329,8 @@ Options:\n\
   --listen ADDRESS[:PORT]  Serve other machines' kwin-mcp servers over WebSocket instead of\n\
                          stdio (default port: {}); peers must present the shared secret in\n\
                          ~/.config/kwin-mcp/remote-secret (mode 0600). A peer's sessions\n\
-                         stop when its connection drops. A network such as 192.168.1.0/24\n\
+                         stop when it ends, and 10 minutes after its connection\n\
+                         was lost. A network such as 192.168.1.0/24\n\
                          in place of ADDRESS means the address this machine has in it\n\
   --link-mbps N          With --listen: speed in Mb/s of the link to remote viewers, in\n\
                          place of the routing interface's own (loopback: unlimited). Frames\n\
@@ -25552,6 +26340,9 @@ Options:\n\
   --memory-high GIB      Session memory pressure threshold (default: {}; 0 disables)\n\
   --memory-max GIB       Session memory limit (default: {}; must be positive)\n\
   --memory-swap-max GIB  Session swap limit (default: {}; 0 disables)\n\
+  --idle-reclaim SECONDS  Take RAM from desktops without a tool call for SECONDS while the\n\
+                         host is short of it, by paging them out and freezing them, and\n\
+                         page out those idle ten times as long (default: {}; 0 disables)\n\
   --stats [SECONDS]      Print recent session_start statistics (default: {DEFAULT_STATS_SECONDS}s)\n\n\
 With no mode flag, serve MCP requests on stdin/stdout. Display dimensions must\n\
 be {MIN_SCREEN_DIM}..={MAX_SCREEN_DIM}; --memory-high must not exceed --memory-max.",
@@ -25559,6 +26350,7 @@ be {MIN_SCREEN_DIM}..={MAX_SCREEN_DIM}; --memory-high must not exceed --memory-m
         DEFAULT_MEMORY_HIGH / GIB_BYTES,
         DEFAULT_MEMORY_MAX / GIB_BYTES,
         DEFAULT_MEMORY_SWAP_MAX / GIB_BYTES,
+        memory_pressure::DEFAULT_IDLE_SECONDS,
     ))
 }
 
@@ -25584,6 +26376,7 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
         memory_high: Some(DEFAULT_MEMORY_HIGH),
         memory_max: DEFAULT_MEMORY_MAX,
         memory_swap_max: DEFAULT_MEMORY_SWAP_MAX,
+        idle_reclaim: Some(Duration::from_secs(memory_pressure::DEFAULT_IDLE_SECONDS)),
         viewer_frameless: false,
     };
     while let Some(arg) = args.next() {
@@ -25628,6 +26421,18 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
             "--memory-max" => cfg.memory_max = parse_memory_arg(&mut args, "--memory-max")?,
             "--memory-swap-max" => {
                 cfg.memory_swap_max = parse_memory_arg(&mut args, "--memory-swap-max")?
+            }
+            "--idle-reclaim" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--idle-reclaim requires seconds".to_owned())?;
+                cfg.idle_reclaim = match value
+                    .parse::<u64>()
+                    .map_err(|error| format!("--idle-reclaim '{value}': {error}"))?
+                {
+                    0 => None,
+                    seconds => Some(Duration::from_secs(seconds)),
+                };
             }
             other => {
                 return Err(format!(
@@ -25924,6 +26729,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_session_start_stats(seconds)?;
             return Ok(());
         }
+        Some(VIEWER_END_FLAG) => {
+            let server = argv.next().and_then(|pid| pid.parse::<u32>().ok());
+            let (Some(server), Some(session), None) = (server, argv.next(), argv.next()) else {
+                return Err(format!("{VIEWER_END_FLAG} takes SERVER_PID SESSION_ID").into());
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let end = runtime
+                .block_on(viewer_end_of(server, &session))
+                .map_err(|error| error.message.to_string())?;
+            cli_line(format_args!("{}", end.line()))?;
+            return Ok(());
+        }
         Some("--fuse-helper") => {
             let socket = argv
                 .next()
@@ -26178,6 +26997,11 @@ const PASTE_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum PreparedPaste {
     Ready(Box<input_bridge::TextReceipt>),
+    /// A terminal, with the dialogs its application had open before.
+    Terminal {
+        application: input_bridge::TerminalApplication,
+        dialogs: usize,
+    },
     NotRequested,
     Unavailable {
         method: &'static str,
@@ -26232,13 +27056,21 @@ async fn prepare_paste_text(
         Ok(receipt) => PreparedPaste::Ready(Box::new(receipt)),
         // A terminal takes the paste but shows it only on screen, so say that
         // instead of calling the target unobservable.
-        Err(error) if error.is::<input_bridge::TerminalFocus>() => PreparedPaste::Unavailable {
-            method: "terminal",
-            warning: PASTE_TERMINAL_WARNING,
-        },
-        Err(_) => PreparedPaste::Unavailable {
-            method: "paste_target_unobservable",
-            warning: "The native paste shortcut was submitted, but the focused editable value could not be observed.",
+        Err(error) => match error.downcast::<input_bridge::TerminalFocus>() {
+            Ok(input_bridge::TerminalFocus(Some(application))) => {
+                match tokio::time::timeout(PASTE_DIALOG_WAIT, application.dialogs()).await {
+                    Ok(Ok(dialogs)) => PreparedPaste::Terminal {
+                        application,
+                        dialogs,
+                    },
+                    Ok(Err(_)) | Err(_) => terminal_unobserved(),
+                }
+            }
+            Ok(input_bridge::TerminalFocus(None)) => terminal_unobserved(),
+            Err(_) => PreparedPaste::Unavailable {
+                method: "paste_target_unobservable",
+                warning: "The native paste shortcut was submitted, but the focused editable value could not be observed.",
+            },
         },
     }
 }
@@ -26298,8 +27130,51 @@ fn refuses_browser_typing(error: &anyhow::Error) -> bool {
 /// What a paste into a terminal reports: its text shows on screen only.
 const PASTE_TERMINAL_WARNING: &str = "KWin acknowledged the paste shortcut, but the focused terminal's text cannot be read through AT-SPI, so the paste was not verified. Take a screenshot to see the pasted text before pressing Return; pasting again can repeat the command.";
 
+/// A terminal whose application does not tell its windows, or a paste of a
+/// clipboard that another program serves.
+fn terminal_unobserved() -> PreparedPaste {
+    PreparedPaste::Unavailable {
+        method: "terminal_unobserved",
+        warning: PASTE_TERMINAL_WARNING,
+    }
+}
+
+/// What the caller is told after `terminal_paste_outcome`.
+const PASTE_TAKEN_WARNING: &str = "The terminal took the clipboard and opened no dialog. What it did with the text shows on screen only: take a screenshot to see it before pressing Return; pasting again can repeat the command.";
+const PASTE_NOT_TAKEN_WARNING: &str = "KWin acknowledged the paste shortcut, but no application asked for the clipboard, so nothing was pasted so far. Take a screenshot to see what has the keyboard focus before pasting again.";
+const PASTE_UNANSWERED_WARNING: &str = "The terminal took the clipboard but has not answered since, so it is not known whether it inserted the text or opens a dialog. Take a screenshot before sending any key.";
+const PASTE_DIALOG_HIDDEN_WARNING: &str = "The terminal answered the paste with a dialog that KWin does not show yet. Nothing is pasted until that dialog is answered, and further keys go to it: take a screenshot and answer it before continuing.";
+/// Ends the wait for a terminal that does not answer.
+const TERMINAL_PASTE_WAIT: Duration = Duration::from_secs(10);
+const TERMINAL_PASTE_POLL: Duration = Duration::from_millis(5);
+
+/// What a terminal did with a paste after its shortcut was sent. It asks
+/// for the clipboard when it handles the shortcut, and in the same step takes the
+/// text or opens a dialog. A question it is asked after that is answered when the
+/// step is done, so the answer decides and not the time (#1111). `taken` tells
+/// whether it has asked, and `before` how many dialogs were open already.
+async fn terminal_paste_outcome(
+    application: &input_bridge::TerminalApplication,
+    before: usize,
+    taken: impl Fn() -> bool,
+) -> (&'static str, &'static str) {
+    let deadline = tokio::time::Instant::now() + TERMINAL_PASTE_WAIT;
+    while !taken() {
+        if tokio::time::Instant::now() >= deadline {
+            return ("paste_not_taken", PASTE_NOT_TAKEN_WARNING);
+        }
+        tokio::time::sleep(TERMINAL_PASTE_POLL).await;
+    }
+    match tokio::time::timeout_at(deadline, application.dialogs()).await {
+        Ok(Ok(dialogs)) if dialogs > before => ("paste_dialog", PASTE_DIALOG_HIDDEN_WARNING),
+        Ok(Ok(_)) => ("terminal", PASTE_TAKEN_WARNING),
+        Ok(Err(_)) | Err(_) => ("terminal_unanswered", PASTE_UNANSWERED_WARNING),
+    }
+}
+
 /// How long a paste that could not be verified waits for the application to
-/// answer it with a dialog instead of inserting the text.
+/// answer it with a dialog instead of inserting the text. A terminal that tells
+/// its windows is not guessed at like this (`terminal_paste_outcome`).
 const PASTE_DIALOG_WAIT: Duration = Duration::from_millis(400);
 const PASTE_DIALOG_POLL: Duration = Duration::from_millis(50);
 
@@ -26311,8 +27186,9 @@ async fn paste_dialog(
     kwin_unique: &str,
     runtime: &Path,
     target: &str,
+    wait: Duration,
 ) -> Option<WindowSnapshot> {
-    let deadline = tokio::time::Instant::now() + PASTE_DIALOG_WAIT;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Ok(windows) = window_snapshots(conn, kwin_unique, runtime).await {
             for window in windows {
@@ -26340,8 +27216,31 @@ fn paste_dialog_delivery(delivery: &mut input_bridge::TextDelivery, dialog: &Win
     ));
 }
 
-async fn finish_prepared_paste(preparation: PreparedPaste) -> input_bridge::TextDelivery {
+/// How long to look for the dialog of a paste that was delivered like this.
+fn paste_dialog_wait(delivery: &input_bridge::TextDelivery) -> Option<Duration> {
+    match (delivery.status, delivery.method) {
+        // The terminal has said that there is none, or nothing reached it.
+        ("verified", _) | (_, "terminal" | "paste_not_taken") => None,
+        // It has said that there is one: KWin shows it with its first picture.
+        (_, "paste_dialog") => Some(TERMINAL_PASTE_WAIT),
+        _ => Some(PASTE_DIALOG_WAIT),
+    }
+}
+
+/// `taken` tells whether an application has asked for the clipboard since the
+/// shortcut.
+async fn finish_prepared_paste(
+    preparation: PreparedPaste,
+    taken: impl Fn() -> bool,
+) -> input_bridge::TextDelivery {
     match preparation {
+        PreparedPaste::Terminal {
+            application,
+            dialogs,
+        } => {
+            let (method, warning) = terminal_paste_outcome(&application, dialogs, taken).await;
+            unverified_paste_delivery(method, warning)
+        }
         PreparedPaste::Ready(receipt) => {
             match tokio::time::timeout(PASTE_VERIFICATION_TIMEOUT, receipt.confirm()).await {
                 Ok(delivery) => delivery,
@@ -26366,6 +27265,80 @@ fn ordered_tool(name: &str) -> bool {
     input_tool(name) || matches!(name, "clipboard_write" | "clipboard_read" | "launch_app")
 }
 
+/// The call on a server's control socket that returns when a viewer ends, and
+/// the command line that makes it.
+const VIEWER_END_CALL: &str = "viewer_end";
+const VIEWER_END_FLAG: &str = "--viewer-end";
+/// The viewer's state in structured results. Their fields are sorted, and this
+/// one comes first, where a client that cuts a long result still shows it.
+const VIEWER_FIELD: &str = "_viewer";
+/// The argument of a screenshot that a server takes for itself, also from a
+/// session on another machine: no agent looks at it.
+const OWN_PICTURE: &str = "own_picture";
+/// How long the screen a viewer left behind may take, before its end is told
+/// without it.
+const SCREEN_AT_END_WAIT: Duration = Duration::from_secs(3);
+/// How long after its viewer lost the connection a session may take to end.
+const SESSION_END_WAIT: Duration = Duration::from_secs(2);
+
+/// This server's program file, also after a newer one took its place.
+fn own_program() -> PathBuf {
+    let program = std::env::var_os("KWIN_MCP_BINARY")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("kwin-mcp"));
+    match program
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+    {
+        Some(path) => PathBuf::from(path),
+        None => program,
+    }
+}
+
+/// Waits until the viewer that kwin-mcp process `server` watches for `session`
+/// has ended.
+async fn viewer_end_of(server: u32, session: &str) -> Result<viewer_end::End, McpError> {
+    let unreadable = || McpError::internal_error("the server's answer could not be read", None);
+    loop {
+        let request = serde_json::from_value(serde_json::json!({
+            "name": VIEWER_END_CALL, "arguments": {"session_id": session},
+        }))
+        .map_err(|_| unreadable())?;
+        let error = match forward_session_call(server, request).await {
+            Ok(Some(answer)) => {
+                return answer
+                    .structured_content
+                    .and_then(|mut data| serde_json::from_value(data["end"].take()).ok())
+                    .ok_or_else(unreadable);
+            }
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        let reason = error
+            .as_ref()
+            .and_then(|error| error.data.as_ref())
+            .and_then(|data| data["reason"].as_str());
+        if !kwin_mcp_server_running(server) || reason == Some("server_shutting_down") {
+            return Ok(viewer_end::End::now(
+                viewer_end::Reason::SessionEnded,
+                Some(format!("kwin-mcp process {server} exited")),
+            ));
+        }
+        match error {
+            // The server re-executed itself. Its new image is asked again.
+            Some(_) if reason == Some("session_owner_connection_failed") => {}
+            Some(error) => return Err(error),
+            None => {
+                return Err(McpError::internal_error(
+                    format!("kwin-mcp process {server} does not answer on its control socket"),
+                    None,
+                ));
+            }
+        }
+    }
+}
+
 /// Whether a call can change what the session's screen shows.
 fn changes_screen(name: &str) -> bool {
     input_tool(name)
@@ -26375,29 +27348,144 @@ fn changes_screen(name: &str) -> bool {
         )
 }
 
-/// The calls that change a session's screen, from every client of the session,
-/// and the last screenshot that shows their result.
-#[derive(Default)]
-struct ScreenChanges {
-    started: u64,
-    finished: u64,
-    /// `started` when the last successful screenshot began, if nothing ran then.
-    seen: Option<u64>,
+/// What a session's screen went through since the last screenshot of it, from
+/// every client of the session.
+struct Screen {
+    /// Calls begun, but no screenshot.
+    calls: u64,
+    /// Those of them that can change the screen and still run.
+    changing: usize,
+    /// The screenshot after which nothing happened, or why there is none.
+    seen: Result<Shot, String>,
 }
 
-/// Counts one such call as running until it is dropped.
-struct ScreenChange(Arc<std::sync::Mutex<ScreenChanges>>);
+/// A screenshot whose result carries `word`. Only who has received that result
+/// can pass it to viewer_open (#1106).
+struct Shot {
+    word: String,
+    begun: std::time::SystemTime,
+}
+
+/// The moment a screenshot began.
+struct Look {
+    calls: u64,
+    changing: bool,
+    begun: std::time::SystemTime,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            calls: 0,
+            changing: 0,
+            seen: Err(
+                "No screenshot of this session has been taken since this server started."
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+impl Screen {
+    fn call(&mut self, name: &str) {
+        self.calls += 1;
+        self.seen = Err(format!(
+            "The last call to this session was {name}, not a screenshot."
+        ));
+    }
+
+    fn look(&self) -> Look {
+        Look {
+            calls: self.calls,
+            changing: self.changing > 0,
+            begun: std::time::SystemTime::now(),
+        }
+    }
+
+    /// The screenshot begun at `look` has ended. Returns the word for its
+    /// result when it shows the screen as it is now.
+    fn shot(&mut self, look: &Look, succeeded: bool) -> Option<String> {
+        if look.calls != self.calls {
+            return None;
+        }
+        self.seen = if !succeeded {
+            Err("The last screenshot of this session failed.".to_owned())
+        } else if look.changing {
+            Err(
+                "A call that can change the screen still ran when the last screenshot was taken."
+                    .to_owned(),
+            )
+        } else {
+            Ok(Shot {
+                // Letters alone, which no client can take for a number.
+                word: (0..5)
+                    .map(|_| char::from(b'a' + rand::random::<u8>() % 26))
+                    .collect(),
+                begun: look.begun,
+            })
+        };
+        self.seen.as_ref().ok().map(|shot| shot.word.clone())
+    }
+
+    /// Why nobody has looked at the screen as it is now, if so. `word` is what
+    /// viewer_open passed. `user_input` is when the user last did something in
+    /// a viewer; closing the window changes nothing on the session's screen.
+    fn unseen(
+        &self,
+        word: Option<&str>,
+        user_input: Option<std::time::SystemTime>,
+    ) -> Option<String> {
+        let shot = match &self.seen {
+            Ok(shot) => shot,
+            Err(why) => return Some(why.clone()),
+        };
+        let why = if user_input.is_some_and(|input| input >= shot.begun) {
+            "The user used the viewer after the last screenshot was taken."
+        } else if word.is_none() {
+            "viewer_open was called without shot, the word in the result of the last screenshot."
+        } else if word != Some(shot.word.as_str()) {
+            "shot is not the word in the result of the last screenshot of this session."
+        } else {
+            return None;
+        };
+        Some(why.to_owned())
+    }
+}
+
+/// Counts a call that can change the screen as running until it is dropped.
+struct ScreenChange(Arc<std::sync::Mutex<Screen>>);
 
 impl ScreenChange {
-    fn begin(screen: &Arc<std::sync::Mutex<ScreenChanges>>) -> Self {
-        lock_plain(screen).started += 1;
+    fn begin(screen: &Arc<std::sync::Mutex<Screen>>) -> Self {
+        lock_plain(screen).changing += 1;
         Self(Arc::clone(screen))
     }
 }
 
 impl Drop for ScreenChange {
     fn drop(&mut self) {
-        lock_plain(&self.0).finished += 1;
+        lock_plain(&self.0).changing -= 1;
+    }
+}
+
+/// Puts the word of a screenshot into each part of its result that a client
+/// may show: the text, the metadata as text, and the structured metadata.
+fn name_shot(result: &mut CallToolResult, word: &str) {
+    if let Some(serde_json::Value::Object(data)) = result.structured_content.as_mut() {
+        data.insert("shot".to_owned(), word.into());
+    }
+    let mut named = false;
+    for content in &mut result.content {
+        let rmcp::model::RawContent::Text(raw) = &mut content.raw else {
+            continue;
+        };
+        if let Ok(serde_json::Value::Object(mut data)) = serde_json::from_str(&raw.text) {
+            data.insert("shot".to_owned(), word.into());
+            raw.text = serde_json::Value::Object(data).to_string();
+        } else if !named {
+            raw.text.push_str(&format!("; shot={word}"));
+            named = true;
+        }
     }
 }
 
@@ -26406,82 +27494,6 @@ fn lock_plain<T>(state: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// A viewer_open received sooner than this after a screenshot's result was
-/// sent was written before the image arrived. Clients that hold a call until
-/// the one before it returned send it 2 to 3 ms later, and the first call of
-/// the next response takes about a second (#1063).
-const SCREENSHOT_LOOK_TIME: Duration = Duration::from_secs(1);
-
-/// One tool call as the transport saw it.
-#[derive(Clone)]
-struct ToolCall {
-    name: String,
-    received: std::time::Instant,
-    /// When its result was sent, and whether it succeeded.
-    answered: Option<(std::time::Instant, bool)>,
-}
-
-/// The last tool call the client sent to each session. Both times are taken
-/// where messages arrive and leave, so time spent queued hides no overlap.
-#[derive(Default)]
-struct LastCalls {
-    sessions: std::collections::HashMap<String, ToolCall>,
-    /// Calls without a result yet, with their session.
-    running: std::collections::HashMap<rmcp::model::RequestId, (String, ToolCall)>,
-}
-
-impl LastCalls {
-    /// Why a viewer_open received at `now` may not open a new viewer.
-    fn refusal(&self, session: &str, now: std::time::Instant) -> Option<String> {
-        let Some(last) = self.sessions.get(session) else {
-            return Some(
-                "No screenshot of this session has been taken since this server started."
-                    .to_owned(),
-            );
-        };
-        if last.name != "screenshot" {
-            return Some(format!(
-                "The last call to this session was {}, not a screenshot.",
-                last.name
-            ));
-        }
-        match last.answered {
-            Some((_, false)) => Some("The last screenshot of this session failed.".to_owned()),
-            Some((sent, true)) if now.saturating_duration_since(sent) >= SCREENSHOT_LOOK_TIME => None,
-            _ => Some("viewer_open was sent in parallel with the last screenshot, before its image could be looked at.".to_owned()),
-        }
-    }
-
-    fn received(&mut self, request: rmcp::model::RequestId, session: String, name: &str) {
-        let call = ToolCall {
-            name: name.to_owned(),
-            received: std::time::Instant::now(),
-            answered: None,
-        };
-        // A viewer_open becomes the last call only once it was not refused.
-        if name != "viewer_open" {
-            self.sessions.insert(session.clone(), call.clone());
-        }
-        self.running.insert(request, (session, call));
-    }
-
-    /// The result of `request` was sent; `refused` is a viewer_open that
-    /// opened nothing because of the calls before it.
-    fn answered(&mut self, request: &rmcp::model::RequestId, succeeded: bool, refused: bool) {
-        let Some((session, mut call)) = self.running.remove(request) else {
-            return;
-        };
-        let newer = self
-            .sessions
-            .get(&session)
-            .is_some_and(|last| last.received > call.received);
-        if !refused && !newer {
-            call.answered = Some((std::time::Instant::now(), succeeded));
-            self.sessions.insert(session, call);
-        }
-    }
 }
 
 const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other agents' sessions. Use IDs from your own session_start calls, or explicitly attach to a specific existing session authorized by the user with session_attach. Attachment transfers no lifecycle ownership.";
@@ -26691,7 +27703,9 @@ impl SessionControlSocket {
                         let Some(call) = router.control_calls.enter() else {
                             continue;
                         };
-                        let router = router.clone();
+                        let call = Arc::new(std::sync::Mutex::new(Some(call)));
+                        let mut router = router.clone();
+                        router.control_call = Arc::downgrade(&call);
                         connections.spawn(async move {
                             let _call = call;
                             match router.serve(stream).await {
@@ -27352,6 +28366,16 @@ async fn viewer_closed_with_session(
     .await
 }
 
+/// A running desktop as [`SessionRouter::relieve_host`] sees it.
+struct MemoryDesktop {
+    id: String,
+    service: KwinMcp,
+    directory: PathBuf,
+    idle: Duration,
+    /// RAM and swap, in bytes.
+    held: u64,
+}
+
 #[derive(Clone)]
 struct SessionRouter {
     attached: Arc<tokio::sync::RwLock<std::collections::BTreeMap<String, AttachedSession>>>,
@@ -27377,8 +28401,15 @@ struct SessionRouter {
     implicit_start: Arc<tokio::sync::Mutex<()>>,
     /// Calls other local servers forwarded here that are still running.
     control_calls: Arc<ControlCalls>,
+    /// On the router of one control connection: its count in `control_calls`.
+    control_call: std::sync::Weak<std::sync::Mutex<Option<ControlCall>>>,
+    /// The viewers this server's clients opened, and how they ended.
+    viewers: Arc<viewer_end::Viewers>,
     /// Graphics cards a KWin of this server could not use, for later sessions.
     unusable_cards: graphics_cards::Unusable,
+    /// For a connection to a `--listen` server: whether the caller ends with it,
+    /// as it said with [`remote::GOODBYE`].
+    goodbye: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// The least time left of a start's budget that is worth a second attempt.
@@ -27429,6 +28460,56 @@ impl RemoteHost {
     }
 }
 
+/// Tells a listener whether this server ends with its connection to it
+/// ([`remote::GOODBYE`]).
+async fn say_goodbye(listener: &rmcp::Peer<rmcp::RoleClient>, ends: bool) {
+    let goodbye = rmcp::model::CustomNotification::new(
+        remote::GOODBYE,
+        Some(serde_json::json!({"ends": ends})),
+    );
+    let goodbye = rmcp::model::ClientNotification::CustomNotification(goodbye);
+    // A broken network does not hold it up: the socket takes it all the same.
+    if tokio::time::timeout(GOODBYE_WAIT, listener.send_notification(goodbye))
+        .await
+        .is_err()
+    {
+        eprintln!("remote: a listener could not be told whether this server ends");
+    }
+}
+
+const GOODBYE_WAIT: Duration = Duration::from_secs(5);
+/// How often a caller tries to come back to a listener, and how long a call for
+/// a session there waits for that.
+const REMOTE_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+const REMOTE_RECONNECT_WAIT: Duration = Duration::from_secs(20);
+
+/// A lost connection that one loop opens again ([`RemoteSessions::reconnect`]).
+#[derive(Clone, Copy)]
+struct Loss {
+    /// Since when there is none. A listener counts the time it keeps the sessions
+    /// from its latest connection, also from one that failed right after it.
+    since: std::time::Instant,
+    /// Which loss it is: the loop of an earlier one has nothing to do with it.
+    number: u64,
+}
+
+/// What a call for a session on another machine finds.
+enum Carrier {
+    Open(rmcp::Peer<rmcp::RoleClient>),
+    /// The connection was lost this long ago and is not back yet.
+    Reconnecting(Duration),
+    /// The session has ended.
+    Lost,
+}
+
+fn tool_request(
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<rmcp::model::CallToolRequestParams, McpError> {
+    serde_json::from_value(serde_json::json!({"name": name, "arguments": arguments}))
+        .map_err(|error| McpError::internal_error(error.to_string(), None))
+}
+
 /// The session_list record of a session whose connection to `host` ended.
 fn connection_lost_record(id: &str, host: &str) -> serde_json::Value {
     serde_json::json!({"session_id": id, "host": host, "status": "connection_lost"})
@@ -27444,19 +28525,35 @@ fn connection_ended(error: &rmcp::service::ServiceError) -> bool {
     )
 }
 
-/// Sessions on other machines. A listener stops a peer's sessions when the
-/// peer's connection ends, so each host's connection lives as long as this
-/// server's client does and is closed with it. A re-execution keeps the
-/// connections (see [`RemoteSessions::hold`]); nothing else does.
+/// Sessions on other machines. Each host's connection lives as long as this
+/// server's client does and is closed with it, which ends the sessions there. A
+/// re-execution keeps the connections (see [`RemoteSessions::hold`]). One that is
+/// lost is opened again, and the listener keeps the sessions for that (#1082).
 #[derive(Default)]
 struct RemoteSessions {
     /// One connection per listener, keyed by `name:port`.
     hosts: tokio::sync::Mutex<std::collections::BTreeMap<String, RemoteHost>>,
     /// session_id → the listener that owns it.
     sessions: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-    /// Sessions whose connection ended. Their listener stopped them, and a new
-    /// connection to the same host does not know them.
+    /// Sessions that ended with their connection: their listener no longer has
+    /// them, or it could not be reached in time.
     lost: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// `name:port` → this server's token there, which gives it its sessions back.
+    callers: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// `name:port` → its lost connection, which is being opened again. Entries
+    /// come and go under the lock on `hosts`: a host is in one of the two.
+    reconnecting: std::sync::Mutex<std::collections::BTreeMap<String, Loss>>,
+    /// Listeners that were asked for a session on a connection that was lost
+    /// before the answer: one may be there that nobody has the ID of.
+    unanswered: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Held per host while it is dialed, so that a host has one connection and a
+    /// host that does not answer holds up no other.
+    dialing: std::sync::Mutex<std::collections::BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// This server ends with its connections: a listener is told so as soon as
+    /// it is reached.
+    leaving: std::sync::atomic::AtomicBool,
+    /// This server is ending: a connection that closes now is not opened again.
+    closing: std::sync::atomic::AtomicBool,
     /// session_id → the port on this machine's loopback that carries CDP
     /// connections to the session's CDP port on its machine (#961).
     cdp_forwards: std::sync::Mutex<std::collections::BTreeMap<String, CdpForward>>,
@@ -27492,9 +28589,15 @@ struct RemoteRestore {
     /// session_id → the process of its open viewer window.
     #[serde(default)]
     viewers: std::collections::BTreeMap<String, u32>,
-    /// Sessions whose connection had ended.
+    /// Sessions that had ended with their connection.
     #[serde(default)]
     lost: std::collections::BTreeSet<String>,
+    /// `name:port` → this server's token there.
+    #[serde(default)]
+    callers: std::collections::BTreeMap<String, String>,
+    /// Listeners that may have a session nobody has the ID of.
+    #[serde(default)]
+    unanswered: std::collections::BTreeSet<String>,
     /// session_id → the CDP forward to keep, on the same local port.
     #[serde(default)]
     cdp_forwards: std::collections::BTreeMap<String, CdpForwardRestore>,
@@ -27527,21 +28630,34 @@ impl Drop for CdpForward {
 /// Everything about the sessions on other machines stands still while this
 /// lives: no request to a listener is under way or can start, and the kept
 /// control sockets move no bytes. An exec ends that by replacing the process;
-/// dropping this (the exec failed) lets everything run again.
+/// dropping this (there was no exec) lets everything run again.
 struct RemoteHold<'a> {
+    remote: Arc<RemoteSessions>,
     wires: Vec<remote::Handover>,
+    /// The listeners were told that this server ends with its connections.
+    leaving: bool,
     /// The descriptors the next image inherits, named in the reload state.
     /// They are closed on exec until the exec itself (see `reexecute`).
     _sockets: Vec<std::os::fd::OwnedFd>,
-    _calls: tokio::sync::RwLockWriteGuard<'a, ()>,
-    _hosts: tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteHost>>,
-    _viewers: tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteViewer>>,
+    /// None when a request did not return in time.
+    _still: Option<RemoteStandstill<'a>>,
 }
+
+/// The locks on `viewers`, `hosts` and `calls`.
+type RemoteStandstill<'a> = (
+    tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteViewer>>,
+    tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteHost>>,
+    tokio::sync::RwLockWriteGuard<'a, ()>,
+);
 
 impl Drop for RemoteHold<'_> {
     fn drop(&mut self) {
         for wire in &self.wires {
             wire.release();
+        }
+        if self.leaving {
+            let remote = Arc::clone(&self.remote);
+            tokio::spawn(async move { remote.stay().await });
         }
     }
 }
@@ -27573,7 +28689,7 @@ impl RemoteViewer {
 
     /// Closes the window, which closes its frame socket and so ends the
     /// capture on the session's machine.
-    async fn close(&mut self) -> bool {
+    async fn close(&mut self, plan: viewer_end::Plan) -> bool {
         if let Some(reconnects) = self.reconnects.take() {
             reconnects.abort();
         }
@@ -27581,14 +28697,14 @@ impl RemoteViewer {
         let Some(child) = self.child.take() else {
             return false;
         };
-        let _ = tokio::task::spawn_blocking(move || terminate_child(child, false, "remote viewer"))
-            .await;
+        let _ = tokio::task::spawn_blocking(move || end_viewer(child, plan, "remote viewer")).await;
         true
     }
 
     /// Closes the window and removes its directory; the session is gone.
     async fn discard(mut self) {
-        self.close().await;
+        self.close(viewer_end::Plan::End(viewer_end::Reason::SessionEnded))
+            .await;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -27671,7 +28787,52 @@ impl RemoteSessions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Whether session `id` ran on a connection that has ended.
+    fn callers(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+        self.callers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn reconnecting(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Loss>> {
+        self.reconnecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// How long the connection to `host` has been lost.
+    fn lost_for(&self, host: &str) -> Duration {
+        let loss = self.reconnecting().get(host).copied();
+        loss.map(|loss| loss.since.elapsed()).unwrap_or_default()
+    }
+    /// Held while `host` is dialed.
+    fn dial_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.dialing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(host.to_owned())
+            .or_default()
+            .clone()
+    }
+    /// The sessions on `host` that have not ended.
+    fn held(&self, host: &str) -> Vec<String> {
+        let lost = self.lost().clone();
+        self.sessions()
+            .iter()
+            .filter(|(id, owner)| *owner == host && !lost.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    /// Marks sessions as ended with their connection.
+    fn lose(&self, ids: Vec<String>) {
+        for id in &ids {
+            self.cdp_forwards().remove(id);
+        }
+        self.lost().extend(ids);
+    }
+    /// Whether session `id` ended with its connection.
     fn is_lost(&self, id: &str) -> bool {
         self.lost().contains(id)
     }
@@ -27752,44 +28913,163 @@ impl RemoteSessions {
             .filter(|link| link.open())
             .map(|link| link.service.peer().clone())
     }
-    /// Removes the connection to `host` once it has ended: connection
-    /// `serial`, or with none given whichever is not open (or none at all, as
-    /// after a re-execution that could not keep it). Its listener stopped the
-    /// sessions it carried, which are lost from then on; the next request to
-    /// `host` dials it again.
-    fn retire(
-        &self,
-        hosts: &mut std::collections::BTreeMap<String, RemoteHost>,
+    /// What carries session `id` of `host` now. While a lost connection is being
+    /// opened again, this waits for it for a while.
+    async fn carrier(&self, id: &str, host: &str) -> Carrier {
+        let deadline = tokio::time::Instant::now() + REMOTE_RECONNECT_WAIT;
+        loop {
+            if self.is_lost(id) {
+                return Carrier::Lost;
+            }
+            if let Some(peer) = self.connected(host).await {
+                return Carrier::Open(peer);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Carrier::Reconnecting(self.lost_for(host));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    /// Opens the lost connection to `host` again and takes up the sessions there,
+    /// for as long as a listener keeps them. `serial` was the connection. One
+    /// loop does that for a loss, and it ends with the loss, whoever opened the
+    /// connection.
+    async fn reconnect(
+        self: &Arc<Self>,
         host: &str,
         serial: Option<u64>,
+        client: Option<rmcp::model::ClientInfo>,
     ) {
-        let keep = match hosts.get(host) {
-            Some(link) => serial.map_or(link.open(), |serial| link.serial != serial),
-            // Connection `serial` was retired already, with its sessions.
-            None => serial.is_some(),
+        use std::collections::btree_map::Entry;
+        use std::sync::atomic::Ordering;
+        let number = self.serial();
+        let held = {
+            let mut hosts = self.hosts.lock().await;
+            if hosts
+                .get(host)
+                .is_some_and(|link| Some(link.serial) != serial)
+            {
+                return;
+            }
+            hosts.remove(host);
+            let held = self.held(host).len();
+            if self.closing.load(Ordering::Relaxed)
+                || (held == 0 && !self.unanswered().contains(host))
+            {
+                return;
+            }
+            match self.reconnecting().entry(host.to_owned()) {
+                Entry::Occupied(_) => return,
+                Entry::Vacant(entry) => {
+                    let since = std::time::Instant::now();
+                    entry.insert(Loss { since, number });
+                }
+            }
+            held
         };
-        if keep {
-            return;
+        eprintln!(
+            "remote: the connection to {host} was lost; opening it again for its {held} sessions"
+        );
+        while let Err(error) = self.connect(host, client.clone()).await {
+            if self.closing.load(Ordering::Relaxed) || self.loss_ended(host, number, &error).await {
+                return;
+            }
+            tokio::time::sleep(remote_reconnect_interval()).await;
         }
-        hosts.remove(host);
-        let mut lost = self.lost();
-        let carried: Vec<String> = self
-            .sessions()
-            .iter()
-            .filter(|(id, owner)| *owner == host && !lost.contains(*id))
-            .map(|(id, _)| id.clone())
+    }
+    /// Whether loss `number` of `host` is over: the connection is open again, or
+    /// was in between, or `error` was the last try the listener's time allows, and
+    /// the sessions are given up here.
+    async fn loss_ended(&self, host: &str, number: u64, error: &McpError) -> bool {
+        // Nobody is half way through opening the connection meanwhile.
+        let dialing = self.dial_lock(host);
+        let _dialing = dialing.lock().await;
+        let _hosts = self.hosts.lock().await;
+        let loss = self.reconnecting().get(host).copied();
+        let Some(loss) = loss.filter(|loss| loss.number == number) else {
+            return true;
+        };
+        if loss.since.elapsed() < remote_keep() {
+            return false;
+        }
+        let held = self.held(host);
+        eprintln!(
+            "remote: {host} could not be reached in time; its {} sessions are given up: {}",
+            held.len(),
+            error.message
+        );
+        self.lose(held);
+        self.unanswered().remove(host);
+        self.reconnecting().remove(host);
+        true
+    }
+    /// After a session_start on connection `serial` was lost before its answer:
+    /// has the connection opened again, on which such a session is stopped.
+    fn clear_unanswered(
+        self: &Arc<Self>,
+        host: &str,
+        serial: u64,
+        client: Option<rmcp::model::ClientInfo>,
+    ) {
+        let (remote, host) = (Arc::clone(self), host.to_owned());
+        tokio::spawn(async move { remote.reconnect(&host, Some(serial), client).await });
+    }
+    /// Has a connection opened again when it is lost.
+    fn watch(
+        self: &Arc<Self>,
+        host: &str,
+        serial: u64,
+        wire: remote::Handover,
+        client: Option<rmcp::model::ClientInfo>,
+    ) {
+        let (remote, host) = (Arc::clone(self), host.to_owned());
+        tokio::spawn(async move {
+            wire.closed().await;
+            remote.reconnect(&host, Some(serial), client).await;
+        });
+    }
+    /// Compares this server's sessions on `host` with those the listener has
+    /// after a new connection. One it no longer has ended. One not held here is
+    /// from a start whose answer was lost with the connection, or was given up
+    /// already, and is stopped.
+    async fn take_up(
+        self: &Arc<Self>,
+        host: &str,
+        listener: &rmcp::Peer<rmcp::RoleClient>,
+    ) -> Result<(), McpError> {
+        let list = tool_request("session_list", serde_json::json!({}))?;
+        let listed = self.call(listener, host, list).await?;
+        let there: std::collections::BTreeSet<String> = listed
+            .structured_content
+            .as_ref()
+            .and_then(|data| data["sessions"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|record| record["session_id"].as_str().map(str::to_owned))
             .collect();
-        if !carried.is_empty() {
+        let ended: Vec<String> = self
+            .held(host)
+            .into_iter()
+            .filter(|id| !there.contains(id))
+            .collect();
+        if !ended.is_empty() {
             eprintln!(
-                "remote: the connection to {host} has ended; its {} sessions there stopped with it",
-                carried.len()
+                "remote: {host} no longer has {} of this server's sessions",
+                ended.len()
             );
+            self.lose(ended);
         }
-        let mut forwards = self.cdp_forwards();
-        for id in &carried {
-            forwards.remove(id);
+        self.unanswered().remove(host);
+        let held = self.held(host);
+        for id in there.into_iter().filter(|id| !held.contains(id)) {
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}))?;
+            let (remote, listener, host) = (Arc::clone(self), listener.clone(), host.to_owned());
+            tokio::spawn(async move {
+                eprintln!("remote: stopping {id} on {host}, which this server does not hold");
+                let _ = remote.call(&listener, &host, stop).await;
+            });
         }
-        lost.extend(carried);
+        Ok(())
     }
     /// A request to a listener. A re-execution waits for it to return.
     async fn call(
@@ -27889,19 +29169,19 @@ impl RemoteSessions {
         }
     }
     /// The connection to `host`, opened now unless one is open. The listener
-    /// sees `client`, so it shapes results for the client that reads them.
-    /// A connection that has ended is dialed again; the serial tells which
-    /// connection the peer belongs to.
+    /// sees `client`, so it shapes results for the client that reads them. The
+    /// serial tells which connection the peer belongs to.
     async fn connect(
-        &self,
+        self: &Arc<Self>,
         host: &str,
         client: Option<rmcp::model::ClientInfo>,
     ) -> Result<(rmcp::Peer<rmcp::RoleClient>, u64), McpError> {
-        let mut hosts = self.hosts.lock().await;
-        if let Some(link) = hosts.get(host).filter(|link| link.open()) {
+        use std::sync::atomic::Ordering;
+        let dialing = self.dial_lock(host);
+        let _dialing = dialing.lock().await;
+        if let Some(link) = self.hosts.lock().await.get(host).filter(|link| link.open()) {
             return Ok((link.service.peer().clone(), link.serial));
         }
-        self.retire(&mut hosts, host, None);
         let unreachable = |error: String| {
             remote_error(
                 "remote_host_unreachable",
@@ -27912,18 +29192,45 @@ impl RemoteSessions {
             )
         };
         let secret = remote::read_secret().map_err(unreachable)?;
-        let (transport, wire) = remote::connect(host, &secret).await.map_err(unreachable)?;
-        let service = rmcp::service::serve_client(client.unwrap_or_default(), transport)
+        let token = self
+            .callers()
+            .entry(host.to_owned())
+            .or_insert_with(remote::new_ticket)
+            .clone();
+        let (transport, wire) = remote::connect(host, &secret, &token)
+            .await
+            .map_err(unreachable)?;
+        // From now on the listener counts from the end of this connection.
+        if let Some(loss) = self.reconnecting().get_mut(host) {
+            loss.since = std::time::Instant::now();
+        }
+        let service = rmcp::service::serve_client(client.clone().unwrap_or_default(), transport)
             .await
             .map_err(|error| unreachable(format!("MCP handshake failed: {error}")))?;
         let peer = service.peer().clone();
+        self.take_up(host, &peer)
+            .await
+            .map_err(|error| unreachable(error.message.to_string()))?;
         let serial = self.serial();
         let link = RemoteHost {
             service,
-            wire,
+            wire: wire.clone(),
             serial,
         };
+        let mut hosts = self.hosts.lock().await;
+        // Not before it is entered: one that breaks off until then was lost, and
+        // `stay` takes the goodbye back on those that are entered.
+        if self.leaving.load(Ordering::Relaxed) {
+            say_goodbye(&peer, true).await;
+        }
+        // `close` has emptied the map and does not see this connection.
+        if self.closing.load(Ordering::Relaxed) {
+            return Err(unreachable("this server is ending".to_owned()));
+        }
         hosts.insert(host.to_owned(), link);
+        self.reconnecting().remove(host);
+        drop(hosts);
+        self.watch(host, serial, wire, client);
         Ok((peer, serial))
     }
     fn serial(&self) -> u64 {
@@ -27933,75 +29240,121 @@ impl RemoteSessions {
     /// After a request on connection `serial` to `host` found it ended.
     async fn retire_connection(&self, host: &str, serial: u64) {
         let mut hosts = self.hosts.lock().await;
-        self.retire(&mut hosts, host, Some(serial));
+        if hosts.get(host).is_some_and(|link| link.serial == serial) {
+            hosts.remove(host);
+        }
+    }
+    /// Whether a listener has anything of this server's.
+    fn in_use(&self) -> bool {
+        !self.sessions().is_empty() || !self.unanswered().is_empty()
+    }
+    /// Dials the listeners whose connection is lost once more, for the goodbye,
+    /// and waits for them so long. A dial that takes longer goes on.
+    async fn reach_lost(self: &Arc<Self>, wait: Duration) {
+        let lost: Vec<String> = self.reconnecting().keys().cloned().collect();
+        let dials = lost.into_iter().map(|host| {
+            let remote = Arc::clone(self);
+            tokio::spawn(async move { remote.connect(&host, None).await.is_ok() })
+        });
+        let _ = tokio::time::timeout(wait, futures::future::join_all(dials)).await;
+    }
+    /// Tells every listener that this server ends with its connections. `hosts`
+    /// has the open ones, and [`Self::connect`] tells those that are dialed yet.
+    async fn leave(&self, hosts: &std::collections::BTreeMap<String, RemoteHost>) {
+        self.leaving
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for link in hosts.values() {
+            say_goodbye(link.service.peer(), true).await;
+        }
+    }
+    /// Takes [`Self::leave`] back: this server goes on.
+    async fn stay(&self) {
+        self.leaving
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        for link in self.hosts.lock().await.values() {
+            say_goodbye(link.service.peer(), false).await;
+        }
     }
     /// Before this server re-executes itself into `executable`: brings every
     /// connection that owns a session to rest between two messages and
     /// returns what the next image needs to continue on the same sockets.
     /// The listeners see no disconnect, so they keep the sessions, and a
     /// viewer window, a child of this process with a frame socket of its own,
-    /// runs on. A connection that cannot be kept closes with this image, as
-    /// every connection did before, and its listener stops its sessions; the
-    /// state then still names them, so they are reported as lost.
-    async fn hold(&self, executable: &Path) -> (RemoteRestore, Option<RemoteHold<'_>>) {
-        let lost = |reason: String| {
-            let sessions = self.sessions().clone();
-            if !sessions.is_empty() {
-                eprintln!(
-                    "reload: {reason}; the connections to other machines close with this process image and the {} sessions there stop",
-                    sessions.len()
-                );
+    /// runs on. A connection that cannot be kept closes with this image, and the
+    /// next one opens it again with the token in the state. For an image that
+    /// knows nothing of the token the sessions end with their connections, as
+    /// they did in its time: the listeners are told so, and told otherwise when
+    /// the exec fails and the [`RemoteHold`] is dropped.
+    async fn hold(self: &Arc<Self>, executable: &Path) -> (RemoteRestore, RemoteHold<'_>) {
+        // The client's requests have their answers by now, and a start is one.
+        let heir = if self.in_use() {
+            let path = executable.to_owned();
+            tokio::task::spawn_blocking(move || remote::Heir::at(&path))
+                .await
+                .unwrap_or_default()
+        } else {
+            remote::Heir {
+                adopts_control: true,
+                comes_back: true,
             }
-            let state = RemoteRestore {
-                sessions,
-                lost: self.lost().clone(),
-                ..Default::default()
-            };
-            (state, None)
         };
-        let forwards = |sessions: &std::collections::BTreeMap<String, String>| {
-            self.cdp_forwards()
-                .iter()
-                .filter(|(id, _)| sessions.contains_key(*id))
-                .map(|(id, forward)| {
-                    let kept = CdpForwardRestore {
-                        host: forward.host.clone(),
-                        remote_port: forward.remote_port,
-                        local_port: forward.local_port,
-                    };
-                    (id.clone(), kept)
-                })
-                .collect()
-        };
-        let locked = tokio::time::timeout(REMOTE_HOLD_WAIT, async {
+        if !heir.comes_back {
+            self.leaving
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.reach_lost(GOODBYE_WAIT).await;
+        }
+        let still = tokio::time::timeout(REMOTE_HOLD_WAIT, async {
             let viewers = self.viewers.lock().await;
             let hosts = self.hosts.lock().await;
             let calls = self.calls.write().await;
             (viewers, hosts, calls)
         })
-        .await;
-        let Ok((mut viewers, hosts, calls)) = locked else {
-            return lost(format!(
-                "a request to another machine is still under way after {} seconds",
-                REMOTE_HOLD_WAIT.as_secs()
-            ));
+        .await
+        .ok();
+        let mut hold = RemoteHold {
+            remote: Arc::clone(self),
+            wires: Vec::new(),
+            leaving: !heir.comes_back,
+            _sockets: Vec::new(),
+            _still: None,
         };
-        // No request can change it any more.
-        let sessions = self.sessions().clone();
-        if !sessions.is_empty() {
-            let executable = executable.to_owned();
-            let adopts = tokio::task::spawn_blocking(move || remote::adopts_control(&executable))
-                .await
-                .unwrap_or(false);
-            if !adopts {
-                return lost(
-                    "the new binary does not continue on inherited control sockets".to_owned(),
-                );
+        if hold.leaving {
+            match &still {
+                Some((_, hosts, _)) => self.leave(hosts).await,
+                None => self.leave(&self.hosts.lock().await).await,
             }
         }
-        let mut wires = Vec::new();
-        let mut sockets = Vec::new();
-        let mut kept = Vec::new();
+        let sessions = self.sessions().clone();
+        let mut state = RemoteRestore {
+            sessions: sessions.clone(),
+            lost: self.lost().clone(),
+            callers: self.callers().clone(),
+            unanswered: self.unanswered().clone(),
+            ..Default::default()
+        };
+        let then = if heir.comes_back {
+            "wait for the next one"
+        } else {
+            "stop"
+        };
+        let Some((mut viewers, hosts, calls)) = still else {
+            eprintln!(
+                "reload: a request to another machine is still under way after {} seconds; the connections to other machines close with this process image and the {} sessions there {then}",
+                REMOTE_HOLD_WAIT.as_secs(),
+                sessions.len()
+            );
+            return (state, hold);
+        };
+        if !heir.adopts_control {
+            if !sessions.is_empty() {
+                eprintln!(
+                    "reload: the new binary does not continue on inherited control sockets; the connections to other machines close with this process image and the {} sessions there {then}",
+                    sessions.len()
+                );
+            }
+            hold._still = Some((viewers, hosts, calls));
+            return (state, hold);
+        }
         for (host, link) in hosts.iter() {
             use std::os::fd::AsRawFd;
             let owned = sessions.values().filter(|owner| *owner == host).count();
@@ -28012,26 +29365,26 @@ impl RemoteSessions {
             // listener sent something on its own.
             if !link.wire.hold().await {
                 eprintln!(
-                    "reload: the connection to {host} is in the middle of a message and closes with this process image; {host} stops its {owned} sessions"
+                    "reload: the connection to {host} is in the middle of a message and closes with this process image, and its {owned} sessions {then}"
                 );
                 continue;
             }
-            wires.push(link.wire.clone());
+            hold.wires.push(link.wire.clone());
             match link.wire.socket() {
                 Ok(socket) => {
-                    kept.push(RemoteHostRestore {
+                    state.hosts.push(RemoteHostRestore {
                         host: host.clone(),
                         fd: socket.as_raw_fd(),
                         info: link.service.peer().peer_info().cloned(),
                     });
-                    sockets.push(socket);
+                    hold._sockets.push(socket);
                 }
                 Err(error) => eprintln!(
-                    "reload: the connection to {host} cannot be inherited ({error}) and closes with this process image; {host} stops its {owned} sessions"
+                    "reload: the connection to {host} cannot be inherited ({error}) and closes with this process image, and its {owned} sessions {then}"
                 ),
             }
         }
-        let open_viewers = viewers
+        state.viewers = viewers
             .iter_mut()
             .filter(|(id, _)| sessions.contains_key(*id))
             .filter_map(|(id, viewer)| {
@@ -28039,30 +29392,31 @@ impl RemoteSessions {
                 matches!(child.try_wait(), Ok(None)).then(|| (id.clone(), child.id()))
             })
             .collect();
-        let state = RemoteRestore {
-            cdp_forwards: forwards(&sessions),
-            hosts: kept,
-            sessions,
-            viewers: open_viewers,
-            lost: self.lost().clone(),
-        };
-        let hold = RemoteHold {
-            wires,
-            _sockets: sockets,
-            _calls: calls,
-            _hosts: hosts,
-            _viewers: viewers,
-        };
-        (state, Some(hold))
+        state.cdp_forwards = self
+            .cdp_forwards()
+            .iter()
+            .filter(|(id, _)| sessions.contains_key(*id))
+            .map(|(id, forward)| {
+                let kept = CdpForwardRestore {
+                    host: forward.host.clone(),
+                    remote_port: forward.remote_port,
+                    local_port: forward.local_port,
+                };
+                (id.clone(), kept)
+            })
+            .collect();
+        hold._still = Some((viewers, hosts, calls));
+        (state, hold)
     }
     /// In the image a server re-executed into: continues on the inherited
-    /// control sockets. A session whose connection did not come along is
-    /// reported as `connection_lost`, as after any dropped connection.
+    /// control sockets, and opens again those that did not come along.
     async fn restore(
         self: &Arc<Self>,
         state: RemoteRestore,
         client: Option<rmcp::model::ClientInfo>,
     ) {
+        *self.callers() = state.callers;
+        *self.unanswered() = state.unanswered.clone();
         let mut hosts = self.hosts.lock().await;
         for saved in state.hosts {
             let owned = state
@@ -28086,10 +29440,12 @@ impl RemoteSessions {
                         "reload: kept the connection to {} and its {owned} sessions",
                         saved.host
                     );
+                    let serial = self.serial();
+                    self.watch(&saved.host, serial, wire.clone(), client.clone());
                     let link = RemoteHost {
                         service,
                         wire,
-                        serial: self.serial(),
+                        serial,
                     };
                     hosts.insert(saved.host, link);
                 }
@@ -28099,10 +29455,21 @@ impl RemoteSessions {
                 ),
             }
         }
+        let without: std::collections::BTreeSet<String> = state
+            .sessions
+            .values()
+            .chain(&state.unanswered)
+            .filter(|host| !hosts.contains_key(*host))
+            .cloned()
+            .collect();
         *self.sessions() = state.sessions;
         *self.lost() = state.lost;
-        // The old image's listening sockets closed with it: bind the same ports.
         drop(hosts);
+        for host in without {
+            let (remote, client) = (Arc::clone(self), client.clone());
+            tokio::spawn(async move { remote.reconnect(&host, None, client).await });
+        }
+        // The old image's listening sockets closed with it: bind the same ports.
         for (id, kept) in state.cdp_forwards {
             let forwarded = self
                 .forward_cdp(&id, &kept.host, kept.remote_port, Some(kept.local_port))
@@ -28131,16 +29498,22 @@ impl RemoteSessions {
             viewer.discard().await;
         }
     }
-    /// Ends every connection, which makes each listener stop this server's sessions.
-    async fn close(&self) {
+    /// Ends every connection with a goodbye, so that each listener stops this
+    /// server's sessions. One whose connection is lost gets it if it is back by now.
+    async fn close(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        self.leaving.store(true, Ordering::Relaxed);
         let viewers = std::mem::take(&mut *self.viewers.lock().await);
         for viewer in viewers.into_values() {
             viewer.discard().await;
         }
         drop(std::mem::take(&mut *self.cdp_forwards()));
+        self.reach_lost(SESSION_CONTROL_CLOSE_TIMEOUT).await;
+        self.closing.store(true, Ordering::Relaxed);
         let hosts = std::mem::take(&mut *self.hosts.lock().await);
         for (host, link) in hosts {
             eprintln!("remote: closing the connection to {host}; its sessions stop with it");
+            say_goodbye(link.service.peer(), true).await;
             let _ =
                 tokio::time::timeout(SESSION_CONTROL_CLOSE_TIMEOUT, link.service.cancel()).await;
         }
@@ -28167,7 +29540,7 @@ fn remote_result(
             "remote_connection_failed",
             host,
             format!(
-                "the connection to kwin-mcp listener {host} failed while handling the request ({error}); the listener stops this server's sessions when the connection drops"
+                "the connection to kwin-mcp listener {host} was lost during the request ({error}), so it is not known whether it was carried out. The session is kept while the connection is opened again; look at the session before repeating the request"
             ),
         )),
     }
@@ -28191,7 +29564,7 @@ fn with_path(mut viewer: serde_json::Value, dir: &Path) -> serde_json::Value {
 /// `reason` names the condition that failed.
 async fn viewer_not_opened(peer: &rmcp::Peer<rmcp::RoleServer>, reason: String) -> CallToolResult {
     let reason = format!(
-        "{reason} Look at a screenshot taken after the last call, then call viewer_open in a later response if the user needs to see or act."
+        "{reason} If the user needs to see or act, look at a screenshot taken after the last call and pass the shot of its result to viewer_open."
     );
     let data = serde_json::json!({"status": "not_opened", "retry_safe": true, "reason": reason});
     structured_result(peer, reason, data).await
@@ -28273,24 +29646,35 @@ fn local_time_12h(seconds: i64) -> Option<String> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let time: nix::libc::time_t = seconds;
-    // SAFETY: localtime_r reads `time` and writes only into `tm`.
-    let mut tm = unsafe { std::mem::zeroed::<nix::libc::tm>() };
-    if unsafe { nix::libc::localtime_r(&time, &mut tm) }.is_null() {
-        return None;
-    }
+    let (tm, hour, half) = local_time(seconds)?;
     let month = MONTHS.get(usize::try_from(tm.tm_mon).ok()?)?;
-    let hour = match tm.tm_hour % 12 {
-        0 => 12,
-        hour => hour,
-    };
-    let half = if tm.tm_hour < 12 { "AM" } else { "PM" };
     Some(format!(
         "{month} {}, {}, {hour}:{:02} {half}",
         tm.tm_mday,
         tm.tm_year + 1900,
         tm.tm_min
     ))
+}
+
+/// `5:52:10 PM`, the local time of day.
+fn local_clock_12h(seconds: i64) -> Option<String> {
+    let (tm, hour, half) = local_time(seconds)?;
+    Some(format!("{hour}:{:02}:{:02} {half}", tm.tm_min, tm.tm_sec))
+}
+
+/// The local time at Unix time `seconds`, with its hour on a 12-hour clock.
+fn local_time(seconds: i64) -> Option<(nix::libc::tm, i32, &'static str)> {
+    let time: nix::libc::time_t = seconds;
+    // SAFETY: localtime_r reads `time` and writes only into `tm`.
+    let mut tm = unsafe { std::mem::zeroed::<nix::libc::tm>() };
+    if unsafe { nix::libc::localtime_r(&time, &mut tm) }.is_null() {
+        return None;
+    }
+    let hour = match tm.tm_hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    Some((tm, hour, if tm.tm_hour < 12 { "AM" } else { "PM" }))
 }
 
 /// The host's Chrome profiles from `google-chrome/Local State`, empty when
@@ -28317,10 +29701,13 @@ impl SessionRouter {
     fn new(display: DisplayConfig) -> Self {
         Self {
             remote: Arc::default(),
+            goodbye: Arc::default(),
             listener_peer: false,
             frame_sockets: Arc::default(),
             implicit_start: Arc::default(),
             control_calls: Arc::default(),
+            control_call: std::sync::Weak::new(),
+            viewers: Arc::default(),
             unusable_cards: graphics_cards::Unusable::default(),
             attached: Arc::new(tokio::sync::RwLock::new(std::collections::BTreeMap::new())),
             remote_input_orders: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
@@ -28344,6 +29731,7 @@ impl SessionRouter {
             clipboards: Arc::default(),
             sessions: Arc::default(),
             remote: Arc::default(),
+            goodbye: Arc::default(),
             listener_peer: true,
             ..self.clone()
         }
@@ -28368,10 +29756,22 @@ impl SessionRouter {
         };
         // A listener's peer has already chosen this machine.
         if self.listener_peer {
-            return match named {
-                Some(host) => self.start_remote(request, &host, &context.peer).await,
-                None => self.start_here(request, context).await,
-            };
+            if let Some(host) = named {
+                return self.start_remote(request, &host, &context.peer).await;
+            }
+            let started = self.start_here(request, context.clone()).await;
+            // The peer's connection ended meanwhile, so nobody gets the ID.
+            if context.ct.is_cancelled()
+                && let Ok(result) = &started
+                && let Some(id) = result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|data| data["session_id"].as_str())
+            {
+                eprintln!("session_start: nobody waits for {id} any more; stopping it");
+                self.stop_unknown(id, context).await;
+            }
+            return started;
         }
         let host_or_here = named.as_deref().unwrap_or(placement::LOCAL);
         let config = match placement::Config::load() {
@@ -28511,18 +29911,12 @@ impl SessionRouter {
             .map_or(serde_json::Value::Null, |data| data["cause"].clone());
         eprintln!("session_start: starting again without the graphics card: {cause}");
         let second = self.route_tool(again, context.clone()).await;
-        // Nobody else knows the first attempt's handle, so it is cleared here.
-        let first = hang.data.as_ref().and_then(|data| data.get("session_id"));
-        if let Some(id) = first
-            && let Ok(stop) = serde_json::from_value(serde_json::json!({
-                "name": "session_stop", "arguments": {"session_id": id},
-            }))
-            && let Err(error) = self.route_tool(stop, context).await
-        {
-            eprintln!(
-                "session_start: clearing the first attempt {id}: {}",
-                error.message
-            );
+        let first = hang
+            .data
+            .as_ref()
+            .and_then(|data| data["session_id"].as_str());
+        if let Some(id) = first {
+            self.stop_unknown(id, context).await;
         }
         let mut result = second.map_err(|mut error| {
             error.message = format!(
@@ -28543,6 +29937,25 @@ impl SessionRouter {
             );
         }
         Ok(result)
+    }
+
+    /// Stops session `id`, which no caller got the ID of and nobody else stops.
+    /// Boxed as [`Self::start_here`] is.
+    fn stop_unknown<'a>(
+        &'a self,
+        id: &'a str,
+        context: ToolContext,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}));
+            let stopped = match stop {
+                Ok(stop) => self.route_tool(stop, context).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = stopped {
+                eprintln!("session_start: stopping {id}: {}", error.message);
+            }
+        })
     }
 
     /// session_start with `host`: starts the desktop on that machine's listener
@@ -28571,20 +29984,36 @@ impl SessionRouter {
         // between would not know the session.
         let (result, _calling) = loop {
             let calling = self.remote.calls.read().await;
-            match listener.call_tool(request.clone()).await {
-                // The connection ended, the listener's restart for one (#960).
-                // A start the listener took ended with the connection too: a
-                // listener stops a peer's sessions when its connection ends.
-                // So the start goes once more on a new connection.
-                Err(error) if connection_ended(&error) && !redialed => {
-                    drop(calling);
-                    eprintln!("remote: the connection to {host} ended ({error}); dialing it again");
-                    self.remote.retire_connection(&host, serial).await;
-                    (listener, serial) = self.remote.connect(&host, client.clone()).await?;
-                    redialed = true;
-                }
+            let error = match listener.call_tool(request.clone()).await {
+                Err(error) if connection_ended(&error) => error,
                 outcome => break (remote_result(outcome, &host), calling),
+            };
+            // The connection ended, the listener's restart for one (#960). The
+            // start goes once more on a new connection. A session the first one
+            // still made is stopped there (`take_up`).
+            self.remote.unanswered().insert(host.clone());
+            drop(calling);
+            let again = if redialed {
+                Err(remote_error(
+                    "remote_connection_failed",
+                    &host,
+                    format!(
+                        "the connection to kwin-mcp listener {host} was lost twice during session_start ({error}). A desktop that was still started is stopped when the connection is back. Call session_start again."
+                    ),
+                ))
+            } else {
+                eprintln!("remote: the connection to {host} ended ({error}); dialing it again");
+                self.remote.retire_connection(&host, serial).await;
+                self.remote.connect(&host, client.clone()).await
+            };
+            match again {
+                Ok(connection) => (listener, serial) = connection,
+                Err(error) => {
+                    self.remote.clear_unanswered(&host, serial, client);
+                    return Err(error);
+                }
             }
+            redialed = true;
         };
         // A failed start can leave a handle too; its error names the ID.
         let id = match &result {
@@ -28599,10 +30028,7 @@ impl SessionRouter {
         let taken = self.entries()?.contains_key(&id)
             || self.remote.host_of(&id).is_some_and(|owner| owner != host);
         if taken {
-            let stop = serde_json::from_value(serde_json::json!({
-                "name": "session_stop", "arguments": {"session_id": id},
-            }))
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}))?;
             let _ = remote_call(&listener, &host, stop).await;
             return Err(remote_error(
                 "remote_session_id_collision",
@@ -28612,7 +30038,7 @@ impl SessionRouter {
                 ),
             ));
         }
-        // A session of an ended connection that had this ID is gone.
+        // An ended session that had this ID is gone.
         self.remote.lost().remove(&id);
         self.remote.sessions().insert(id, host);
         result
@@ -28626,24 +30052,52 @@ impl SessionRouter {
         peer: &rmcp::Peer<rmcp::RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let stop = request.name == "session_stop";
-        // A session of an ended connection is not the business of a newer one.
-        let listener = if self.remote.is_lost(id) {
-            None
-        } else {
-            self.remote.connected(host).await
+        let listener = match self.remote.carrier(id, host).await {
+            Carrier::Open(listener) => Some(listener),
+            Carrier::Lost => None,
+            Carrier::Reconnecting(since) => {
+                return Err(McpError::internal_error(
+                    format!(
+                        "The connection to {host}, where session {id} runs, was lost {} s ago and is being opened again. This request was not sent. The session is kept for {} minutes; call again.",
+                        since.as_secs(),
+                        remote_keep().as_secs() / 60
+                    ),
+                    Some(serde_json::json!({
+                        "reason": "remote_connection_reconnecting", "host": host,
+                        "lost_seconds": since.as_secs(), "retry_safe": true,
+                    })),
+                ));
+            }
         };
         let Some(listener) = listener else {
-            // The listener stopped the session when the connection ended.
             if stop {
+                // The listener can still have it: this server gave it up when
+                // it could not reach the listener in time.
+                let client = peer.peer_info().cloned();
+                let told = match self.remote.connect(host, client).await {
+                    Ok((listener, _)) => {
+                        // An answer that it knows no such session is as good.
+                        let _ = self.remote.call(&listener, host, request).await;
+                        true
+                    }
+                    Err(_) => false,
+                };
                 self.remote.forget(id);
                 self.remote.discard_viewer(id).await;
+                let left = if told {
+                    "its listener was told to stop what may be left of it".to_owned()
+                } else {
+                    format!(
+                        "its listener cannot be reached, and stops the session itself {} minutes after its last connection",
+                        remote_keep().as_secs() / 60
+                    )
+                };
                 return Ok(structured_result(
                     peer,
-                    format!(
-                        "session {id} already ended: the connection to {host} dropped, and its listener stops a peer's sessions when that happens"
-                    ),
+                    format!("session {id} ended with the connection to {host}; {left}"),
                     serde_json::json!({
-                        "status": "already_cleared", "session_status": "connection_lost", "host": host,
+                        "status": "already_cleared", "session_status": "connection_lost",
+                        "host": host, "listener_told": told,
                     }),
                 )
                 .await);
@@ -28652,7 +30106,7 @@ impl SessionRouter {
                 "remote_connection_lost",
                 host,
                 format!(
-                    "session {id} ran on {host}, and the connection to its listener dropped, which stops the session there. Call session_stop to clear the handle, then session_start with host again and relaunch your applications."
+                    "session {id} ran on {host}. The connection to its listener was lost, and the session with it. Call session_stop to clear the handle, then session_start with host again and relaunch your applications."
                 ),
             ));
         };
@@ -28864,46 +30318,49 @@ impl SessionRouter {
         listener: &rmcp::Peer<rmcp::RoleClient>,
         peer: &rmcp::Peer<rmcp::RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        // Decided here, where the agent's calls arrive and the window opens:
-        // the listener may run a version that does not know the argument.
-        let refusal = request
-            .arguments
-            .as_mut()
-            .and_then(|arguments| arguments.remove("refusal"));
+        let arguments = request.arguments.get_or_insert_with(Default::default);
+        // The clipboard is this machine's, where the window opens.
+        let clipboard = arguments
+            .remove("clipboard")
+            .and_then(|text| text.as_str().map(str::to_owned));
+        arguments.insert("window_open".to_owned(), true.into());
         let mut viewers = self.remote.viewers.lock().await;
         let viewer = viewers
             .entry(id.to_owned())
             .or_insert_with(|| RemoteViewer::new(id));
         // An open window stays, and the session's machine takes the new title.
         if let Some(child) = viewer.child.as_mut() {
-            let shown = viewer_report(&viewer.dir, Some(child), None);
-            if shown["state"] == "ready" {
+            let mut shown = viewer_report(&viewer.dir, Some(child), None);
+            if shown["state"] != "unavailable" {
+                // The frame sender there waits for a window that still starts.
                 let sending = self
                     .remote
                     .call(listener, host, request.clone())
                     .await
                     .ok()
                     .and_then(|result| result.structured_content)
-                    .is_some_and(|data| data["status"] == "already_open");
-                if sending {
-                    return Ok(remote_viewer_result(
+                    .is_some_and(|data| {
+                        matches!(data["status"].as_str(), Some("already_open" | "starting"))
+                    });
+                shown = viewer_report(&viewer.dir, Some(child), None);
+                if sending && shown["state"] != "unavailable" {
+                    let failed = clipboard_for_viewer(&self.clipboards, clipboard).await;
+                    let result = remote_viewer_result(
                         peer,
-                        "already_open",
+                        opened_status(&shown, true),
                         with_path(shown, &viewer.dir),
                         host,
-                    )
-                    .await);
+                    );
+                    return Ok(with_clipboard(result.await, failed));
                 }
             }
         }
-        if let Some(serde_json::Value::String(reason)) = refusal {
-            return Ok(viewer_not_opened(peer, reason).await);
-        }
-        if viewer.child.is_some() {
-            viewer.close().await;
-        }
         // Without a ticket the listener only checks the session. It cannot
         // create a viewer. Ask before spawning a window on the caller's host.
+        request
+            .arguments
+            .get_or_insert_with(Default::default)
+            .insert("window_open".to_owned(), false.into());
         let check = self.remote.call(listener, host, request.clone()).await?;
         if check
             .structured_content
@@ -28918,6 +30375,10 @@ impl SessionRouter {
             .and_then(|args| args.get("frameless"))
             .and_then(|v| v.as_bool())
             .unwrap_or(self.display.viewer_frameless);
+        if viewer.child.is_some() {
+            viewer.close(viewer_end::Plan::Replaced).await;
+        }
+        let clipboard_failed = clipboard_for_viewer(&self.clipboards, clipboard).await;
         let ticket = remote::new_ticket();
         let mut child = match spawn_remote_viewer(&viewer.dir, host, &ticket, frameless).await {
             Ok(child) => child,
@@ -28944,7 +30405,7 @@ impl SessionRouter {
             }
         }
         // Returns once the frame sender there saw this window present a frame,
-        // or with the reason it could not.
+        // while it still waits for that, or with the reason it could not.
         let sender = self.remote.call(listener, host, request).await;
         let refused = match &sender {
             Err(error) => Some(error.message.to_string()),
@@ -28953,7 +30414,9 @@ impl SessionRouter {
                 .as_ref()
                 .map(|data| &data["viewer"])
             {
-                Some(sender) if sender["state"] == "ready" => None,
+                Some(sender) if matches!(sender["state"].as_str(), Some("ready" | "starting")) => {
+                    None
+                }
                 Some(sender) => Some(
                     sender["reason"]
                         .as_str()
@@ -28967,23 +30430,12 @@ impl SessionRouter {
         let log = viewer.dir.join("viewer.log");
         let mut shown = viewer_report(&viewer.dir, Some(&mut child), None);
         // A window that already exited names its own reason.
-        if shown["state"] != "unavailable" {
-            shown = match refused {
-                None => wait_for_viewer(&viewer.dir, &mut child).await,
-                Some(reason) => serde_json::json!({
-                    "state": "unavailable",
-                    "reason": format!("{host} sent no frames: {reason}"),
-                    "log": log,
-                }),
-            };
-        }
-        if shown["state"] == "starting" {
+        if shown["state"] != "unavailable"
+            && let Some(reason) = refused
+        {
             shown = serde_json::json!({
                 "state": "unavailable",
-                "reason": format!(
-                    "viewer did not submit a frame within {} seconds",
-                    VIEWER_READY_WAIT.as_secs()
-                ),
+                "reason": format!("{host} sent no frames: {reason}"),
                 "log": log,
             });
         }
@@ -29003,7 +30455,9 @@ impl SessionRouter {
             return Ok(remote_viewer_result(peer, "unavailable", shown, host).await);
         }
         viewer.child = Some(child);
-        Ok(remote_viewer_result(peer, "opened", with_path(shown, &viewer.dir), host).await)
+        let status = opened_status(&shown, false);
+        let result = remote_viewer_result(peer, status, with_path(shown, &viewer.dir), host);
+        Ok(with_clipboard(result.await, clipboard_failed))
     }
     /// viewer_close for a session on another machine: closes the window here,
     /// which closes its frame socket, and has the listener reap the sender.
@@ -29019,11 +30473,10 @@ impl SessionRouter {
         let viewer = viewers
             .entry(id.to_owned())
             .or_insert_with(|| RemoteViewer::new(id));
-        let status = if viewer.close().await {
-            "closed"
-        } else {
-            "already_closed"
-        };
+        let closed = viewer
+            .close(viewer_end::Plan::End(viewer_end::Reason::ClosedByAgent))
+            .await;
+        let status = if closed { "closed" } else { "already_closed" };
         let _ = self.remote.call(listener, host, request).await;
         let shown = viewer_report(&viewer.dir, None, None);
         Ok(remote_viewer_result(peer, status, shown, host).await)
@@ -29058,14 +30511,26 @@ impl SessionRouter {
                         }
                         record
                     }));
-                    // Those of an earlier connection, which this one does not list.
+                    // Those that ended with their connection.
                     records.extend(
                         of_host
                             .filter(|(id, _)| lost.contains(*id))
                             .map(|(id, _)| connection_lost_record(id, host)),
                     );
                 }
-                None => records.extend(of_host.map(|(id, _)| connection_lost_record(id, host))),
+                None => {
+                    let since = self.remote.lost_for(host).as_secs();
+                    records.extend(of_host.map(|(id, _)| {
+                        if lost.contains(id) {
+                            connection_lost_record(id, host)
+                        } else {
+                            serde_json::json!({
+                                "session_id": id, "host": host,
+                                "status": "reconnecting", "lost_seconds": since,
+                            })
+                        }
+                    }));
+                }
             }
         }
         records
@@ -29353,6 +30818,28 @@ impl SessionRouter {
                             "memory": session.scope.memory_snapshot(session.sandbox_child.id()).map(SessionMemorySnapshot::as_json),
                         });
                         drop_empty_fields(&mut record, &["host_write_paths"]);
+                        if let Some(directory) = session_scope_cgroup_directory(
+                            session.sandbox_child.id(),
+                            &session.scope.unit,
+                        ) {
+                            if let Some(memory) = record["memory"].as_object_mut()
+                                && let Some(serde_json::Value::Object(kinds)) =
+                                    memory_pressure::breakdown(&directory)
+                            {
+                                memory.extend(kinds);
+                            }
+                            if let Some(saver) = service.saver.report(&directory) {
+                                record["memory_saver"] = saver;
+                            }
+                        }
+                        if let Some(viewer) = session
+                            .viewer_child
+                            .as_ref()
+                            .filter(|viewer| viewer.status.is_none())
+                            .and_then(|viewer| memory_pressure::process_memory(viewer.id()))
+                        {
+                            record["viewer_memory"] = viewer;
+                        }
                         records.push(record);
                     }
                 }
@@ -29366,6 +30853,7 @@ impl SessionRouter {
             serde_json::json!({
                 "sessions": records,
                 "server_pid": std::process::id(),
+                "server_memory": memory_pressure::process_memory(std::process::id()),
                 "scope": "current_process",
             }),
         )
@@ -29404,6 +30892,174 @@ impl SessionRouter {
             )
             .await;
         }
+    }
+    /// Stops every desktop, and `keeper`, the task that runs [`Self::look_after`],
+    /// after them. One that the keeper is ending by itself has its lifecycle gate
+    /// taken, so `shutdown` waits until that stop is finished; ending the keeper
+    /// first would cut it before it saves the browsers' cookies.
+    async fn end(&self, keeper: tokio::task::JoinHandle<()>) {
+        self.shutdown().await;
+        keeper.abort();
+    }
+    /// Once a second, make room for the host with this server's idle desktops (see
+    /// memory_pressure).
+    async fn relieve_host(&self) {
+        use memory_pressure::{HostMemory, LONG_IDLE, Level, Turn};
+        let Some(threshold) = self.display.idle_reclaim else {
+            return;
+        };
+        let mut exhausted_since: Option<std::time::Instant> = None;
+        let mut short = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(host) = HostMemory::read() else {
+                continue;
+            };
+            let desktops = self.desktops_by_idle_time();
+            if host.relieved() {
+                for desktop in &desktops {
+                    if desktop.service.saver.wake(&desktop.directory) {
+                        eprintln!("memory: resumed {}: the {}", desktop.id, host.describe());
+                    }
+                }
+            }
+            let ample = host.level() == Level::Ample;
+            if !std::mem::replace(&mut short, !ample) && short {
+                memory_pressure::release_freed_buffers();
+            }
+            let idle = if ample {
+                threshold.saturating_mul(LONG_IDLE)
+            } else {
+                threshold
+            };
+            // One desktop at a time, so the next look at the host sees what it gave.
+            let next = desktops.iter().find(|desktop| {
+                desktop.service.saver.page_out_due(host, desktop.idle)
+                    && desktop.service.unused_for(idle)
+            });
+            if ample && next.is_none() {
+                exhausted_since = None;
+                continue;
+            }
+            let Some(mut turn) = Turn::take() else {
+                continue;
+            };
+            Self::freeze_if_tight(&desktops, threshold);
+            // Frozen while it is written out: a running desktop asks for its pages back,
+            // waits behind the writes, and those waits are host pressure as well.
+            let frozen_before =
+                next.is_some_and(|desktop| memory_pressure::frozen(&desktop.directory));
+            if let Some(desktop) = next.filter(|desktop| Self::freeze(desktop, idle)) {
+                let saver = Arc::clone(&desktop.service.saver);
+                let directory = desktop.directory.clone();
+                let started = std::time::Instant::now();
+                let mut paging = tokio::task::spawn_blocking(move || saver.page_out(&directory));
+                // Slow swap takes a minute over this, and the host can get worse meanwhile.
+                let paged_out = loop {
+                    tokio::select! {
+                        paged_out = &mut paging => break paged_out.ok().flatten(),
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {
+                            Self::freeze_if_tight(&desktops, threshold);
+                        }
+                    }
+                };
+                // One that was frozen for want of RAM stays so until a call needs it or
+                // the host is relieved.
+                if !frozen_before
+                    && HostMemory::read().is_none_or(|host| host.level() < Level::Tight)
+                {
+                    desktop.service.saver.wake(&desktop.directory);
+                }
+                eprintln!(
+                    "memory: paged {} MiB of {} out in {} s; before that it was idle for {} s and the {}",
+                    paged_out.unwrap_or(0) >> 20,
+                    desktop.id,
+                    started.elapsed().as_secs(),
+                    desktop.idle.as_secs(),
+                    host.describe()
+                );
+            }
+            let Some(host) = HostMemory::read().filter(|host| host.level() == Level::Exhausted)
+            else {
+                exhausted_since = None;
+                continue;
+            };
+            let idle: Vec<&MemoryDesktop> = desktops
+                .iter()
+                .filter(|desktop| desktop.service.unused_for(threshold))
+                .collect();
+            let held: Vec<u64> = idle.iter().map(|desktop| desktop.held).collect();
+            let since = *exhausted_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= memory_pressure::EXHAUSTED_BEFORE_STOP
+                && turn.may_stop()
+                && let Some(chosen) = memory_pressure::to_stop(&held, host.missing())
+                && let Some(desktop) = idle.get(chosen)
+                && desktop.service.stop_for_memory(host, threshold).await
+            {
+                turn.stopped();
+                exhausted_since = None;
+            }
+        }
+    }
+    /// While the host is nearly out of RAM, freeze those of `desktops` that nobody uses.
+    fn freeze_if_tight(desktops: &[MemoryDesktop], idle: Duration) {
+        let Some(host) = memory_pressure::HostMemory::read()
+            .filter(|host| host.level() >= memory_pressure::Level::Tight)
+        else {
+            return;
+        };
+        for desktop in desktops {
+            if !memory_pressure::frozen(&desktop.directory) && Self::freeze(desktop, idle) {
+                eprintln!("memory: froze {}: the {}", desktop.id, host.describe());
+            }
+        }
+    }
+    /// Freeze a desktop that nobody has used for `idle`. Whether it is frozen now.
+    fn freeze(desktop: &MemoryDesktop, idle: Duration) -> bool {
+        // Held over the freeze: a teardown, which resumes the desktop first, cannot pass
+        // in between.
+        desktop.service.session.try_read().is_ok_and(|running| {
+            running
+                .as_ref()
+                .is_some_and(|session| desktop.service.unused(session, idle))
+                && desktop.service.saver.freeze(&desktop.directory)
+        })
+    }
+    /// The running desktops, longest idle first, with their CPU use looked at.
+    fn desktops_by_idle_time(&self) -> Vec<MemoryDesktop> {
+        let mut desktops = Vec::new();
+        for (id, service) in self.entries().unwrap_or_default() {
+            // A desktop whose lock is taken is being started, used or stopped.
+            let Ok(guard) = service.session.try_read() else {
+                continue;
+            };
+            let Some(session) = guard.as_ref() else {
+                continue;
+            };
+            let pid = session.sandbox_child.id();
+            let Some(directory) = session_scope_cgroup_directory(pid, &session.scope.unit) else {
+                continue;
+            };
+            service.saver.watch_cpu(&directory);
+            let desktop = MemoryDesktop {
+                id,
+                idle: session.last_activity.elapsed(),
+                held: session.scope.memory_snapshot(pid).map_or(0, |memory| {
+                    memory
+                        .current
+                        .saturating_add(memory.swap_current.unwrap_or(0))
+                }),
+                directory,
+                service: service.clone(),
+            };
+            desktops.push(desktop);
+        }
+        desktops.sort_by_key(|desktop| std::cmp::Reverse(desktop.idle));
+        desktops
+    }
+    /// Expires idle desktops and, on a host short of RAM, makes room with them.
+    async fn look_after(self) {
+        tokio::join!(self.clone().reap(), self.relieve_host());
     }
     async fn reap(self) {
         loop {
@@ -29490,6 +31146,18 @@ impl rmcp::ServerHandler for SessionRouter {
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.tools().into_iter().find(|tool| tool.name == name)
     }
+    async fn on_custom_notification(
+        &self,
+        notification: rmcp::model::CustomNotification,
+        _: rmcp::service::NotificationContext<rmcp::RoleServer>,
+    ) {
+        if self.listener_peer && notification.method == remote::GOODBYE {
+            let ends = notification
+                .params
+                .is_none_or(|params| params["ends"] != false);
+            self.goodbye.send_replace(ends);
+        }
+    }
     /// Every tool call, from the client or forwarded by another server. Once
     /// this server has begun to exit, a call gets that as its answer: the
     /// session it names is being stopped, and a client that only saw its
@@ -29500,14 +31168,104 @@ impl rmcp::ServerHandler for SessionRouter {
         context: ToolContext,
     ) -> Result<CallToolResult, McpError> {
         let tool = request.name.to_string();
-        let session_id = request
-            .arguments
+        let agent = context.extensions.get::<AgentCall>().cloned();
+        let session = agent
             .as_ref()
-            .and_then(|arguments| arguments.get("session_id"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+            .map(|call| call.session.clone())
+            .or_else(|| named_session(&request));
+        let peer = context.peer.clone();
+        let opening = session
+            .as_ref()
+            .filter(|_| tool == "viewer_open")
+            .map(|session| self.viewers.opening(session));
+        let mut result = self.answer(request, context).await;
+        if let (Some(session), Ok(done)) = (&session, &result) {
+            use viewer_end::{End, Reason};
+            match tool.as_str() {
+                "viewer_open" if !self.listener_peer => self.follow_viewer(session, done, &peer),
+                "viewer_close" => self
+                    .viewers
+                    .forget(session, End::now(Reason::ClosedByAgent, None)),
+                "session_stop" => self
+                    .viewers
+                    .forget(session, End::now(Reason::SessionEnded, None)),
+                _ => {}
+            }
+        }
+        drop(opening);
+        if let Some(call) = agent {
+            self.show_viewer(&call, &tool, &mut result);
+        }
+        result
+    }
+}
+
+/// The session a call names.
+fn named_session(request: &rmcp::model::CallToolRequestParams) -> Option<String> {
+    request
+        .arguments
+        .as_ref()?
+        .get("session_id")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Marks a call this server's own client sent, as its transport received it.
+#[derive(Clone)]
+struct AgentCall {
+    session: String,
+    /// It fills the clipboard the user pastes from in the viewer.
+    for_paste: bool,
+}
+
+/// Fields of a session_start result that a launch_app call which started the
+/// session repeats under `session`.
+const IMPLICIT_SESSION_FIELDS: &[&str] = &[
+    "host_shared_dir",
+    "width",
+    "height",
+    "workdir_removed_on_stop",
+    "wallet",
+    "placement",
+    "warning",
+];
+
+impl SessionRouter {
+    async fn answer(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: ToolContext,
+    ) -> Result<CallToolResult, McpError> {
+        let tool = request.name.to_string();
+        let session_id = named_session(&request);
         if let Some(cause) = shutdown_cause() {
             return Err(server_ending_error(&tool, session_id.as_deref(), cause));
+        }
+        if tool == VIEWER_END_CALL
+            && let Some(counted) = self.control_call.upgrade()
+        {
+            // A re-execution does not wait for this one. Its caller asks the
+            // new image again, which still watches the viewer.
+            drop(lock_plain(&counted).take());
+            let session = session_id.as_deref().unwrap_or_default();
+            return tokio::select! {
+                biased;
+                cause = server_ending() => {
+                    Err(server_ending_error(&tool, session_id.as_deref(), cause))
+                }
+                end = self.viewers.end(session) => match end {
+                    Some(end) => Ok(structured_result(
+                        &context.peer,
+                        end.line(),
+                        serde_json::json!({"end": end}),
+                    )
+                    .await),
+                    None => Err(McpError::invalid_params(
+                        format!("no viewer is open for session {session}"),
+                        Some(serde_json::json!({"reason": "no_viewer"})),
+                    )),
+                },
+            };
         }
         // A start or stop under way owns processes and storage. It runs to
         // its end, and shutdown waits for it at the session's lifecycle gate.
@@ -29528,21 +31286,265 @@ impl rmcp::ServerHandler for SessionRouter {
             result = call => result,
         }
     }
-}
 
-/// Fields of a session_start result that a launch_app call which started the
-/// session repeats under `session`.
-const IMPLICIT_SESSION_FIELDS: &[&str] = &[
-    "host_shared_dir",
-    "width",
-    "height",
-    "workdir_removed_on_stop",
-    "wallet",
-    "placement",
-    "warning",
-];
+    /// Watches the viewer a viewer_open reports, unless that one is watched
+    /// already.
+    fn follow_viewer(
+        &self,
+        session: &str,
+        done: &CallToolResult,
+        peer: &rmcp::Peer<rmcp::RoleServer>,
+    ) {
+        let Some(data) = done.structured_content.as_ref() else {
+            return;
+        };
+        if !matches!(
+            data["status"].as_str(),
+            Some("opened" | "already_open" | "starting")
+        ) {
+            return;
+        }
+        let pid = data["viewer"]["pid"].as_u64().map(u32::try_from);
+        let files = data["viewer"]["log"]
+            .as_str()
+            .and_then(|log| Path::new(log).parent());
+        let (Some(Ok(pid)), Some(files)) = (pid, files) else {
+            return;
+        };
+        let ours = self.remote.host_of(session).is_some()
+            || self
+                .entries()
+                .is_ok_and(|sessions| sessions.contains_key(session));
+        let owner = if ours {
+            None
+        } else {
+            session_owner_pid(session)
+        };
+        if let Some(open) = self.viewers.open(session, pid, files.to_owned(), owner) {
+            self.watch_viewer(session.to_owned(), open, peer.clone());
+        }
+    }
 
-impl SessionRouter {
+    /// Waits for the end of one viewer and tells it.
+    fn watch_viewer(
+        &self,
+        session: String,
+        open: viewer_end::Open,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+    ) {
+        let router = self.clone();
+        if !open.shown() {
+            let (session, open, peer) = (session.clone(), open.clone(), peer.clone());
+            tokio::spawn(async move {
+                if open.first_picture().await {
+                    let state = viewer_end::State::Open(open);
+                    Self::notify(&peer, &session, state.line(), state.report()).await;
+                }
+            });
+        }
+        tokio::spawn(async move {
+            let end = match open.owner {
+                Some(owner) => viewer_end_of(owner, &session)
+                    .await
+                    .unwrap_or_else(|error| {
+                        viewer_end::End::now(
+                            viewer_end::Reason::ConnectionLost,
+                            Some(format!("its server does not tell more: {}", error.message)),
+                        )
+                    }),
+                None => router.viewer_ended(&session, &open, peer).await,
+            };
+            eprintln!("{session}: {}", end.line());
+            router.viewers.tell(&session, open.pid, end);
+        });
+    }
+
+    /// The end of a viewer that is this server's child.
+    async fn viewer_ended(
+        &self,
+        session: &str,
+        open: &viewer_end::Open,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+    ) -> viewer_end::End {
+        use viewer_end::{End, Plan, Reason};
+        let exit = viewer_end::watch(open.pid).await;
+        let mut end = match exit.plan {
+            // Told only when that viewer_open brings no new one.
+            Some(Plan::Replaced) => return End::now(Reason::NotReopened, None),
+            Some(Plan::End(reason)) => End::now(reason, None),
+            None => viewer_end::unplanned(&open.files, open.pid, exit),
+        };
+        self.viewers.ended(session, open.pid, &end);
+        let local = self
+            .entries()
+            .ok()
+            .and_then(|mut sessions| sessions.remove(session));
+        // A session that ends takes its viewer's connection along first.
+        if end.reason == Reason::ConnectionLost
+            && let Some(local) = &local
+            && let Some(ended) = local.ended_within(SESSION_END_WAIT).await
+        {
+            (end.reason, end.detail) = (Reason::SessionEnded, Some(ended));
+        }
+        if !matches!(end.reason, Reason::ClosedByAgent | Reason::SessionEnded) {
+            self.screen_at_end(session, open, &mut end, peer).await;
+        }
+        viewer_end::log(&open.files, &end);
+        end
+    }
+
+    /// Adds to `end` what the session's screen shows, or why it shows nothing.
+    async fn screen_at_end(
+        &self,
+        session: &str,
+        open: &viewer_end::Open,
+        end: &mut viewer_end::End,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+    ) {
+        let picture = open.files.join(format!("viewer-end-{}.png", end.at));
+        let Ok(request) = serde_json::from_value(serde_json::json!({
+            "name": "screenshot",
+            "arguments": {"session_id": session, "full": true, "save_as": picture, OWN_PICTURE: true},
+        })) else {
+            return;
+        };
+        let context = ToolContext::new(rmcp::model::NumberOrString::Number(0), peer);
+        let shot = tokio::time::timeout(SCREEN_AT_END_WAIT, self.route_tool(request, context));
+        match shot.await {
+            Ok(Ok(shot)) => {
+                end.window = shot
+                    .structured_content
+                    .as_ref()
+                    .and_then(|data| data["window"]["title"].as_str())
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned);
+                end.screenshot = Some(picture).filter(|picture| picture.exists());
+            }
+            // What the viewer lost was more than its own connection.
+            Ok(Err(error)) if end.reason == viewer_end::Reason::ConnectionLost => {
+                let field = |name: &str| {
+                    error
+                        .data
+                        .as_ref()
+                        .and_then(|data| data[name].as_str())
+                        .map(str::to_owned)
+                };
+                if let Some(status) = field("session_status") {
+                    end.reason = viewer_end::Reason::SessionEnded;
+                    end.detail = Some(format!("the session is {status}"));
+                } else if let Some(host) = field("host") {
+                    end.detail = Some(format!("the connection to {host} ended"));
+                }
+            }
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+
+    /// Puts the state of the session's viewer first in what the agent reads,
+    /// and into viewer_open's result how to hear of its end.
+    fn show_viewer(
+        &self,
+        call: &AgentCall,
+        tool: &str,
+        result: &mut Result<CallToolResult, McpError>,
+    ) {
+        use viewer_end::State;
+        let state = self.viewers.state(&call.session);
+        if tool == "viewer_open"
+            && let (Some(State::Open(open)), Ok(opened)) = (&state, &mut *result)
+            && opened
+                .structured_content
+                .as_ref()
+                .is_some_and(|data| data["viewer"]["pid"] == open.pid)
+        {
+            let command = format!(
+                "{} {VIEWER_END_FLAG} {} {}",
+                own_program().display(),
+                std::process::id(),
+                call.session
+            );
+            opened.content.push(Content::text(format!(
+                "on_end: run `{command}` in the background now. It returns the moment the viewer ends and prints how, when and what was on the screen."
+            )));
+            if let Some(data) = opened
+                .structured_content
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                data.insert(
+                    "on_end".to_owned(),
+                    serde_json::json!({"run_in_background_now": command}),
+                );
+            }
+            return;
+        }
+        let (line, report) = match state {
+            Some(state) => (state.line(), state.report()),
+            None if call.for_paste => (
+                "viewer: none is open to paste into".to_owned(),
+                serde_json::json!({"state": "none", "note": "no viewer is open to paste into"}),
+            ),
+            None => return,
+        };
+        match result {
+            Ok(done) => {
+                done.content.insert(0, Content::text(line));
+                if let Some(data) = done
+                    .structured_content
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    data.insert(VIEWER_FIELD.to_owned(), report);
+                }
+            }
+            Err(error) => {
+                error.message = format!("{line}\n{}", error.message).into();
+                let mut data = match error.data.take() {
+                    Some(serde_json::Value::Object(data)) => data,
+                    _ => serde_json::Map::new(),
+                };
+                data.insert(VIEWER_FIELD.to_owned(), report);
+                error.data = Some(serde_json::Value::Object(data));
+            }
+        }
+    }
+
+    /// Notifies this server's client of each end at once, and watches again
+    /// the viewers that were open before a re-execution.
+    async fn tell_client(self, peer: rmcp::Peer<rmcp::RoleServer>) {
+        use tokio::sync::broadcast::error::RecvError;
+        let mut events = self.viewers.events();
+        for (session, open) in self.viewers.unwatched() {
+            self.watch_viewer(session, open, peer.clone());
+        }
+        loop {
+            let (session, end) = match events.recv().await {
+                Ok(event) => event,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return,
+            };
+            if end.reason == viewer_end::Reason::ClosedByAgent {
+                continue;
+            }
+            Self::notify(&peer, &session, end.line(), serde_json::json!(end)).await;
+        }
+    }
+
+    /// One notification about the viewer of `session` to this server's client.
+    async fn notify(
+        peer: &rmcp::Peer<rmcp::RoleServer>,
+        session: &str,
+        text: String,
+        viewer: serde_json::Value,
+    ) {
+        let notice = rmcp::model::LoggingMessageNotificationParam::new(
+            rmcp::model::LoggingLevel::Notice,
+            serde_json::json!({"session_id": session, "text": text, "viewer": viewer}),
+        )
+        .with_logger("viewer");
+        let _ = peer.notify_logging_message(notice).await;
+    }
+
     /// Sessions this server uses without holding their desktop: started on
     /// another machine, or attached to.
     async fn outside_sessions(&self) -> Vec<String> {
@@ -29811,6 +31813,10 @@ impl SessionRouter {
             ));
         }
         let (id, session) = self.resolve(&mut request)?;
+        // Counted before the desktop is resumed, so it is not frozen again until
+        // the call has ended.
+        let _call = session.saver.call();
+        session.wake().await;
         let start = request.name == "session_start";
         let stop = request.name == "session_stop";
         if !start
@@ -29835,12 +31841,12 @@ impl SessionRouter {
             }
             return Err(McpError::internal_error(
                 format!(
-                    "Session {id} is {status}: {}{} (RAM limit {}). Call session_stop, then session_start without session_id; relaunch apps to resume your task.",
+                    "Session {id} is {status}: {}{}{}. Call session_stop, then session_start without session_id; relaunch apps to resume your task.",
                     death["reason"],
                     death_summary_note(&death),
                     death["memory_max_bytes"]
                         .as_u64()
-                        .map_or_else(|| "unknown".to_owned(), |bytes| format!("{bytes} bytes"))
+                        .map_or_else(String::new, |bytes| format!(" (RAM limit {bytes} bytes)"))
                 ),
                 Some(death),
             ));
@@ -29896,13 +31902,26 @@ impl SessionRouter {
         // Counted before submitting, even if the operation then fails after
         // partial input, and until it has ended.
         let change = changes_screen(&request.name).then(|| ScreenChange::begin(&session.screen));
-        let before = {
-            let screen = lock_plain(&session.screen);
-            (screen.started == screen.finished).then_some(screen.started)
+        let own_picture = request
+            .arguments
+            .as_mut()
+            .is_some_and(|arguments| arguments.remove(OWN_PICTURE).is_some());
+        let look = {
+            let mut screen = lock_plain(&session.screen);
+            match &*request.name {
+                "screenshot" => (!own_picture).then(|| screen.look()),
+                // A new session has nothing to look at yet, and viewer_open
+                // judges the calls before it.
+                "session_start" | "viewer_open" => None,
+                name => {
+                    screen.call(name);
+                    None
+                }
+            }
         };
         let execution = session.clone();
         let operation = request.name.to_string();
-        let result = {
+        let mut result = {
             let call = self.limit.layer(execution).oneshot(SessionCall {
                 request,
                 context,
@@ -29951,12 +31970,15 @@ impl SessionRouter {
             }
         };
         drop(change);
-        if operation == "screenshot"
-            && result
-                .as_ref()
-                .is_ok_and(|response| response.is_error != Some(true))
-        {
-            lock_plain(&session.screen).seen = before;
+        if let Some(look) = look {
+            let done = result
+                .as_mut()
+                .ok()
+                .filter(|response| response.is_error != Some(true));
+            let word = lock_plain(&session.screen).shot(&look, done.is_some());
+            if let (Some(word), Some(done)) = (word, done) {
+                name_shot(done, &word);
+            }
         }
         let result = if !start && !stop && result.is_err() {
             match session.check_liveness().await {
@@ -30016,9 +32038,15 @@ impl SessionRouter {
             Ok(result) => result,
             Err(mut error) => {
                 if kept_failed_start {
-                    error.message =
-                        format!("{}; retry session_stop with session_id={id}", error.message)
-                            .into();
+                    // Added here and not to the reason itself, which --stats counts
+                    // by its text.
+                    let log = sandbox_log_of(&error)
+                        .map_or_else(String::new, |path| format!("; sandbox log: {path}"));
+                    error.message = format!(
+                        "{}{log}; retry session_stop with session_id={id}",
+                        error.message
+                    )
+                    .into();
                     let mut data = error
                         .data
                         .take()
@@ -30127,7 +32155,6 @@ struct WireState {
     input: Vec<u8>,
     incoming: std::collections::HashSet<rmcp::model::RequestId>,
     outgoing: std::collections::HashSet<rmcp::model::RequestId>,
-    calls: LastCalls,
     paused: bool,
     reading: bool,
     parsing: bool,
@@ -30211,12 +32238,7 @@ impl SessionStdio {
         }
     }
     fn thaw(&self) {
-        {
-            let mut state = lock_plain(&self.state);
-            state.paused = false;
-            // What waited unread meanwhile has no true time of arrival.
-            state.calls = LastCalls::default();
-        }
+        lock_plain(&self.state).paused = false;
         self.changed.notify_waiters();
     }
     /// The session a tool call names, or the only one it can mean.
@@ -30291,18 +32313,9 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
             match item {
                 rmcp::model::JsonRpcMessage::Response(response) => {
                     state.incoming.remove(&response.id);
-                    if let rmcp::model::ServerResult::CallToolResult(result) = &response.result {
-                        let refused = result
-                            .structured_content
-                            .as_ref()
-                            .is_some_and(|data| data["status"] == "not_opened");
-                        let succeeded = result.is_error != Some(true);
-                        state.calls.answered(&response.id, succeeded, refused);
-                    }
                 }
                 rmcp::model::JsonRpcMessage::Error(error) => {
                     state.incoming.remove(&error.id);
-                    state.calls.answered(&error.id, false, false);
                 }
                 rmcp::model::JsonRpcMessage::Request(request) => {
                     state.outgoing.insert(request.id);
@@ -30377,20 +32390,16 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
                                 &mut request.request
                                 && let Some(session) = self.session_of(&call.params)
                             {
-                                if call.params.name == "viewer_open" {
-                                    let refusal =
-                                        state.calls.refusal(&session, std::time::Instant::now());
-                                    let arguments =
-                                        call.params.arguments.get_or_insert_with(Default::default);
+                                if call.params.name == "viewer_open"
+                                    && let Some(arguments) = call.params.arguments.as_mut()
+                                {
                                     // Both are between servers, not the agent's.
                                     arguments.remove("frame_ticket");
-                                    arguments.insert("refusal".to_owned(), refusal.into());
+                                    arguments.remove("window_open");
                                 }
-                                state.calls.received(
-                                    request.id.clone(),
-                                    session,
-                                    &call.params.name,
-                                );
+                                let for_paste = writes_host_clipboard(&call.params);
+                                call.extensions_mut()
+                                    .insert(AgentCall { session, for_paste });
                             }
                             if let rmcp::model::ClientRequest::CallToolRequest(call) =
                                 &mut request.request
@@ -30547,6 +32556,8 @@ struct ServerRestore {
     input: Vec<u8>,
     #[serde(default)]
     remote: RemoteRestore,
+    #[serde(default)]
+    viewers: std::collections::BTreeMap<String, viewer_end::State>,
 }
 
 fn retain_descriptor(
@@ -30609,9 +32620,12 @@ fn restore_state() -> anyhow::Result<Option<ServerRestore>> {
 }
 impl SessionRouter {
     async fn reattach(&self, state: ServerRestore) -> anyhow::Result<Vec<u8>> {
+        // First, so that the listeners get a goodbye when the rest fails.
+        self.remote.restore(state.remote, state.client).await;
         self.next
             .store(state.next, std::sync::atomic::Ordering::Relaxed);
         NEXT_BROWSER_LAUNCH.store(state.next_launch, std::sync::atomic::Ordering::Relaxed);
+        self.viewers.restore(state.viewers);
         for clipboard in state.clipboards {
             self.clipboards
                 .lock()
@@ -30774,7 +32788,6 @@ impl SessionRouter {
             self.entries()?.len(),
             std::process::id()
         );
-        self.remote.restore(state.remote, state.client).await;
         Ok(state.input)
     }
     async fn reexecute(
@@ -30784,6 +32797,7 @@ impl SessionRouter {
         executable: &Path,
     ) -> anyhow::Result<()> {
         use std::os::fd::AsRawFd;
+        ensure_program(executable)?;
         wire.freeze().await;
         if !self.control_calls.pause(REMOTE_HOLD_WAIT).await {
             eprintln!(
@@ -30888,6 +32902,7 @@ impl SessionRouter {
         }
         // Last, so the connections to other machines stand still only for the
         // exec itself.
+        let stamp = binary_stamp(executable);
         let (remote, _remote_hold) = self.remote.hold(executable).await;
         let remote_sockets: Vec<i32> = remote.hosts.iter().map(|host| host.fd).collect();
         let input = wire
@@ -30913,6 +32928,7 @@ impl SessionRouter {
             cleanup,
             input,
             remote,
+            viewers: self.viewers.saved(),
         };
         // Wallet and clipboard data stay in an anonymous descriptor, never in a workdir,
         // environment variable, log, or command line.
@@ -30956,6 +32972,9 @@ impl SessionRouter {
                 Ok(())
             });
         }
+        if binary_stamp(executable) != stamp {
+            anyhow::bail!("{} changed once more meanwhile", executable.display());
+        }
         let error = exec_on_main(command).await?;
         wire.thaw();
         Err(error.into())
@@ -30981,6 +33000,20 @@ fn source_stamp(root: &Path) -> Option<std::time::SystemTime> {
 fn binary_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.len(), metadata.modified().ok()?))
+}
+/// Refuses a file that the kernel does not execute itself, such as one that is
+/// still being written: `execvp` hands it to a shell, and the shell would take the
+/// place of this server and end.
+fn ensure_program(path: &Path) -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut magic = [0; 4];
+    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    anyhow::ensure!(
+        magic == *b"\x7fELF" || magic.starts_with(b"#!"),
+        "{} is not a program",
+        path.display()
+    );
+    Ok(())
 }
 async fn watch_reload(
     router: SessionRouter,
@@ -31063,6 +33096,7 @@ async fn watch_reload(
                 router.control_calls.resume();
                 eprintln!("reload: re-execution failed: {error}");
             }
+            // A file that has changed since then is another one, for the next look.
             binary = next;
         }
     }
@@ -31071,21 +33105,13 @@ async fn watch_reload(
 /// A pidfd watches the process, avoids PID reuse, and can be retained across
 /// hot reload even when another descendant keeps the client's stdin open.
 fn client_pidfd() -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
     let parent = nix::unistd::getppid();
     if parent.as_raw() <= 1 {
         return Err(std::io::Error::other(
             "no live launching client for this stdio server",
         ));
     }
-    // SAFETY: pidfd_open takes a PID and flags, with no pointer arguments.
-    let descriptor = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, parent.as_raw(), 0) };
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let descriptor = i32::try_from(descriptor).map_err(std::io::Error::other)?;
-    // SAFETY: pidfd_open returned a new descriptor, owned by this process.
-    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(descriptor) };
+    let owned = viewer_end::pidfd(parent.as_raw())?;
     if nix::unistd::getppid() != parent {
         return Err(std::io::Error::other(
             "launching client exited during watcher setup",
@@ -31127,18 +33153,103 @@ fn sweep_at_startup(display: DisplayConfig) {
     }
 }
 
-/// One peer of a `--listen` server, from handshake to the end of its
-/// connection. The peer's sessions end with the connection, as a stdio
-/// server's sessions end with its client.
+/// How long a listener keeps the sessions of a caller whose connection was
+/// lost, and how long that caller tries to come back (#1082).
+const REMOTE_KEEP: Duration = Duration::from_secs(600);
+
+fn remote_keep() -> Duration {
+    test_seconds("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS").unwrap_or(REMOTE_KEEP)
+}
+
+fn remote_reconnect_interval() -> Duration {
+    test_seconds("KWIN_MCP_TEST_REMOTE_RECONNECT_SECONDS").unwrap_or(REMOTE_RECONNECT_INTERVAL)
+}
+
+/// Seconds that a test gives in the environment of a debug build.
+fn test_seconds(name: &str) -> Option<Duration> {
+    cfg!(debug_assertions)
+        .then(|| std::env::var(name).ok())
+        .flatten()
+        .and_then(|seconds| seconds.parse().ok())
+        .map(Duration::from_secs)
+}
+
+/// The callers of a `--listen` server by their token, each with its sessions.
+#[derive(Clone, Default)]
+struct Callers(Arc<std::sync::Mutex<std::collections::BTreeMap<String, Caller>>>);
+
+struct Caller {
+    router: SessionRouter,
+    /// Expires the sessions and makes room with them, whether the caller is
+    /// connected or waited for.
+    keeper: tokio::task::JoinHandle<()>,
+    /// Ends the connection that has the sessions: the latest one.
+    connection: CancellationToken,
+}
+
+/// One connection of a caller.
+struct CallerConnection {
+    callers: Callers,
+    token: String,
+    router: SessionRouter,
+    /// Cancelled once a later connection of the caller has the sessions: it can
+    /// notice a loss first and come back before this side does.
+    replaced: CancellationToken,
+}
+
+impl Callers {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Caller>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// A new connection of the caller with `token`. It gets the caller's router
+    /// with its sessions, or `fresh` when the caller is not known here. The
+    /// connection before it ends first, so what still runs on it is known to
+    /// have no reader before this one asks what is there.
+    fn connected(&self, token: String, fresh: SessionRouter) -> CallerConnection {
+        let replaced = CancellationToken::new();
+        let mut callers = self.map();
+        let caller = callers.entry(token.clone()).or_insert_with(|| Caller {
+            keeper: tokio::spawn(fresh.clone().look_after()),
+            router: fresh,
+            connection: CancellationToken::new(),
+        });
+        std::mem::replace(&mut caller.connection, replaced.clone()).cancel();
+        CallerConnection {
+            callers: self.clone(),
+            token,
+            router: caller.router.clone(),
+            replaced,
+        }
+    }
+}
+
+impl CallerConnection {
+    /// Takes the caller out, unless a later connection has its sessions.
+    fn leave(&self) -> Option<Caller> {
+        let mut callers = self.callers.map();
+        // `connected` cancels it under the same lock.
+        if self.replaced.is_cancelled() {
+            return None;
+        }
+        callers.remove(&self.token)
+    }
+}
+
+/// One connection of a peer of a `--listen` server. A peer that says goodbye,
+/// or has no token, takes its sessions along. Those of a peer whose connection
+/// was lost wait for it, for [`REMOTE_KEEP`].
 async fn serve_listener_peer(
     router: SessionRouter,
+    callers: Callers,
     stream: tokio::net::TcpStream,
     address: std::net::SocketAddr,
     secret: Arc<remote::Secret>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    let transport = match remote::accept(stream, &secret).await {
-        Ok(remote::Accepted::Control(sink, stream)) => (sink, stream),
+    let (transport, token) = match remote::accept(stream, &secret).await {
+        Ok(remote::Accepted::Control(sink, stream, token)) => ((sink, stream), token),
         // A viewer's frame socket: the viewer_open call that carries the same
         // ticket on a control socket hands it to that session's frame sender.
         Ok(remote::Accepted::Frames { ticket, socket }) => {
@@ -31168,25 +33279,58 @@ async fn serve_listener_peer(
             return;
         }
     };
-    eprintln!("listen: {address} connected");
-    let reaper = tokio::spawn(router.clone().reap());
+    // A caller of an older build has no token, and nobody comes back for its sessions.
+    let returns = token.is_some();
+    let connection = callers.connected(token.unwrap_or_else(remote::new_ticket), router);
+    // A goodbye counts for the connection it came on.
+    let router = SessionRouter {
+        goodbye: Arc::default(),
+        ..connection.router.clone()
+    };
+    let mut goodbye = router.goodbye.subscribe();
+    let held = || router.entries().map_or(0, |sessions| sessions.len());
+    match held() {
+        0 => eprintln!("listen: {address} connected"),
+        held => eprintln!("listen: {address} came back for its {held} sessions"),
+    }
+    // Its requests learn from this token that the connection has ended.
+    let ended = connection.replaced.child_token();
     let served = tokio::select! {
-        served = router.clone().serve(transport) => Some(served),
+        served = router.clone().serve_with_ct(transport, ended) => Some(served),
         _ = stop.changed() => None,
     };
     match served {
         Some(Ok(service)) => tokio::select! {
-            _ = service.waiting() => {
-                eprintln!("listen: {address} disconnected; stopping the sessions it started");
-            }
+            () = connection.replaced.cancelled() => {}
+            _ = service.waiting() => {}
             _ = stop.changed() => {}
         },
         Some(Err(error)) => eprintln!("listen: MCP handshake with {address} failed: {error}"),
         None => {}
     }
-    reaper.abort();
-    let _ = reaper.await;
-    router.shutdown().await;
+    let mut why = "disconnected";
+    let waits =
+        returns && !*goodbye.borrow() && !*stop.borrow() && !connection.replaced.is_cancelled();
+    if waits && held() > 0 {
+        let keep = remote_keep();
+        eprintln!(
+            "listen: {address} disconnected; its {} sessions wait for it, {} s at most",
+            held(),
+            keep.as_secs()
+        );
+        tokio::select! {
+            () = connection.replaced.cancelled() => {}
+            // It can be read after the end of the connection it came on.
+            _ = goodbye.wait_for(|ends| *ends) => {}
+            () = tokio::time::sleep(keep) => why = "did not come back",
+            _ = stop.changed() => {}
+        }
+    }
+    let Some(caller) = connection.leave() else {
+        return;
+    };
+    eprintln!("listen: {address} {why}; stopping the sessions it started");
+    caller.router.end(caller.keeper).await;
 }
 
 /// How often a listener on a network looks whether its address is still there.
@@ -31218,7 +33362,7 @@ async fn accept_peer(
 }
 
 /// `--listen`: serve other machines' kwin-mcp servers over WebSocket. Every
-/// session belongs to the connection that started it; none outlives it.
+/// session belongs to the caller that started it.
 async fn run_listener(
     display: DisplayConfig,
     listen: remote::Listen,
@@ -31240,6 +33384,7 @@ async fn run_listener(
         eprintln!("listen: this machine has no address in {listen} yet; waiting for one");
     }
     let routers = SessionRouter::new(display);
+    let callers = Callers::default();
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut peers = tokio::task::JoinSet::new();
     signal_sender::watch();
@@ -31255,7 +33400,7 @@ async fn run_listener(
                     .and_then(|listener| listener.local_addr().ok())
                     .is_some_and(|address| listen.addresses().contains(&address));
                 // The connections over an address that is gone end by their
-                // keepalive, and their sessions with them.
+                // keepalive, and their callers come back over the new one.
                 if !held {
                     match bind_listener(&listen).await {
                         Ok(Some(new)) => listener = Some(new),
@@ -31268,6 +33413,7 @@ async fn run_listener(
                 Ok((stream, peer)) => {
                     peers.spawn(serve_listener_peer(
                         routers.for_listener_peer(),
+                        callers.clone(),
                         stream,
                         peer,
                         secret.clone(),
@@ -31319,12 +33465,10 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
     unsafe {
         nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_IGN);
     }
-    let (process_requests, mut process_commands) = tokio::sync::mpsc::unbounded_channel();
+    let (process_requests, process_commands) = tokio::sync::mpsc::unbounded_channel();
     PROCESS_REQUESTS
         .set(process_requests)
         .map_err(|_| "session process owner already exists")?;
-    let resumed = restored.is_some();
-    let resumed_client = restored.as_ref().and_then(|state| state.client.clone());
     sweep_at_startup(display);
     eprintln!(
         "kwin-mcp: display default {}x{}{}; viewer on demand",
@@ -31336,8 +33480,27 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
             ""
         },
     );
-    let keep_sessions = display.keep_sessions;
     let router = SessionRouter::new(display);
+    let served = serve_client(router.clone(), restored, client, process_commands).await;
+    if let Err(error) = &served {
+        // It ended before its regular end, which leaves nothing behind either.
+        begin_shutdown(format!("the server could not go on: {error}"));
+        router.remote.close().await;
+        router.shutdown().await;
+    }
+    served
+}
+
+/// Serves the client of a stdio server until one of the two ends.
+async fn serve_client(
+    router: SessionRouter,
+    restored: Option<ServerRestore>,
+    client: std::os::fd::OwnedFd,
+    mut process_commands: tokio::sync::mpsc::UnboundedReceiver<ProcessRequest>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let keep_sessions = router.display.keep_sessions;
+    let resumed = restored.is_some();
+    let resumed_client = restored.as_ref().and_then(|state| state.client.clone());
     let shutdown = router.clone();
     let input = match restored {
         Some(state) => router.reattach(state).await?,
@@ -31364,16 +33527,18 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
             },
         },
     };
-    if resumed {
-        service.peer().notify_tool_list_changed().await?;
+    if resumed && let Err(error) = service.peer().notify_tool_list_changed().await {
+        // A client that has gone ends this server below, as it does at any time.
+        eprintln!("reload: the client was not told of the new tools: {error}");
     }
+    tokio::spawn(shutdown.clone().tell_client(service.peer().clone()));
     let reload = tokio::spawn(watch_reload(
         shutdown.clone(),
         wire.clone(),
         service.peer().clone(),
     ));
     let cancellation = service.cancellation_token();
-    let reaper = tokio::spawn(shutdown.clone().reap());
+    let reaper = tokio::spawn(shutdown.clone().look_after());
     signal_sender::watch();
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -31486,9 +33651,7 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
     }
     reload.abort();
     let _ = reload.await;
-    reaper.abort();
-    let _ = reaper.await;
-    shutdown.shutdown().await;
+    shutdown.end(reaper).await;
     if let Some(session_control) = session_control {
         session_control.abort();
         let _ = session_control.await;
@@ -31907,6 +34070,20 @@ mod memory_limit_tests {
     }
 
     #[test]
+    fn idle_desktops_make_room_after_a_minute_unless_told_otherwise() -> Result<(), String> {
+        let idle = |values: &[&str]| {
+            parse_cli_args_from(values.iter().map(|value| (*value).to_owned()))
+                .map(|config| config.idle_reclaim.map(|idle| idle.as_secs()))
+        };
+        assert_eq!(idle(&[])?, Some(60));
+        assert_eq!(idle(&["--idle-reclaim", "15"])?, Some(15));
+        assert_eq!(idle(&["--idle-reclaim", "0"])?, None);
+        assert!(idle(&["--idle-reclaim"]).is_err());
+        assert!(idle(&["--idle-reclaim", "soon"]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn memory_limits_reject_zero_hard_limit_missing_values_and_overflow() {
         for values in [
             vec!["--memory-max", "0"],
@@ -32265,6 +34442,7 @@ mod instructions_tests {
                 memory_high: None,
                 memory_max: 0,
                 memory_swap_max: 0,
+                idle_reclaim: None,
                 viewer_frameless: false,
             });
             let text = server.get_info().instructions.unwrap_or_default();
@@ -32931,6 +35109,111 @@ mod launch_warning_tests {
 }
 
 #[cfg(test)]
+mod failed_start_log_tests {
+    use super::{
+        FAILED_START_LOGS, STARTUP_EXCERPT_BYTES, STARTUP_EXCERPT_LINES, keep_failed_start_log,
+        startup_log_excerpt,
+    };
+
+    const HOME: &str = "/home/someone";
+
+    #[test]
+    fn the_last_line_names_its_file_and_the_lines_before_name_none_below_home() {
+        let log = "kwin: cannot read /home/someone/My Files/a b.conf: No such file or directory\n\
+                   kwin: reading /home/someone/private.conf\n\
+                   kwin: moved /home/someone/one: to /home/someone/two\n\
+                   kwin: using /home/someones/x and /usr/share/x\n\
+                   \n\
+                   dbus-daemon: cannot open /home/someone/.config/bus.conf: Permission denied\n";
+        assert_eq!(
+            startup_log_excerpt(log, HOME),
+            (
+                "kwin: cannot read ~/…: No such file or directory\n\
+                 kwin: reading ~/…\n\
+                 kwin: moved ~/…\n\
+                 kwin: using /home/someones/x and /usr/share/x\n\
+                 dbus-daemon: cannot open ~/.config/bus.conf: Permission denied"
+                    .to_owned(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_line_of_the_program_that_gave_up_names_its_file_wherever_it_stands() {
+        let log =
+            "kwin-mcp: cannot run /home/someone/bin/bwrap: No such file or directory\nended\n";
+        assert_eq!(
+            startup_log_excerpt(log, HOME).0,
+            "kwin-mcp: cannot run ~/bin/bwrap: No such file or directory\nended"
+        );
+        let log = "bwrap: Can't find source path /home/someone/.config/app: No such file or directory\nholder: ended\n";
+        assert_eq!(
+            startup_log_excerpt(log, "/home/someone/").0,
+            "bwrap: Can't find source path ~/.config/app: No such file or directory\nholder: ended"
+        );
+    }
+
+    #[test]
+    fn without_a_home_every_path_stays() {
+        let log = "a: /etc/one: gone\nb: /etc/two: gone\n";
+        assert_eq!(startup_log_excerpt(log, "").0, log.trim_end());
+        assert_eq!(startup_log_excerpt(log, "/").0, log.trim_end());
+        assert_eq!(startup_log_excerpt("\n \n", HOME), (String::new(), false));
+    }
+
+    #[test]
+    fn a_long_log_is_cut_to_its_last_lines() {
+        let log: String = (0..STARTUP_EXCERPT_LINES + 5)
+            .map(|line| format!("line {line}\n"))
+            .collect();
+        let (excerpt, more) = startup_log_excerpt(&log, HOME);
+        assert!(more);
+        assert_eq!(excerpt.lines().count(), STARTUP_EXCERPT_LINES);
+        assert!(
+            excerpt.starts_with("line 5\n") && excerpt.ends_with("line 24"),
+            "{excerpt}"
+        );
+
+        let noise = "é".repeat(STARTUP_EXCERPT_BYTES);
+        let (excerpt, more) = startup_log_excerpt(&format!("{noise}\nthe reason\n"), HOME);
+        assert_eq!((excerpt.as_str(), more), ("the reason", true));
+        let (excerpt, more) = startup_log_excerpt(&format!("the reason {noise}"), HOME);
+        assert!(more && excerpt.starts_with("the reason é"), "{excerpt}");
+        assert!(excerpt.len() <= STARTUP_EXCERPT_BYTES, "{}", excerpt.len());
+    }
+
+    #[test]
+    fn the_newest_logs_are_kept_for_this_user_only() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("kwin-mcp-failed-{}", std::process::id()));
+        let folder = root.join("failed-starts");
+        let path = |number: usize| folder.join(format!("s1-{number}.log"));
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for number in 0..FAILED_START_LOGS + 2 {
+            keep_failed_start_log(&path(number), &format!("reason {number}\n"))?;
+            let age = std::time::Duration::from_secs(u64::try_from(number).unwrap_or(0));
+            std::fs::File::options()
+                .write(true)
+                .open(path(number))?
+                .set_modified(start + age)?;
+        }
+        assert!(
+            !path(0).exists() && !path(1).exists(),
+            "the oldest logs stayed"
+        );
+        assert_eq!(std::fs::read_dir(&folder)?.count(), FAILED_START_LOGS);
+        let newest = path(FAILED_START_LOGS + 1);
+        assert_eq!(std::fs::read_to_string(&newest)?, "reason 21\n");
+        let mode = |path: &std::path::Path| {
+            std::fs::metadata(path).map(|metadata| metadata.permissions().mode() & 0o777)
+        };
+        assert_eq!((mode(&folder)?, mode(&newest)?), (0o700, 0o600));
+        std::fs::remove_dir_all(&root)
+    }
+}
+
+#[cfg(test)]
 mod startup_report_tests {
     use super::{
         ClickRefusal, DisplayConfig, FindMatch, HOST_ACCESS_REPORT, KwinMcp, ResultView,
@@ -32958,6 +35241,7 @@ mod startup_report_tests {
             memory_high: None,
             memory_max: 0,
             memory_swap_max: 0,
+            idle_reclaim: None,
             viewer_frameless: false,
         })
     }
@@ -33032,6 +35316,26 @@ mod startup_report_tests {
         );
         assert_eq!(again(serde_json::json!({}), hang, 55), None);
         assert_eq!(again(serde_json::json!({}), "hard_timeout", 20), None);
+    }
+
+    #[test]
+    fn a_failed_start_leaves_its_reason_for_every_later_call() {
+        let service = server();
+        // Of the two ends of a start, only this one writes no lifecycle record to
+        // the state folder of the user who runs the test.
+        let error = rmcp::ErrorData::internal_error(
+            "sandbox exited; sandbox stderr: bwrap: no",
+            Some(serde_json::json!({
+                "sandbox_stderr_path": "/state/s1-1.log", "host_call_blocked": true,
+            })),
+        );
+        service.register_failed_start(&error);
+        let record = service.death_record().unwrap_or_default();
+        assert_eq!(record["sandbox_stderr_path"], "/state/s1-1.log");
+        assert_eq!(
+            super::death_summary_note(&record),
+            ": sandbox exited; sandbox stderr: bwrap: no"
+        );
     }
 
     #[test]
@@ -33338,6 +35642,73 @@ mod startup_report_tests {
         assert!(same.compact().get("resourceName").is_none());
     }
 
+    // #1063, #1105, #1106.
+    #[test]
+    fn only_the_word_of_the_last_screenshot_shows_that_the_agent_looked() {
+        use super::Screen;
+        let mut screen = Screen::default();
+        let refused = |screen: &Screen, word: Option<&str>, input, why: &str| {
+            let reason = screen.unseen(word, input).unwrap_or_default();
+            assert!(reason.contains(why), "{why:?} is not in {reason:?}");
+        };
+        refused(&screen, None, None, "No screenshot");
+        let look = screen.look();
+        let word = screen.shot(&look, true).unwrap_or_default();
+        assert_eq!(word.len(), 5);
+        assert_eq!(screen.unseen(Some(&word), None), None);
+        // An agent that called before it had the result does not know the word.
+        refused(&screen, None, None, "without shot");
+        refused(&screen, Some("?"), None, "not the word");
+        // The user was active before the screenshot, then during or after it.
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            screen.unseen(Some(&word), Some(std::time::UNIX_EPOCH)),
+            None
+        );
+        refused(&screen, Some(&word), Some(now), "user");
+        // Any later call, also one that began during the screenshot.
+        let look = screen.look();
+        screen.call("browser_read");
+        refused(&screen, Some(&word), None, "browser_read");
+        assert_eq!(screen.shot(&look, true), None);
+        refused(&screen, Some(&word), None, "browser_read");
+        // One that still changes the screen, and a screenshot that failed.
+        screen.changing += 1;
+        let look = screen.look();
+        assert_eq!(screen.shot(&look, true), None);
+        refused(&screen, None, None, "still ran");
+        screen.changing -= 1;
+        let look = screen.look();
+        assert_eq!(screen.shot(&look, false), None);
+        refused(&screen, None, None, "failed");
+    }
+
+    #[test]
+    fn a_screenshot_names_its_word_in_each_part_a_client_shows() {
+        let mut result = super::CallToolResult::success(vec![
+            super::Content::text("shot.png size=8x6"),
+            super::Content::text("{\"width\":8}"),
+        ]);
+        result.structured_content = Some(serde_json::json!({"width": 8}));
+        super::name_shot(&mut result, "ab12c");
+        let texts: Vec<String> = result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "shot.png size=8x6; shot=ab12c",
+                "{\"shot\":\"ab12c\",\"width\":8}"
+            ]
+        );
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"width": 8, "shot": "ab12c"}))
+        );
+    }
+
     #[test]
     fn viewer_input_pause_names_the_kind_and_the_time_left() -> std::io::Result<()> {
         use super::{VIEWER_INPUT_QUIET_PERIOD, recent_viewer_input};
@@ -33560,6 +35931,56 @@ mod startup_report_tests {
         assert_eq!(cause, "frame_not_paired_with_window");
         assert!(
             text.contains("several windows") && text.contains("caption"),
+            "{text}"
+        );
+        // A prompt that no window shows, as one of a tab behind another (#1110).
+        let unseen = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"not_seen_in_window_pictures"}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&unseen), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(text.contains("tab") && text.contains("retry"), "{text}");
+        // A popup of which KWin gave no picture is not called closed (#1122).
+        let untold = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"window_picture_unavailable",
+                "picture_error":"picture of window {front}: KWin did not answer"}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&untold), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(
+            text.contains("KWin did not answer") && text.contains("retry"),
+            "{text}"
+        );
+        // Two sites' prompts that the picture does not tell apart: both are named.
+        let rival = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"prompts_look_alike",
+                "prompt":"Sign in to shop.example", "other_prompts":["Sign in to mail.example"]}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&rival), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(
+            text.contains("'Sign in to shop.example' and 'Sign in to mail.example'"),
+            "{text}"
+        );
+        // With CDP the same button is listed from the page DOM too (#1084). Only
+        // one that accessibility lacks is known from there alone.
+        let (cause, text) = explain(None, false, &[dom.clone(), twin.clone()], &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(!text.contains("page DOM"), "{text}");
+        let only_dom = element(
+            "button",
+            "Wallet settings",
+            serde_json::json!({"backend":"cdp"}),
+        );
+        let (_, text) = explain(None, false, &[dom, twin, only_dom], &[], &[]);
+        assert!(
+            text.contains("button 'Wallet settings': known only from the page DOM"),
             "{text}"
         );
         // A search cut short is said, not reported as no match.
@@ -34240,7 +36661,7 @@ mod session_memory_warning_tests {
     use super::{
         BYTES_PER_GIB, CallToolResult, Content, McpError, SessionMemorySnapshot,
         SessionMemoryWarning, attach_memory_snapshot_to_failure, attach_memory_warning_to_result,
-        parse_memory_event, parse_pressure_avg10,
+        parse_keyed_value, parse_pressure_avg10,
     };
 
     #[test]
@@ -34435,10 +36856,10 @@ mod session_memory_warning_tests {
         assert_eq!(parse_pressure_avg10(pressure, "full"), Some(67.18));
         assert_eq!(parse_pressure_avg10(pressure, "some"), Some(99.0));
         assert_eq!(
-            parse_memory_event("low 0\nhigh 540602\nmax 1\n", "high"),
+            parse_keyed_value("low 0\nhigh 540602\nmax 1\n", "high"),
             Some(540602)
         );
-        assert_eq!(parse_memory_event("low 0\nhigh 0\n", "oom_kill"), None);
+        assert_eq!(parse_keyed_value("low 0\nhigh 0\n", "oom_kill"), None);
     }
 
     #[test]
@@ -34760,9 +37181,11 @@ mod ssh_config_tests {
 #[cfg(test)]
 mod ui_match_context_tests {
     use super::{
-        AtspiNode, FrameFacts, WindowSnapshot, find_ui_frame_window, find_ui_native_match,
-        find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
+        AtspiNode, FrameFacts, StackedWindow, WindowSnapshot, drawn_frame, find_ui_frame_window,
+        find_ui_native_match, find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
+        popup_surface, windows_above,
     };
+    use drawn_frame::{Bounds, DrawnFrame, Leaf, Look, Place};
 
     fn window() -> WindowSnapshot {
         WindowSnapshot {
@@ -34885,6 +37308,7 @@ mod ui_match_context_tests {
             name,
             bounds: (0, 0, 1920, 1080),
             pid,
+            app: 0,
         }
     }
 
@@ -34964,6 +37388,7 @@ mod ui_match_context_tests {
             name: "Who's using Chrome?",
             bounds: (0, 0, 800, 600),
             pid: Some(76),
+            app: 0,
         };
         assert_eq!(pairs(windows, &[small]), [None]);
         assert_eq!(pairs(windows, &[frame("", Some(76))]), [None]);
@@ -34996,6 +37421,277 @@ mod ui_match_context_tests {
         );
         // One of the two frames alone is no more certain.
         assert_eq!(pairs(&windows[..2], &frames[..1]), [None]);
+    }
+
+    /// #1131: KWin has a window for a menu, whose buffer geometry holds the shadow as the
+    /// accessible bounds do. That window does not cover the menu's own entries.
+    #[test]
+    fn issue1131_a_menu_is_found_in_its_own_window_and_not_covered_by_it() {
+        let browser = WindowSnapshot {
+            x: 640.0,
+            ..chrome_window("browser", "Shop - Google Chrome", true)
+        };
+        let menu = WindowSnapshot {
+            popup: true,
+            transient_for: Some("browser".to_owned()),
+            x: 1523.0,
+            y: 80.0,
+            w: 397.0,
+            h: 640.0,
+            stacking_order: 1,
+            ..chrome_window("menu", "", false)
+        };
+        let submenu = WindowSnapshot {
+            transient_for: Some("menu".to_owned()),
+            x: 1181.0,
+            y: 281.0,
+            w: 342.0,
+            h: 220.0,
+            stacking_order: 2,
+            ..menu.clone()
+        };
+        let stacked = |window: &WindowSnapshot, buffer| StackedWindow {
+            id: window.id.clone(),
+            pid: window.pid,
+            managed: true,
+            popup: window.popup,
+            transient_for: window.transient_for.clone(),
+            shown: true,
+            frame: [window.x, window.y, window.w, window.h],
+            buffer,
+        };
+        let stack = [
+            stacked(&browser, [640.0, 0.0, 1920.0, 1080.0]),
+            stacked(&menu, [1499.0, 68.0, 445.0, 688.0]),
+            stacked(&submenu, [1165.0, 265.0, 374.0, 264.0]),
+        ];
+        let own = (0, 0, 1920, 1080);
+        let found = |bounds| {
+            popup_surface(&stack, &browser, own, bounds).map(|surface| surface.id.as_str())
+        };
+        assert_eq!(found((859, 68, 445, 688)), Some("menu"));
+        assert_eq!(found((525, 265, 374, 264)), Some("submenu"));
+        // The popup of the address bar that is not open has no window.
+        assert_eq!(found((99, 25, 1064, 107)), None);
+
+        let windows = [submenu, menu, browser.clone()];
+        let entry = |bounds, surface: &StackedWindow| {
+            find_ui_native_match(
+                &node(bounds),
+                Some(&browser),
+                &windows_above(&windows, surface),
+                own,
+            )
+        };
+        let print = entry((883, 540, 397, 32), &stack[1]);
+        assert!(print["occluded"].is_null(), "{print}");
+        assert_eq!(print["mouse_coordinates_usable"], true);
+        assert_eq!(print["bounds"]["x"], 883.0);
+        // The submenu covers what lies below it.
+        let below = entry((700, 300, 100, 32), &stack[1]);
+        assert_eq!(below["occluded"], true, "{below}");
+        assert!(entry((541, 300, 342, 32), &stack[2])["occluded"].is_null());
+    }
+
+    /// #1110: Chrome's sign-in prompt has no window, and which one shows it is asked of
+    /// every shown window of its application, the active one first.
+    #[test]
+    fn issue1110_a_prompt_is_looked_for_in_the_shown_windows_of_its_application() {
+        let windows = [
+            chrome_window("twin-1", "Shop - Google Chrome", false),
+            chrome_window("twin-2", "Shop - Google Chrome", false),
+            chrome_window("front", "Settings - Google Chrome", true),
+            WindowSnapshot {
+                minimized: true,
+                ..chrome_window("away", "Mail - Google Chrome", false)
+            },
+            WindowSnapshot {
+                pid: 9,
+                ..chrome_window("editor", "Notes", false)
+            },
+        ];
+        let frames = [
+            frame("Shop - Google Chrome", Some(76)),
+            frame("Shop - Google Chrome", Some(76)),
+            frame("Settings - Google Chrome", Some(76)),
+            frame("Mail - Google Chrome", Some(76)),
+            FrameFacts {
+                app: 1,
+                ..frame("Notes", Some(9))
+            },
+            FrameFacts {
+                bounds: (851, 103, 389, 275),
+                ..frame("Sign in to shop.example", Some(76))
+            },
+        ];
+        let paired = pair_frames_with_windows(&windows, &frames);
+        assert!(paired[5].is_none());
+        let hosts: Vec<&str> = drawn_frame::hosts(&windows, &frames, &paired, 0)
+            .iter()
+            .map(|(window, _)| window.id.as_str())
+            .collect();
+        assert_eq!(hosts, ["front", "twin-1", "twin-2"]);
+    }
+
+    const WHOLE: Bounds = (0, 0, 1920, 1080);
+    const PROMPT: Bounds = (851, 103, 389, 275);
+
+    /// Chrome's sign-in prompt for a site, as the picture of `window` shows it: the
+    /// button and the account are there, and the title is as told.
+    fn sign_in<'a>(
+        window: &'a WindowSnapshot,
+        site: &str,
+        title: Bounds,
+        look: Look,
+    ) -> DrawnFrame<'a> {
+        let leaf = |name: &str, bounds, look| Leaf {
+            name: name.to_owned(),
+            bounds,
+            look,
+        };
+        let name = format!("Sign in to {site}");
+        DrawnFrame {
+            leaves: vec![
+                leaf(&name, title, look),
+                leaf("sam@example.test", (912, 196, 127, 23), Look::Filled),
+                leaf("Continue as Sam", (870, 235, 351, 40), Look::Filled),
+            ],
+            title: name,
+            bounds: PROMPT,
+            host: Some((window, WHOLE)),
+        }
+    }
+
+    /// The place of the frame `index` as a word: the window, or the titles it can be.
+    fn place(drawn: &[(usize, DrawnFrame)], index: usize) -> String {
+        place_beside(drawn, index, None)
+    }
+
+    /// The same with the address of the page that the window shows.
+    fn place_beside(drawn: &[(usize, DrawnFrame)], index: usize, page: Option<&str>) -> String {
+        match drawn_frame::place_of(drawn, index, page) {
+            None => "not drawn".to_owned(),
+            Some(Place::Shown(window, _)) => window.id.clone(),
+            Some(Place::Unseen) => "unseen".to_owned(),
+            Some(Place::Rivals(titles)) => format!("or {}", titles.join(", ")),
+        }
+    }
+
+    /// #1110: the prompts of two tabs can have one place, and the hidden one keeps its
+    /// bounds. What only one of them has at its place tells which one is shown.
+    #[test]
+    fn issue1110_the_shown_one_of_two_prompts_at_one_place_is_found() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        // The longer title is drawn: the bounds of the shorter one cut through it.
+        let shown = sign_in(&window, "shop.example", long, Look::Filled);
+        let hidden = sign_in(&window, "a.example", short, Look::Absent);
+        let drawn = [(3, shown), (5, hidden)];
+        assert_eq!(place(&drawn, 3), "front");
+        assert_eq!(place(&drawn, 5), "unseen");
+        assert_eq!(place(&drawn, 4), "not drawn");
+        // The shorter one is drawn, and does not fill the bounds of the longer one.
+        let hidden = sign_in(&window, "shop.example", long, Look::Drawn);
+        let shown = sign_in(&window, "a.example", short, Look::Filled);
+        let drawn = [(3, hidden), (5, shown)];
+        assert_eq!(place(&drawn, 3), "unseen");
+        assert_eq!(place(&drawn, 5), "front");
+        // Where the account signed in before, the prompt has no line about its data.
+        let terms = |look| Leaf {
+            name: "To continue, id.example will share your name".to_owned(),
+            bounds: (870, 288, 328, 23),
+            look,
+        };
+        for (look, first_time, returning) in [
+            (Look::Filled, "front", "unseen"),
+            (Look::Absent, "unseen", "front"),
+        ] {
+            let mut new = sign_in(&window, "shop.example", long, Look::Drawn);
+            new.leaves.push(terms(look));
+            let known = sign_in(&window, "a.example", long, Look::Drawn);
+            let drawn = [(3, new), (5, known)];
+            assert_eq!(place(&drawn, 3), first_time);
+            assert_eq!(place(&drawn, 5), returning);
+        }
+    }
+
+    /// #1110: where the picture leaves two prompts, the one is shown whose title names
+    /// the site of the page in front. The picture comes first.
+    #[test]
+    fn issue1110_the_page_in_front_tells_two_like_prompts_apart() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let title = (870, 122, 323, 23);
+        let prompt = |site: &str| sign_in(&window, site, title, Look::Drawn);
+        let page = Some("https://www.shop.example/cart");
+        let drawn = [
+            (3, prompt("shop.example")),
+            (5, prompt("mail.example")),
+            (6, prompt("mail.example")),
+        ];
+        assert_eq!(place_beside(&drawn, 3, page), "front");
+        assert_eq!(place_beside(&drawn, 5, page), "unseen");
+        let page = Some("https://mail.example/");
+        assert_eq!(place_beside(&drawn, 3, page), "unseen");
+        assert_eq!(place_beside(&drawn, 5, page), "front");
+        // A picture that decides is not overruled.
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        let drawn = [
+            (3, sign_in(&window, "shop.example", long, Look::Filled)),
+            (5, sign_in(&window, "mail.example", short, Look::Absent)),
+        ];
+        assert_eq!(place_beside(&drawn, 3, page), "front");
+        assert_eq!(place_beside(&drawn, 5, page), "unseen");
+    }
+
+    /// #1110: Chrome 152 gives every title the width of the prompt, so the prompts of
+    /// two sites can differ in nothing but their words. A sign-in cannot be taken back.
+    #[test]
+    fn issue1110_two_prompts_that_look_alike_are_both_named() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let title = (870, 122, 323, 23);
+        let prompt = |site: &str| sign_in(&window, site, title, Look::Drawn);
+        let drawn = [(3, prompt("shop.example")), (5, prompt("mail.example"))];
+        assert_eq!(place(&drawn, 3), "or Sign in to mail.example");
+        assert_eq!(place(&drawn, 5), "or Sign in to shop.example");
+        // Both titles seem to be there, or neither does.
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        for look in [Look::Filled, Look::Absent] {
+            let drawn = [
+                (3, sign_in(&window, "shop.example", long, look)),
+                (5, sign_in(&window, "a.example", short, look)),
+            ];
+            assert_eq!(place(&drawn, 3), "or Sign in to a.example");
+            assert_eq!(place(&drawn, 5), "or Sign in to shop.example");
+        }
+        // Neither does a page that both titles name, or none, or a page without a host.
+        for page in [
+            "https://mail.shop.example.test/",
+            "https://id.example/",
+            "file:///tmp/shop.example",
+        ] {
+            let prompt = |site: &str| prompt(&format!("{site} with id.example"));
+            let drawn = [(3, prompt("shop.example")), (5, prompt("mail.example"))];
+            assert_eq!(
+                place_beside(&drawn, 3, Some(page)),
+                "or Sign in to mail.example with id.example",
+                "{page}"
+            );
+        }
+        // Two tabs of one site have one prompt: it signs in to that site either way.
+        let drawn = [(3, prompt("shop.example")), (5, prompt("shop.example"))];
+        assert_eq!(place(&drawn, 3), "front");
+        // The other one is at another place, or no window shows it.
+        let elsewhere = DrawnFrame {
+            bounds: (115, 76, 334, 292),
+            ..prompt("mail.example")
+        };
+        let unseen = DrawnFrame {
+            host: None,
+            ..prompt("mail.example")
+        };
+        let drawn = [(3, prompt("shop.example")), (5, elsewhere), (6, unseen)];
+        assert_eq!(place(&drawn, 3), "front");
+        assert_eq!(place(&drawn, 6), "unseen");
     }
 
     /// #882: a caller asks for the role "text" when it means words on the screen.
@@ -35302,10 +37998,14 @@ mod browser_substitute_tests {
 
         /// Runs `name` through the wrapper as launch_app does.
         fn run(&self, name: &str) -> std::io::Result<Ran> {
+            self.run_with(name, &["about:blank"])
+        }
+
+        fn run_with(&self, name: &str, arguments: &[&str]) -> std::io::Result<Ran> {
             let marker = self.root.join("browser-launch-0");
             let mut command = std::process::Command::new(self.bin.join(name));
             command
-                .arg("about:blank")
+                .args(arguments)
                 .env(
                     "PATH",
                     format!("{}:{}", self.bin.display(), self.stubs.display()),
@@ -35334,6 +38034,33 @@ mod browser_substitute_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// #1085: the notice of an old Chrome takes the keyboard. Chrome reads the last
+    /// --disable-features alone, so the caller's has to switch it off as well.
+    #[test]
+    fn the_update_notice_stays_off_beside_the_callers_own_features() -> std::io::Result<()> {
+        let machine = Machine::with("notice", &["google-chrome-stable"])?;
+        let last = |ran: &Ran| {
+            ran.argv
+                .iter()
+                .rev()
+                .find_map(|argument| argument.strip_prefix("--disable-features="))
+                .map(|features| features.split(',').map(str::to_owned).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let ours = last(&machine.run("google-chrome-stable")?);
+        assert!(
+            ours.contains(&"OutdatedBuildDetector".to_owned()),
+            "{ours:?}"
+        );
+        let ran = machine.run_with(
+            "google-chrome-stable",
+            &["--disable-features=Translate,Vulkan", "about:blank"],
+        )?;
+        assert_eq!(last(&ran), ["Translate", "Vulkan", "OutdatedBuildDetector"]);
+        assert!(ran.has("about:blank"));
+        Ok(())
     }
 
     /// The --listen host of the issue: Chromium alone, for a caller whose
@@ -36136,7 +38863,7 @@ mod chrome_profile_tests {
 #[cfg(test)]
 mod session_reach_tests {
     use super::host_folders::Kind;
-    use super::{mdns_socket_bind, prepare_overlay_plan};
+    use super::{is_home_view, mdns_socket_bind, prepare_overlay_plan};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
 
@@ -36145,6 +38872,66 @@ mod session_reach_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root)?;
         Ok(root)
+    }
+
+    #[test]
+    fn a_view_of_home_is_a_mount_of_home_without_mounts_below_it() -> anyhow::Result<()> {
+        let root = scratch("home-view")?;
+        let (home, view, other) = (root.join("home"), root.join("view"), root.join("other"));
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&other)?;
+        // A link stands in for the mount, which leads to the same directory.
+        std::os::unix::fs::symlink(&home, &view)?;
+        let mounted = |path: &std::path::Path| {
+            procfs::process::MountInfo::from_line(&format!(
+                "40 30 8:1 / {} ro,relatime - ext4 /dev/sda1 rw",
+                path.display()
+            ))
+        };
+        assert!(is_home_view(&home, &view, &[mounted(&view)?]));
+        assert!(!is_home_view(&home, &view, &[]), "nothing is mounted there");
+        assert!(
+            !is_home_view(&home, &view, &[mounted(&view)?, mounted(&view.join("a"))?]),
+            "the kernel would refuse an overlay over it"
+        );
+        assert!(
+            !is_home_view(&home, &other, &[mounted(&other)?]),
+            "a mount of another directory, or an unmounted view's empty mount point"
+        );
+        assert!(!is_home_view(&home, &root.join("absent"), &[]));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_mount_below_home_splits_the_overlay_only_without_a_view() -> anyhow::Result<()> {
+        let root = scratch("split")?;
+        let (home, twin) = (root.join("home"), root.join("twin"));
+        for entry in 0..20 {
+            std::fs::create_dir_all(home.join(format!("entry-{entry}/below")))?;
+        }
+        let whole = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[])?;
+        assert_eq!(whole.overlays.len(), 1);
+        assert_eq!(whole.home_layout(&home), "one overlay");
+        let mount = procfs::process::MountInfo::from_line(&format!(
+            "40 30 0:50 / {} rw,relatime - tmpfs none rw",
+            home.join("entry-7/below").display()
+        ))?;
+        let split = prepare_overlay_plan(&home, &twin, &[mount], &[], &[], &[])?;
+        assert_eq!(split.overlays.len(), 19, "one for each other entry");
+        assert!(split.home_layout(&home).starts_with("19 overlays"));
+        // Only the overlay over HOME has to be over HOME itself: the others may
+        // lose their folder, and this one would show an empty HOME.
+        let checked = |plan: &super::OverlayPlan| {
+            plan.host_folders(&home)
+                .into_iter()
+                .filter_map(|folder| folder.same_as)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(checked(&whole), [home.clone()]);
+        assert!(checked(&split).is_empty());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

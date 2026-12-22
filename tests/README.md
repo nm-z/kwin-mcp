@@ -1,5 +1,27 @@
 # Real-system test storage
 
+## At GitHub, for every pull request
+
+`.github/workflows/desktop.yml` builds the commit once and runs clippy, fmt, the unit
+tests and every case of `tests/*.rs` on GitHub's standard runner. The summary of the run
+names the result of each case. The artifact `results-N` has the log of each case of job N, and the journal and
+the screenshots of those that failed.
+
+Each case boots a virtual machine of its own with Arch Linux, a user manager and KWin,
+and ends with it, so it finds nothing that another case left. `ci/Makefile` has the
+steps, `ci/Dockerfile` the packages and `ci/guest/` the services of that machine. A case
+may use `sudo -n` there, load modules and fill `/tmp`. It has six minutes.
+
+- A new case needs no entry anywhere: the test programs are asked for their tests.
+- A test that another one starts says so at the start of its `ignore` text: `helper`,
+  `invoked`, `host graphical socket fixture` or `the stand-in compositor`.
+- `ci/not-run.tsv` names the cases that need what the runner cannot have, each with its
+  reason. They are shown as not run. So is a case that says `skipped: REASON` itself.
+- A case that fails stays red. To run the failed jobs of a run again:
+  `gh run rerun RUN --failed`.
+
+## One file after the other
+
 `tests/browser_navigate_e2e.rs` drives `browser_navigate` in fresh sessions
 against a local HTTP server that records what Chrome asked for, so each result
 is checked against the request Chrome made: one test per report of #908 without
@@ -47,9 +69,40 @@ paragraph. In an editor with 21,000
 paragraphs the result is unverified and says why, after one read at most. The
 counts come from the server's log; the times are printed and are no condition. `KWIN_MCP_E2E_SERVER` runs it against another server.
 
+`remote_session_e2e::a_session_and_its_application_outlive_a_lost_connection`
+puts a small proxy between server and listener and cuts it twice, once so that the
+listener learns of it and once so that it does not. The session and its window are
+the same afterwards, and another server with the same shared secret does not see
+them. `KWIN_MCP_TEST_REMOTE_KEEP_SECONDS` shortens the 10 minutes in a debug build.
+`a_start_whose_connection_is_lost_leaves_no_desktop` cuts it during a start, and
+`a_stop_under_way_is_finished_when_its_caller_comes_back_or_leaves` has a caller come
+back and leave, and a local server end, while a desktop of theirs expires. In `a_gap_that_ends_no_connection_is_noticed_and_outlived` the server's only
+way is a `pasta` that is stopped, so nothing but the keepalive tells of the gap.
+Five more are about a server that is replaced or gives up:
+`a_reload_that_fails_keeps_the_sessions`,
+`an_older_build_takes_no_session_that_it_could_not_come_back_for`,
+`a_client_that_leaves_during_a_reload_takes_its_sessions_along`,
+`a_session_that_was_given_up_is_stopped_at_its_listener` and
+`a_second_loss_has_a_time_of_its_own`. `KWIN_MCP_TEST_REMOTE_RECONNECT_SECONDS` sets
+the time between two dials in a debug build.
+`KWIN_MCP_E2E_SERVER` runs the file against another server, and with
+`KWIN_MCP_E2E_EVIDENCE` the logs of its servers and listeners stay in that directory.
+
 `remote_session_e2e::a_listener_on_a_network_follows_the_address_of_its_machine`
 starts `--listen 10.78.0.0/24` in a network namespace of its own, without an
 address first, then with one, then with another. It needs no desktop.
+
+`tests/network_recording_e2e.rs` records a real Chrome with `network_start` and
+`network_stop` while a page on a local server goes through every kind of
+request (#1026): redirects, 304, memory cache, eight 20 MB responses, POST
+bodies, preflight, blocked, refused, cancelled and pending requests, frames,
+workers, a popup, a WebSocket, an EventSource and a navigation. The server logs
+each request and body, and the capture is compared with that log. Two more cases
+open DevTools beside the page, let its own HAR writer export the same page load,
+and look up each of its values in the capture, once on the local server and once
+on a public site, for which the machine needs the internet. They are run the
+same way; `KWIN_MCP_E2E_EVIDENCE` keeps the captures, which hold made-up data and
+what the public site sends to a new profile.
 
 `tests/default_profile_cdp_e2e.rs` covers the CDP port on the default profile
 of Google Chrome and Microsoft Edge (#948), each case on a synthetic profile in
@@ -59,7 +112,10 @@ and three kinds of second launch that all reach the one running browser),
 `--profile-directory`, the profile picker, the host shape the issue came from
 (`CHROME_CONFIG_HOME` already set and a launcher flags file that names the data
 directory), `cdp: false`, and a stand-in for a Chrome that resolves the linked
-default, which the session answers by unlinking it. Two cases open a page as an
+default, which the session answers by unlinking it. Two cases navigate a Chrome
+without a port through accessibility (#1109): one whose session has 15 % of a
+processor, set as `CPUQuota` on its scope, has to land; one that is stopped with
+SIGSTOP is given up after 10 s, and at once when it is killed. Two cases open a page as an
 `--app` window (#1069): one reads and navigates it through CDP, also after the
 time in which an old Chrome opens its update notice (#1079); the other opens
 the same page as an `--app` window of a second browser that has no port, and
@@ -68,6 +124,12 @@ Edge case runs when `microsoft-edge-stable` is on PATH or `KWIN_MCP_E2E_EDGE`
 names an Edge launcher (an unpacked `.deb`'s `opt/microsoft/msedge/microsoft-edge`
 on a path a session sees, such as under `/var/tmp`), and reports itself skipped
 otherwise.
+
+`tests/home_overlays_e2e.rs` starts sessions on a made-up HOME with 500 folders and
+a mount below one of them (#1094), and counts the session's overlays with and
+without root's view of HOME. A user namespace around the server stands in for
+root. The server has to be a debug build, which takes another path for the view.
+It is run the same way.
 
 `tests/caption_titles_e2e.rs` opens made-up PDFs and pages from 127.0.0.1 whose
 titles hold characters that KWin's caption lacks (#1068) or are longer than the
@@ -94,6 +156,21 @@ multiline UTF-8 field receipts and independently receives the complete values
 through ordinary HTML form POSTs to a local Ruby fixture. It also verifies that
 a generated-secret selection returns only protected/unverified paste metadata.
 The fixture submits no external form and cleans up its own desktop.
+
+`tests/memory_pressure_e2e.rs` checks that an idle desktop outlives a memory stall
+(#1066). A Chrome tab holds hundreds of MiB and a draft; a job outside the session then
+takes more RAM than is free, while a watchdog ends every session after 1 s of stall in
+2 s. The cases are a host low on RAM, a host with RAM to spare, and one so short of it
+that the desktop is frozen. That one comes twice: with a job that starts 45 s after the
+last request, and with one that waits until the desktop is in swap. A desktop that is
+still being written when the RAM runs out is lost, so the first depends on the speed of
+the swap. A last case uses up RAM and swap and checks that one of three desktops is
+stopped for it. They refuse to run on a machine with 6 GiB of RAM or more: boot a
+virtual machine with 2432 MiB, 4 GiB of swap on a disk of its own, KWin, Chrome, a
+compiler and passwordless sudo, and run the test binary there as the user of a systemd
+session, with `--test-threads=1`. With the server of 3a7f43a and
+`KWIN_MCP_E2E_EXPECT=ended` the first four check that the same job ended the desktop
+before. No case covers several servers on one host.
 
 The Rust lifecycle harness and Ruby fixtures use `KWIN_MCP_TEST_TMPDIR`,
 then `TMPDIR`, then `/var/tmp` as the fixture parent. The lifecycle harness
@@ -154,6 +231,8 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   exited owner;
 - the owner re-executes while another server forwards calls to it: the running
   call finishes first and the next one is retried;
+- the desktop whose clipboard a server filled ends: an update still reaches that
+  server (#1127);
 - `session_stop` with a stopped compositor, with processes that ignore
   SIGTERM, and with a browser that does not exit (needs Google Chrome) answers
   within its bounds, lists its stages, and leaves nothing of the session
@@ -182,9 +261,11 @@ and `DBUS_SESSION_BUS_ADDRESS` unset to exercise the validated host fallback fro
 
 The default mode must return the actual UID-map refusal, structured stderr and
 namespace guidance while retaining its workdir. The `--autoclean` mode must
-return the same diagnostics after deleting its workdir and disk twin. The tests
-independently read the retained sandbox log, clear the failed session handle,
-and require successful server exit on stdin EOF. All fixture files are private
+return the same diagnostics after deleting its workdir and disk twin, and keep
+the log under `XDG_STATE_HOME` (#1116). The tests independently read the sandbox
+log that the error names, ask for the windows of the failed handle, which must
+name the same reason, clear that handle, and require successful server exit on
+stdin EOF. All fixture files are private
 and removed afterward; no desktop is started.
 
 In the other three the stand-in waits while the test removes a folder of
@@ -322,7 +403,11 @@ and temp root. Chrome and the ordinary desktop dependencies are required.
 
 ## Typing and paste targets
 
-`tests/typing_targets_e2e.rs` has four ignored cases. One types into an `--app`
+`tests/typing_targets_e2e.rs` has six ignored cases.
+`a_paste_into_konsole_reports_what_it_did_however_late` stops Konsole alone for 1.5
+seconds in the middle of a paste (#1111): plain text, a control character and 9,000
+characters each give the same result as without the stop.
+`a_paste_into_xterm_arrives_and_stays_unverified` pastes into an X11 window. One types into an `--app`
 window, which is refused without a focused field like any browser window (#1088);
 one gives an Electron app that calls itself Chrome the CDP port, and checks that the
 page tools refuse it and that it takes keys like any application (#1089). The Chrome case types into
@@ -442,8 +527,8 @@ running the old build.
   run's.
 - `a_reexecution_into_a_binary_without_the_handover_closes_the_connection`:
   the server's binary is replaced by the same build with one byte of
-  `remote::ADOPTS_CONTROL_MARK` changed, which the running server takes for a
-  build that would not continue on its sockets. It re-executes without them:
+  `remote::ADOPTS_CONTROL_MARK` and one of `remote::COMES_BACK_MARK` changed,
+  which the running server takes for a build from before both. It re-executes without them:
   the listener logs the disconnect within 5 seconds and stops the session,
   `session_list` shows it as `connection_lost` with its host, and
   `session_stop` clears it.
@@ -526,3 +611,7 @@ two private PipeWire daemons with their own WirePlumber and a bare
 `dbus-run-session` on PATH. `a_confined_server_links_no_host_socket_and_its_viewer_opens`
 runs the server under `unshare --user --map-current-user`, which needs
 unprivileged user namespaces.
+`a_clipboard_write_reaches_a_desktop_that_was_started_again` gives two desktops the
+same name, one after the other (#1127), and
+`a_viewer_opens_although_the_clipboard_cannot_be_filled` stops the compositor of the
+desktop until the server has given its clipboard up.
