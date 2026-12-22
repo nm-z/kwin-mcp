@@ -45,11 +45,12 @@ COPY guest/fstab guest/locale.conf /etc/
 COPY guest/uinput.rules /etc/udev/rules.d/60-uinput.rules
 COPY guest/any.network /etc/systemd/network/
 COPY guest/case.service /etc/systemd/system/
+COPY guest/avahi.conf /etc/systemd/system/avahi-daemon.service.d/online.conf
 COPY guest/compositor.service guest/filtered-bus.service guest/desktop-case.service /etc/systemd/user/
 COPY --chmod=440 guest/sudoers /etc/sudoers.d/tester
-RUN useradd --create-home --uid 1000 --groups input,video,render tester \
+RUN useradd --create-home --uid 1000 --groups input,video,render,uucp tester \
 	&& mkdir -p /share /build /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester \
-	&& systemctl enable case.service systemd-networkd.service avahi-daemon.service \
+	&& systemctl enable case.service systemd-networkd.service \
 	&& systemctl mask systemd-firstboot.service getty.target systemd-homed.service systemd-userdbd.socket \
 	&& sed -i "s/^hosts: /hosts: files mdns_minimal [NOTFOUND=return] /" /etc/nsswitch.conf \
 	&& cp /usr/lib/modules/*/vmlinuz /boot/vmlinuz-linux && ls -la /boot
