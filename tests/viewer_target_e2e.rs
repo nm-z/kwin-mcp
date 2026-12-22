@@ -338,9 +338,9 @@ fn close_window(desk: &mut Server, session: &str) {
                     .is_some_and(|shown| shown.starts_with(&title))
             })
         })
-        .unwrap_or_else(|| panic!("no viewer window: {windows}"))["id"]
-        .clone();
-    desk.tool("window_activate", json!({"window_id":window}));
+        .unwrap_or_else(|| panic!("no viewer window: {windows}"));
+    assert_eq!(window["resourceClass"], "kwin-viewer", "{window}");
+    desk.tool("window_activate", json!({"window_id":window["id"]}));
     let pressed = desk.tool("keyboard_key", json!({"key":"alt+F4"}));
     assert!(pressed["error"].is_null(), "{pressed}");
 }
