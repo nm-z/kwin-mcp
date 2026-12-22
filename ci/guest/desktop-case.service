@@ -9,7 +9,7 @@ TimeoutStartSec=infinity
 WorkingDirectory=/build/source
 EnvironmentFile=/var/case/case
 Environment=WAYLAND_DISPLAY=wayland-ci SHELL=/bin/sh CARGO_MANIFEST_DIR=/build/source KWIN_MCP_BUILD_NUMBER=1
-Environment=KWIN_MCP_E2E=1 KWIN_MCP_E2E_EVIDENCE=/var/case/evidence
+Environment=KWIN_MCP_E2E=1 KWIN_MCP_E2E_EVIDENCE=/var/case/evidence KWIN_MCP_TEST_ARTIFACT_DIR=/var/case/evidence
 Environment=KWIN_MCP_E2E_SERVER=/build/target/debug/kwin-mcp KWIN_MCP_TEST_BINARY=/build/target/debug/kwin-mcp
 Environment=KWIN_MCP_TEST_DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/filtered-bus
 Environment=KWIN_MCP_E2E_EDGE=/opt/edge/opt/microsoft/msedge/microsoft-edge
@@ -19,5 +19,5 @@ Environment=NODEVICE_SELECT=1
 Environment=RUSTUP_HOME=/opt/rustup RUSTUP_TOOLCHAIN=nightly-2026-08-12 CARGO_HOME=/build/cargo CARGO_PROFILE_RELEASE_OPT_LEVEL=0
 StandardOutput=append:/var/case/log
 StandardError=append:/var/case/log
-ExecStart=/usr/bin/timeout --kill-after=10 ${LIMIT} ${PROGRAM} --nocapture $WORDS
+ExecStart=/usr/bin/timeout --kill-after=10 ${LIMIT} ${PROGRAM} $WORDS
 ExecStopPost=/usr/bin/sh -c 'echo "$SERVICE_RESULT $EXIT_STATUS" > /var/case/result'

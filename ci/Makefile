@@ -79,6 +79,11 @@ mine := $(if $(SHARD),$(shell awk -F'\t' -v shard=$(SHARD) -v shards=$(SHARDS) '
 case = $(subst +,::,$(patsubst ran/%,%,$@))
 program = $(firstword $(subst ::, ,$(case)))
 test = $(patsubst $(program)::%,%,$(filter $(program)::%,$(case)))
+# What the machine starts: the whole unit program, or one test of a program.
+start = PROGRAM=/build/$(if $(filter unit/%,$(program)),,tests/)$(program)\nWORDS=--nocapture $(if $(test),--include-ignored --test-threads=1 --exact $(test))
+# This case fills a small /tmp of its own, which its script makes.
+ran/session_lifecycle_e2e+screenshot_at_full_workdir_keeps_desktop_inspection_available: \
+	start = PROGRAM=/build/source/tests/screenshot_storage_e2e.sh\nWORDS=/build/target/debug/kwin-mcp /build/tests/session_lifecycle_e2e /var/case/evidence
 # What a case gets, and what those of one file need instead.
 LIMIT = 360
 RAM = 6G
@@ -91,7 +96,7 @@ $(filter ran/memory_pressure_e2e+%,$(mine)): RAM = 2432M
 run: $(mine)
 $(mine):
 	@mkdir -p $@
-	@printf 'LIMIT=$(LIMIT)\nPROGRAM=/build/%s\nWORDS=%s\n' '$(if $(filter unit/%,$(program)),,tests/)$(program)' '$(if $(test),--include-ignored --test-threads=1 --exact $(test))' > $@/case
+	@printf 'LIMIT=$(LIMIT)\n$(start)\n' > $@/case
 	@timeout --kill-after=10 $$(($(LIMIT) + 120)) qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m $(RAM) -nographic -vga none -no-reboot \
 		-kernel machine/kernel -initrd machine/initramfs \
 		-append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=false mitigations=off panic=-1 modules_load=$(MODULES)' \
