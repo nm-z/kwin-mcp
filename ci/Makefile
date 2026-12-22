@@ -61,7 +61,10 @@ disk:
 
 # A case is ran/FILE+NAME here: make has a meaning of its own for colons. A unit program
 # is unit/NAME, and all of its tests are one case.
-mine := $(if $(SHARD),$(shell awk -F'\t' -v only='$(CASES)' '$$2 == "" && $$1 ~ only && ++n % $(SHARDS) == $(SHARD) % $(SHARDS) { gsub(/::/, "+", $$1); print "ran/" $$1 }' cases))
+# The unit tests of the library code pictures for minutes, and have the job SHARD=library.
+mine := $(if $(SHARD),$(shell awk -F'\t' -v only='$(CASES)' -v shard=$(SHARD) -v shards=$(SHARDS) '$$2 == "" && $$1 ~ only { \
+	alone = $$1 == "unit/kwin_mcp"; if (shard == "library" ? !alone : alone || ++n % shards != shard % shards) next; \
+	gsub(/::/, "+", $$1); print "ran/" $$1 }' cases))
 case = $(subst +,::,$(patsubst ran/%,%,$@))
 program = $(firstword $(subst ::, ,$(case)))
 test = $(patsubst $(program)::%,%,$(filter $(program)::%,$(case)))
@@ -70,6 +73,7 @@ LIMIT = 360
 RAM = 6G
 GRAPHICS :=
 MODULES := uinput,fuse,vgem
+ran/unit/kwin_mcp: LIMIT = 1200
 $(filter ran/memory_pressure_e2e+%,$(mine)): LIMIT = 600
 $(filter ran/memory_pressure_e2e+%,$(mine)): RAM = 2432M
 .PHONY: $(mine)
