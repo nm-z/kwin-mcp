@@ -663,6 +663,58 @@ fn the_agent_hears_that_the_user_closed_the_viewer() {
     );
 }
 
+// The review of #1101: the desktop started again under the same name, so the
+// server's clipboard connection to it is dead. The viewer opens all the same,
+// the result says that the clipboard was not filled, and the server knows the
+// viewer it opened.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn a_viewer_opens_although_the_clipboard_cannot_be_filled() {
+    require_e2e();
+    let fixture = Fixture::new("clip");
+    let home = fixture.home();
+    let display = fixture.0.join("display");
+    let mut desk = Server::start(&home, &[], &["--autoclean"], &[]);
+    let (first, first_dir) = desk.session(1280, 800);
+    std::os::unix::fs::symlink(first_dir.join("wayland-0"), &display).expect("name the desktop");
+    let name = display.to_str().expect("desktop name");
+    let mut server = Server::start(&home, &[], &["--autoclean"], &[("WAYLAND_DISPLAY", name)]);
+    let (session, _workdir) = server.session(800, 600);
+    let filled = server.tool(
+        "clipboard_write",
+        json!({"session_id":session, "target":"host", "text":"before"}),
+    );
+    assert!(filled["error"].is_null(), "{filled}");
+
+    let stopped = desk.tool("session_stop", json!({"session_id":first}));
+    assert!(stopped["error"].is_null(), "{stopped}");
+    let (_second, second_dir) = desk.session(1280, 800);
+    std::fs::remove_file(&display).expect("unname the desktop");
+    std::os::unix::fs::symlink(second_dir.join("wayland-0"), &display).expect("name it again");
+
+    server.look(&session);
+    let shown = server.tool(
+        "viewer_open",
+        json!({"session_id":session, "clipboard":"246813"}),
+    );
+    opened(&shown);
+    assert!(
+        shown["result"]["structuredContent"]["clipboard_error"].is_string(),
+        "{shown}"
+    );
+    let waiting = on_end(&shown);
+    let closed = server.tool("viewer_close", json!({"session_id":session}));
+    assert_eq!(
+        closed["result"]["structuredContent"]["status"], "closed",
+        "{closed}"
+    );
+    let line = heard(waiting);
+    assert!(
+        line.starts_with("viewer: closed by the agent at "),
+        "{line}"
+    );
+}
+
 // #1081: every other end of a viewer, each with its own word.
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]

@@ -196,6 +196,7 @@ A successful `org.kde.kwin.Script.run` response does not verify the resulting wi
 | `crashed` | The viewer failed, or another program ended it; `detail` has the error, exit status or signal. |
 | `connection_lost` | The viewer lost the session's picture, the connection to the session's machine, or the desktop it was on, and the session did not end with it. |
 | `session_ended` | The session stopped, expired or died, or its server exited. |
+| `not_reopened` | `viewer_open` closed a viewer that did not answer for a new one, and the new one did not open. |
 
 The agent hears it in three ways:
 
@@ -203,7 +204,7 @@ The agent hears it in three ways:
 - Every result and error of that session starts with the viewer's state, from `viewer_open` until `viewer_close`: `viewer: open since …`, or the line above. Structured results have it in `_viewer`. `clipboard_write target=host` also says when no viewer is open to paste into.
 - The client gets a `notifications/message` with logger `viewer`.
 
-When what the user waits for is ready after a viewer was closed, click its box, take a screenshot, and call `viewer_open` with `clipboard`: it fills this desktop's clipboard and then opens the window.
+When what the user waits for is ready after a viewer was closed, click its box, take a screenshot, and call `viewer_open` with `clipboard`: it fills this desktop's clipboard and then opens the window. When the clipboard cannot be filled, the viewer opens all the same and the result says why in `clipboard_error`.
 
 **Viewer on a host with no desktop.** `viewer_open` shows the session on the screen of the host the server runs on. When that host has no desktop session (a headless build or GPU box, or a worker that cannot reach one), it reports `unavailable` with the reason and a ready command: `kwin-viewer --remote HOST /tmp/kwin-mcp-<pid>-<n> WIDTH HEIGHT`. Run that command on the machine whose screen should show the session, inside its logged-in desktop session (from an SSH shell there it finds the user's `wayland-N` socket in `XDG_RUNTIME_DIR` or `/run/user/<uid>` by itself; with no live socket it says so). That machine must reach HOST over SSH without a prompt (`BatchMode=yes`, so key or agent authentication; a password prompt makes it fail immediately), and `kwin-viewer` must exist at the same path on HOST (set `KWIN_VIEWER_REMOTE_BIN` otherwise). The viewer shows the session and forwards input to it; closing it or stopping the session ends it. The server reaches the desktop even when logind lists no active Wayland session, as long as a live `wayland-N` socket is in the runtime directory.
 

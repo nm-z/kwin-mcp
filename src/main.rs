@@ -14208,18 +14208,31 @@ async fn host_clipboard_socket() -> Result<PathBuf, McpError> {
 }
 
 /// Puts `text`, if any, on the clipboard of the desktop a viewer opens on.
+/// Returns why it could not: the viewer opens all the same.
 async fn clipboard_for_viewer(
     store: &Arc<std::sync::Mutex<ClipboardStore>>,
     text: Option<String>,
-) -> Result<(), McpError> {
-    if let Some(text) = text {
-        let (label, socket) = (
-            ClipboardTarget::Host.label(),
-            host_clipboard_socket().await?,
-        );
-        write_clipboard(store.clone(), socket, label, text, false, false).await?;
+) -> Option<String> {
+    let text = text?;
+    let label = ClipboardTarget::Host.label();
+    let filled = async {
+        let socket = host_clipboard_socket().await?;
+        write_clipboard(store.clone(), socket, label, text, false, false).await
+    };
+    filled.await.err().map(|error| error.message.to_string())
+}
+
+/// Names in viewer_open's `result` why the clipboard was not filled, if so.
+fn with_clipboard(mut result: CallToolResult, failed: Option<String>) -> CallToolResult {
+    if let Some(reason) = failed {
+        result.content.push(Content::text(format!(
+            "the clipboard was not filled: {reason}"
+        )));
+        if let Some(serde_json::Value::Object(data)) = result.structured_content.as_mut() {
+            data.insert("clipboard_error".to_owned(), reason.into());
+        }
     }
-    Ok(())
+    result
 }
 
 /// Makes `text` the selection of the compositor at `socket` and returns its
@@ -20161,13 +20174,13 @@ impl KwinMcp {
             {
                 let message = format!("viewer already open: {}", viewer_summary(viewer));
                 drop(guard);
-                clipboard_for_viewer(&self.clipboards, params.clipboard).await?;
-                return Ok(structured_result(
+                let failed = clipboard_for_viewer(&self.clipboards, params.clipboard).await;
+                let result = structured_result(
                     &peer,
                     message,
                     serde_json::json!({"status": "already_open", "viewer": viewer}),
-                )
-                .await);
+                );
+                return Ok(with_clipboard(result.await, failed));
             }
             let reuse = frames.is_none()
                 && viewer
@@ -20209,7 +20222,7 @@ impl KwinMcp {
                 stale,
             )
         };
-        clipboard_for_viewer(&self.clipboards, params.clipboard).await?;
+        let clipboard_failed = clipboard_for_viewer(&self.clipboards, params.clipboard).await;
         if let Some(stale) = stale {
             tokio::task::spawn_blocking(move || {
                 end_viewer(stale, viewer_end::Plan::Replaced, "stale viewer")
@@ -20334,12 +20347,12 @@ impl KwinMcp {
         } else {
             "opened"
         };
-        Ok(structured_result(
+        let result = structured_result(
             &peer,
             format!("viewer {status}: {}", viewer_summary(&viewer)),
             serde_json::json!({"status": status, "viewer": viewer}),
-        )
-        .await)
+        );
+        Ok(with_clipboard(result.await, clipboard_failed))
     }
 
     #[rmcp::tool(
@@ -29003,22 +29016,19 @@ impl SessionRouter {
                     .and_then(|result| result.structured_content)
                     .is_some_and(|data| data["status"] == "already_open");
                 if sending {
-                    clipboard_for_viewer(&self.clipboards, clipboard).await?;
-                    return Ok(remote_viewer_result(
+                    let failed = clipboard_for_viewer(&self.clipboards, clipboard).await;
+                    let result = remote_viewer_result(
                         peer,
                         "already_open",
                         with_path(shown, &viewer.dir),
                         host,
-                    )
-                    .await);
+                    );
+                    return Ok(with_clipboard(result.await, failed));
                 }
             }
         }
         if let Some(serde_json::Value::String(reason)) = refusal {
             return Ok(viewer_not_opened(peer, reason).await);
-        }
-        if viewer.child.is_some() {
-            viewer.close(viewer_end::Plan::Replaced).await;
         }
         // Without a ticket the listener only checks the session. It cannot
         // create a viewer. Ask before spawning a window on the caller's host.
@@ -29036,7 +29046,10 @@ impl SessionRouter {
             .and_then(|args| args.get("frameless"))
             .and_then(|v| v.as_bool())
             .unwrap_or(self.display.viewer_frameless);
-        clipboard_for_viewer(&self.clipboards, clipboard).await?;
+        if viewer.child.is_some() {
+            viewer.close(viewer_end::Plan::Replaced).await;
+        }
+        let clipboard_failed = clipboard_for_viewer(&self.clipboards, clipboard).await;
         let ticket = remote::new_ticket();
         let mut child = match spawn_remote_viewer(&viewer.dir, host, &ticket, frameless).await {
             Ok(child) => child,
@@ -29122,7 +29135,8 @@ impl SessionRouter {
             return Ok(remote_viewer_result(peer, "unavailable", shown, host).await);
         }
         viewer.child = Some(child);
-        Ok(remote_viewer_result(peer, "opened", with_path(shown, &viewer.dir), host).await)
+        let result = remote_viewer_result(peer, "opened", with_path(shown, &viewer.dir), host);
+        Ok(with_clipboard(result.await, clipboard_failed))
     }
     /// viewer_close for a session on another machine: closes the window here,
     /// which closes its frame socket, and has the listener reap the sender.
@@ -29624,14 +29638,25 @@ impl rmcp::ServerHandler for SessionRouter {
             .map(|call| call.session.clone())
             .or_else(|| named_session(&request));
         let peer = context.peer.clone();
+        let opening = session
+            .as_ref()
+            .filter(|_| tool == "viewer_open")
+            .map(|session| self.viewers.opening(session));
         let mut result = self.answer(request, context).await;
         if let (Some(session), Ok(done)) = (&session, &result) {
+            use viewer_end::{End, Reason};
             match tool.as_str() {
                 "viewer_open" if !self.listener_peer => self.follow_viewer(session, done, &peer),
-                "viewer_close" | "session_stop" => self.viewers.forget(session),
+                "viewer_close" => self
+                    .viewers
+                    .forget(session, End::now(Reason::ClosedByAgent, None)),
+                "session_stop" => self
+                    .viewers
+                    .forget(session, End::now(Reason::SessionEnded, None)),
                 _ => {}
             }
         }
+        drop(opening);
         if let Some(call) = agent {
             self.show_viewer(&call, &tool, &mut result);
         }
@@ -29741,11 +29766,8 @@ impl SessionRouter {
         let Some(data) = done.structured_content.as_ref() else {
             return;
         };
-        match data["status"].as_str() {
-            Some("opened" | "already_open") => {}
-            // The result itself says why there is none.
-            Some("unavailable") => return self.viewers.forget(session),
-            _ => return,
+        if !matches!(data["status"].as_str(), Some("opened" | "already_open")) {
+            return;
         }
         let pid = data["viewer"]["pid"].as_u64().map(u32::try_from);
         let files = data["viewer"]["log"]
@@ -29778,38 +29800,33 @@ impl SessionRouter {
         let router = self.clone();
         tokio::spawn(async move {
             let end = match open.owner {
-                Some(owner) => match viewer_end_of(owner, &session).await {
-                    Ok(end) => Some(end),
-                    Err(error) => {
-                        eprintln!(
-                            "viewer of {session}: its end is not known: {}",
-                            error.message
-                        );
-                        router.viewers.forget(&session);
-                        None
-                    }
-                },
+                Some(owner) => viewer_end_of(owner, &session)
+                    .await
+                    .unwrap_or_else(|error| {
+                        viewer_end::End::now(
+                            viewer_end::Reason::ConnectionLost,
+                            Some(format!("its server does not tell more: {}", error.message)),
+                        )
+                    }),
                 None => router.viewer_ended(&session, &open, peer).await,
             };
-            if let Some(end) = end {
-                eprintln!("{session}: {}", end.line());
-                router.viewers.tell(&session, open.pid, end);
-            }
+            eprintln!("{session}: {}", end.line());
+            router.viewers.tell(&session, open.pid, end);
         });
     }
 
-    /// The end of a viewer that is this server's child; none when another
-    /// window took its place.
+    /// The end of a viewer that is this server's child.
     async fn viewer_ended(
         &self,
         session: &str,
         open: &viewer_end::Open,
         peer: rmcp::Peer<rmcp::RoleServer>,
-    ) -> Option<viewer_end::End> {
+    ) -> viewer_end::End {
         use viewer_end::{End, Plan, Reason};
         let exit = viewer_end::watch(open.pid).await;
         let mut end = match exit.plan {
-            Some(Plan::Replaced) => return None,
+            // Told only when that viewer_open brings no new one.
+            Some(Plan::Replaced) => return End::now(Reason::NotReopened, None),
             Some(Plan::End(reason)) => End::now(reason, None),
             None => viewer_end::unplanned(&open.files, open.pid, exit),
         };
@@ -29829,7 +29846,7 @@ impl SessionRouter {
             self.screen_at_end(session, open, &mut end, peer).await;
         }
         viewer_end::log(&open.files, &end);
-        Some(end)
+        end
     }
 
     /// Adds to `end` what the session's screen shows, or why it shows nothing.
@@ -29891,7 +29908,11 @@ impl SessionRouter {
         use viewer_end::State;
         let state = self.viewers.state(&call.session);
         if tool == "viewer_open"
-            && let (Some(State::Open(_)), Ok(opened)) = (&state, &mut *result)
+            && let (Some(State::Open(open)), Ok(opened)) = (&state, &mut *result)
+            && opened
+                .structured_content
+                .as_ref()
+                .is_some_and(|data| data["viewer"]["pid"] == open.pid)
         {
             let command = format!(
                 "{} {VIEWER_END_FLAG} {} {}",

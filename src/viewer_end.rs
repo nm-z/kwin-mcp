@@ -24,6 +24,8 @@ pub enum Reason {
     Crashed,
     ConnectionLost,
     SessionEnded,
+    /// viewer_open closed it for a new one, which did not open.
+    NotReopened,
 }
 
 impl Reason {
@@ -34,6 +36,7 @@ impl Reason {
             Self::Crashed => "crashed",
             Self::ConnectionLost => "connection lost",
             Self::SessionEnded => "ended with its session",
+            Self::NotReopened => "closed for a new one that did not open",
         }
     }
 }
@@ -128,6 +131,7 @@ pub enum State {
     Open(Open),
     /// `told` once the end went out with the screen it left behind.
     Ended {
+        pid: u32,
         end: End,
         told: bool,
     },
@@ -161,49 +165,122 @@ impl State {
     }
 }
 
+#[derive(Default)]
+struct Records {
+    states: BTreeMap<String, State>,
+    /// Sessions with a viewer_open under way, and how many.
+    opening: BTreeMap<String, usize>,
+}
+
 /// The viewers of this server's sessions, by session.
 pub struct Viewers {
-    states: Mutex<BTreeMap<String, State>>,
+    records: Mutex<Records>,
     events: broadcast::Sender<(String, End)>,
 }
 
 impl Default for Viewers {
     fn default() -> Self {
         Self {
-            states: Mutex::default(),
+            records: Mutex::default(),
             events: broadcast::Sender::new(EVENTS),
         }
     }
 }
 
+/// A viewer_open under way. When it is dropped, whatever the call returned, the
+/// record says what is true.
+pub struct Opening {
+    viewers: std::sync::Arc<Viewers>,
+    session: String,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.viewers.settle(&self.session);
+    }
+}
+
 impl Viewers {
-    fn states(&self) -> MutexGuard<'_, BTreeMap<String, State>> {
-        self.states.lock().unwrap_or_else(PoisonError::into_inner)
+    fn records(&self) -> MutexGuard<'_, Records> {
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn state(&self, session: &str) -> Option<State> {
-        self.states().get(session).cloned()
+        self.records().states.get(session).cloned()
     }
 
     /// All of them, for the image this server re-executes into.
     pub fn saved(&self) -> BTreeMap<String, State> {
-        self.states().clone()
+        self.records().states.clone()
     }
 
-    /// Takes over what [`Self::saved`] kept.
-    pub fn restore(&self, saved: BTreeMap<String, State>) {
-        *self.states() = saved;
+    /// Takes over what [`Self::saved`] kept. Nobody is left to finish an end
+    /// that was not told yet, so it counts as told.
+    pub fn restore(&self, mut saved: BTreeMap<String, State>) {
+        for state in saved.values_mut() {
+            if let State::Ended { told, .. } = state {
+                *told = true;
+            }
+        }
+        self.records().states = saved;
     }
 
     /// The open viewers after [`Self::restore`], which nobody watches yet.
     pub fn unwatched(&self) -> Vec<(String, Open)> {
         let mut unwatched = Vec::new();
-        for (session, state) in self.states().iter() {
+        for (session, state) in &self.records().states {
             if let State::Open(open) = state {
                 unwatched.push((session.clone(), open.clone()));
             }
         }
         unwatched
+    }
+
+    /// To be called before a viewer_open and held until its viewer is recorded.
+    pub fn opening(self: &std::sync::Arc<Self>, session: &str) -> Opening {
+        let mut records = self.records();
+        *records.opening.entry(session.to_owned()).or_default() += 1;
+        drop(records);
+        Opening {
+            viewers: self.clone(),
+            session: session.to_owned(),
+        }
+    }
+
+    /// The end of a viewer_open: a viewer it closed for a new one that is not
+    /// there has ended like any other.
+    fn settle(&self, session: &str) {
+        let mut records = self.records();
+        if let Some(running) = records.opening.get_mut(session) {
+            *running -= 1;
+            if *running > 0 {
+                return;
+            }
+        }
+        records.opening.remove(session);
+        let Some(state) = records.states.get_mut(session) else {
+            return;
+        };
+        let (pid, end) = match state {
+            State::Ended {
+                pid,
+                end,
+                told: false,
+            } if end.reason == Reason::NotReopened => (*pid, end.clone()),
+            State::Open(open)
+                if open.owner.is_none() && planned(open.pid) == Some(Plan::Replaced) =>
+            {
+                (open.pid, End::now(Reason::NotReopened, None))
+            }
+            State::Ended { .. } | State::Open(_) => return,
+        };
+        *state = State::Ended {
+            pid,
+            end: end.clone(),
+            told: true,
+        };
+        drop(records);
+        self.send(session, end);
     }
 
     /// Records that `session` shows its viewer in process `pid`. Returns it
@@ -215,8 +292,8 @@ impl Viewers {
         files: PathBuf,
         owner: Option<u32>,
     ) -> Option<Open> {
-        let mut states = self.states();
-        if let Some(State::Open(open)) = states.get(session)
+        let mut records = self.records();
+        if let Some(State::Open(open)) = records.states.get(session)
             && open.pid == pid
         {
             return None;
@@ -227,41 +304,65 @@ impl Viewers {
             files,
             owner,
         };
-        states.insert(session.to_owned(), State::Open(open.clone()));
+        records
+            .states
+            .insert(session.to_owned(), State::Open(open.clone()));
         Some(open)
     }
 
     /// Records the end of process `pid` at once, before its screen is known.
     pub fn ended(&self, session: &str, pid: u32, end: &End) {
-        if let Some(state) = self.states().get_mut(session)
+        if let Some(state) = self.records().states.get_mut(session)
             && matches!(state, State::Open(open) if open.pid == pid)
         {
             *state = State::Ended {
+                pid,
                 end: end.clone(),
                 told: false,
             };
         }
     }
 
-    /// Hands the finished `end` to everyone who waits. An end the agent asked
-    /// for is no news in the results that follow.
+    /// Hands the finished `end` of process `pid` to everyone who waits, once.
+    /// An end the agent asked for is no news in the results that follow.
     pub fn tell(&self, session: &str, pid: u32, end: End) {
         self.ended(session, pid, &end);
-        let mut states = self.states();
-        if let Some(State::Ended { .. }) = states.get(session) {
-            if end.reason == Reason::ClosedByAgent {
-                states.remove(session);
-            } else {
-                let end = end.clone();
-                states.insert(session.to_owned(), State::Ended { end, told: true });
-            }
+        let mut records = self.records();
+        // The viewer_open that closed it may still bring the new one.
+        if end.reason == Reason::NotReopened && records.opening.contains_key(session) {
+            return;
         }
-        drop(states);
-        let _ = self.events.send((session.to_owned(), end));
+        match records.states.get_mut(session) {
+            Some(State::Ended {
+                pid: ended,
+                end: kept,
+                told,
+            }) if *ended == pid && !*told => {
+                *kept = end.clone();
+                *told = true;
+            }
+            _ => return,
+        }
+        if end.reason == Reason::ClosedByAgent {
+            records.states.remove(session);
+        }
+        drop(records);
+        self.send(session, end);
     }
 
-    pub fn forget(&self, session: &str) {
-        self.states().remove(session);
+    /// Drops what is known of the session's viewer. Who still waits for its end
+    /// gets it: the one on record, or `end`.
+    pub fn forget(&self, session: &str, end: End) {
+        let end = match self.records().states.remove(session) {
+            None | Some(State::Ended { told: true, .. }) => return,
+            Some(State::Ended { end, .. }) => end,
+            Some(State::Open(_)) => end,
+        };
+        self.send(session, end);
+    }
+
+    fn send(&self, session: &str, end: End) {
+        let _ = self.events.send((session.to_owned(), end));
     }
 
     pub fn events(&self) -> broadcast::Receiver<(String, End)> {
@@ -273,7 +374,9 @@ impl Viewers {
         let mut events = self.events();
         loop {
             match self.state(session)? {
-                State::Ended { end, told: true } => return Some(end),
+                State::Ended {
+                    end, told: true, ..
+                } => return Some(end),
                 State::Ended { told: false, .. } | State::Open(_) => {}
             }
             loop {
@@ -302,6 +405,10 @@ static WATCHED: LazyLock<Mutex<BTreeMap<u32, Option<Plan>>>> = LazyLock::new(Mut
 
 fn watched() -> MutexGuard<'static, BTreeMap<u32, Option<Plan>>> {
     WATCHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn planned(pid: u32) -> Option<Plan> {
+    watched().get(&pid).copied().flatten()
 }
 
 /// Says why process `pid` is going to end, before it is terminated.
@@ -508,9 +615,92 @@ mod tests {
         viewers.tell("s1-1", 7, end);
         assert!(matches!(viewers.state("s1-1"), Some(State::Open(_))));
 
+        // One viewer ends once, whoever tells it again.
+        let mut events = viewers.events();
+        viewers.tell("s1-1", 7, End::now(Reason::Crashed, None));
+        assert!(events.try_recv().is_err());
+
         // What the agent did itself is no news.
         viewers.tell("s1-1", 8, End::now(Reason::ClosedByAgent, None));
         assert!(viewers.state("s1-1").is_none());
+        Ok(())
+    }
+
+    async fn heard(waiting: tokio::task::JoinHandle<Option<End>>) -> Result<Reason, String> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .map_err(|_| "nobody told the end".to_owned())?
+            .map_err(|error| error.to_string())?
+            .map(|end| end.reason)
+            .ok_or_else(|| "no viewer".to_owned())
+    }
+
+    // The review of #1101.
+    #[tokio::test]
+    async fn a_replaced_viewer_without_a_successor_has_ended() -> Result<(), String> {
+        let viewers = std::sync::Arc::new(Viewers::default());
+        let wait = || {
+            let viewers = viewers.clone();
+            tokio::spawn(async move { viewers.end("s1-1").await })
+        };
+        let replaced = || End::now(Reason::NotReopened, None);
+        // Its process ends while viewer_open runs, and no new one opens.
+        viewers.open("s1-1", 7, PathBuf::new(), None);
+        let waiting = wait();
+        tokio::task::yield_now().await;
+        let opening = viewers.opening("s1-1");
+        viewers.tell("s1-1", 7, replaced());
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(opening);
+        assert_eq!(heard(waiting).await?, Reason::NotReopened);
+        let line = viewers.state("s1-1").map(|state| state.line());
+        assert!(line.is_some_and(|line| line.contains("did not open")));
+
+        // Its watcher is later than viewer_open.
+        viewers.open("s1-1", 8, PathBuf::new(), None);
+        let waiting = wait();
+        tokio::task::yield_now().await;
+        drop(viewers.opening("s1-1"));
+        viewers.tell("s1-1", 8, replaced());
+        assert_eq!(heard(waiting).await?, Reason::NotReopened);
+
+        // Its process is still ending when viewer_open returns. PID 0 is no
+        // child of anybody.
+        viewers.open("s1-1", 0, PathBuf::new(), None);
+        let waiting = wait();
+        tokio::task::yield_now().await;
+        watched().insert(0, Some(Plan::Replaced));
+        drop(viewers.opening("s1-1"));
+        watched().remove(&0);
+        assert_eq!(heard(waiting).await?, Reason::NotReopened);
+
+        // The new one is there: who waited hears of that one's end.
+        viewers.open("s1-1", 9, PathBuf::new(), None);
+        let waiting = wait();
+        tokio::task::yield_now().await;
+        let opening = viewers.opening("s1-1");
+        viewers.tell("s1-1", 9, replaced());
+        viewers.open("s1-1", 10, PathBuf::new(), None);
+        drop(opening);
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        viewers.tell("s1-1", 10, End::now(Reason::ClosedByUser, None));
+        assert_eq!(heard(waiting).await?, Reason::ClosedByUser);
+
+        // Forgetting one that is open tells its end too.
+        viewers.open("s1-1", 11, PathBuf::new(), None);
+        let waiting = wait();
+        tokio::task::yield_now().await;
+        viewers.forget("s1-1", End::now(Reason::ClosedByAgent, None));
+        assert_eq!(heard(waiting).await?, Reason::ClosedByAgent);
+        assert!(viewers.state("s1-1").is_none());
+
+        // An end that a re-execution cut short is told by the new image.
+        viewers.open("s1-1", 12, PathBuf::new(), None);
+        viewers.ended("s1-1", 12, &End::now(Reason::Crashed, None));
+        viewers.restore(viewers.saved());
+        assert_eq!(heard(wait()).await?, Reason::Crashed);
         Ok(())
     }
 
