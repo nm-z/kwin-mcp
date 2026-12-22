@@ -49,7 +49,7 @@ COPY guest/compositor.service guest/filtered-bus.service guest/desktop-case.serv
 COPY --chmod=440 guest/sudoers /etc/sudoers.d/tester
 RUN useradd --create-home --uid 1000 --groups input,video,render tester \
 	&& mkdir -p /share /build /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester \
-	&& systemctl enable case.service systemd-networkd.service systemd-resolved.service avahi-daemon.service \
+	&& systemctl enable case.service systemd-networkd.service avahi-daemon.service \
 	&& systemctl mask systemd-firstboot.service getty.target systemd-homed.service systemd-userdbd.socket \
 	&& sed -i "s/^hosts: /hosts: files mdns_minimal [NOTFOUND=return] /" /etc/nsswitch.conf \
 	&& cp /usr/lib/modules/*/vmlinuz /boot/vmlinuz-linux && ls -la /boot

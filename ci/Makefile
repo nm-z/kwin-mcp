@@ -33,7 +33,7 @@ machine:
 	mkfs.ext4 -q -E lazy_itable_init=0 disk
 	sudo mount -o loop disk root
 	docker build --target desktop --output type=tar,dest=- source/ci | sudo tar -x --xattrs --xattrs-include='*' -C root
-	sudo ln -sf ../run/systemd/resolve/stub-resolv.conf root/etc/resolv.conf
+	sudo install -m 644 source/ci/guest/resolv.conf root/etc/resolv.conf
 	echo desktop | sudo tee root/etc/hostname
 	printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 desktop\n' | sudo tee root/etc/hosts
 	echo 6b77696e2d6d63702d63617365000001 | sudo tee root/etc/machine-id
@@ -92,7 +92,7 @@ run: $(mine)
 $(mine):
 	@mkdir -p $@
 	@printf 'LIMIT=$(LIMIT)\nPROGRAM=/build/%s\nWORDS=%s\n' '$(if $(filter unit/%,$(program)),,tests/)$(program)' '$(if $(test),--include-ignored --test-threads=1 --exact $(test))' > $@/case
-	@timeout --kill-after=10 $$(($(LIMIT) + 120)) qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m $(RAM) -nographic -no-reboot \
+	@timeout --kill-after=10 $$(($(LIMIT) + 120)) qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m $(RAM) -nographic -vga none -no-reboot \
 		-kernel machine/kernel -initrd machine/initramfs \
 		-append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=false mitigations=off panic=-1 modules_load=$(MODULES)' \
 		-drive file=disk,if=virtio,format=raw,snapshot=on \
