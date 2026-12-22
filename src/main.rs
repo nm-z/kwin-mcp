@@ -29052,9 +29052,6 @@ impl SessionRouter {
         {
             return Ok(check);
         }
-        if viewer.child.is_some() {
-            viewer.close(viewer_end::Plan::Replaced).await;
-        }
         let frameless = request
             .arguments
             .as_ref()
