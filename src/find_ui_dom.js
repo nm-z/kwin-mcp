@@ -26,7 +26,7 @@ JSON.stringify((() => {
   const candidates=[...document.querySelectorAll('button,a,input,select,textarea,[role],[onclick],[tabindex],[contenteditable]:not([contenteditable="false"])')];
   return {
     truncated:candidates.length>2000,
-    title:document.title, page_focused:document.hasFocus(),
+    title:document.title, page_focused:document.hasFocus(), page_shown:document.visibilityState==='visible',
     viewport:{width:innerWidth,height:innerHeight,device_pixel_ratio:devicePixelRatio,scale:visualViewport?.scale || 1,scroll_x:scrollX,scroll_y:scrollY},
     elements:candidates.slice(0,2000).map(el => {
       const r=el.getBoundingClientRect(), style=getComputedStyle(el);
