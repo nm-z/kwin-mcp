@@ -1243,8 +1243,8 @@ fn a_session_without_a_host_goes_to_the_machine_with_the_most_room() {
 
 // ── A lost connection (#1082) ───────────────────────────────────────────
 
-/// The network between a server and a listener: it passes connections on until
-/// it is cut.
+/// The network between a server and a listener: it passes connections on, and the
+/// end of each, until it is cut.
 struct Network {
     address: String,
     state: Arc<Mutex<NetworkState>>,
@@ -1253,8 +1253,8 @@ struct Network {
 #[derive(Default)]
 struct NetworkState {
     cut: bool,
-    /// The two ends of each connection: the server's and the listener's.
-    connections: Vec<(TcpStream, TcpStream)>,
+    /// The two ends of each connection by its number: the server's and the listener's.
+    connections: std::collections::BTreeMap<usize, (TcpStream, TcpStream)>,
     /// The listener's ends it was not told the end of. They stay open.
     silent: Vec<TcpStream>,
 }
@@ -1266,7 +1266,7 @@ impl Network {
         let state = Arc::new(Mutex::new(NetworkState::default()));
         let (shared, target) = (state.clone(), listener.to_owned());
         std::thread::spawn(move || {
-            for near in entrance.incoming().flatten() {
+            for (number, near) in entrance.incoming().flatten().enumerate() {
                 let mut state = shared.lock().expect("network state");
                 if state.cut {
                     continue;
@@ -1277,11 +1277,18 @@ impl Network {
                         from.try_clone().expect("clone a stream"),
                         to.try_clone().expect("clone a stream"),
                     );
+                    let shared = shared.clone();
                     std::thread::spawn(move || {
                         let _ = std::io::copy(&mut from, &mut to);
+                        // One side has ended the connection, and the other one learns of
+                        // it, unless it was cut: then only `reset` says who does.
+                        let state = shared.lock().expect("network state");
+                        if state.connections.contains_key(&number) {
+                            let _ = to.shutdown(Shutdown::Write);
+                        }
                     });
                 }
-                state.connections.push((near, far));
+                state.connections.insert(number, (near, far));
             }
         });
         Self { address, state }
@@ -1299,7 +1306,7 @@ impl Network {
         let mut state = self.state.lock().expect("network state");
         // Two of its fields at once, which the guard itself does not give.
         let state = &mut *state;
-        for (near, far) in state.connections.drain(..) {
+        for (near, far) in std::mem::take(&mut state.connections).into_values() {
             let _ = near.shutdown(Shutdown::Both);
             if told {
                 let _ = far.shutdown(Shutdown::Both);
