@@ -27,8 +27,12 @@ const WINDOW_TITLE_BYTES: usize = 4000;
 pub const ADDRESS_BAR_CLASS: &str = "OmniboxViewViews";
 /// The address of the page Chrome shows when an address did not load.
 const ERROR_PAGE_SCHEME: &str = "chrome-error:";
-const UI_SURVEY_TIMEOUT: Duration = Duration::from_secs(3);
-const UI_READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the browser may leave one question unanswered, whatever it is about. The
+/// search for the address bar asks about 200 and has no limit of its own: a slow browser
+/// answers each, in a session with 15 % of a processor within 0.6 s, and a limit on the
+/// whole search gave it up while it was answering (#1109). When the browser ends, so
+/// does the wait, as the bus then answers for it.
+const UI_ANSWER_LIMIT: Duration = Duration::from_secs(10);
 const UI_SURVEY_NODES: usize = 4000;
 /// Controls of the browser's own interface that hold no address bar, tab strip
 /// or page below them.
@@ -259,7 +263,7 @@ pub enum UiError {
     NoWindow,
     NoAddressBar,
     Ambiguous(usize),
-    TimedOut,
+    Unanswered,
 }
 
 impl std::fmt::Display for UiError {
@@ -278,10 +282,10 @@ impl std::fmt::Display for UiError {
                 formatter,
                 "{count} browser windows of this process share the active window's title and none is marked active"
             ),
-            Self::TimedOut => write!(
+            Self::Unanswered => write!(
                 formatter,
-                "the browser did not answer accessibility queries within {} s",
-                UI_SURVEY_TIMEOUT.as_secs()
+                "the browser left an accessibility question unanswered for {} s",
+                UI_ANSWER_LIMIT.as_secs()
             ),
         }
     }
@@ -304,35 +308,51 @@ pub struct BrowserUi {
     tabs: Option<atspi::ObjectRefOwned>,
     /// The parent of the page seen last, which a navigation keeps.
     page_parent: std::sync::Mutex<Option<atspi::ObjectRefOwned>>,
+    /// Set once the browser has left a question unanswered.
+    silent: std::sync::atomic::AtomicBool,
+}
+
+/// `question` with the one limit there is on waiting for the browser.
+async fn in_time<T>(question: impl Future<Output = T>) -> Result<T, UiError> {
+    tokio::time::timeout(UI_ANSWER_LIMIT, question)
+        .await
+        .map_err(|_| UiError::Unanswered)
+}
+
+/// The answer to one question about one element, None when the element has gone, as any
+/// can at any time. The error is a browser that does not answer.
+async fn answer<T, E>(question: impl Future<Output = Result<T, E>>) -> Result<Option<T>, UiError> {
+    Ok(in_time(question).await?.ok())
 }
 
 async fn shown_page(
     node: &atspi::proxy::accessible::AccessibleProxy<'_>,
     states: atspi::StateSet,
-) -> Option<ShownPage> {
+) -> Result<Option<ShownPage>, UiError> {
     if !states.contains(atspi::State::Showing) {
-        return None;
+        return Ok(None);
     }
-    let uri = node
-        .proxies()
-        .await
-        .ok()?
-        .document()
-        .await
-        .ok()?
-        .get_attribute_value("URI")
-        .await
-        .ok()?;
-    Some(ShownPage {
+    let Some(parts) = answer(node.proxies()).await? else {
+        return Ok(None);
+    };
+    let Ok(document) = parts.document().await else {
+        return Ok(None);
+    };
+    let uri = answer(document.get_attribute_value("URI")).await?;
+    Ok(uri.map(|uri| ShownPage {
         uri,
         loading: states.contains(atspi::State::Busy),
         document: node.inner().path().to_string(),
-    })
+    }))
 }
 
 /// Walk the showing part of `frame` for its address bar, tab strip and page.
 /// Controls and the page's own content are not entered.
-async fn survey(bus: &zbus::Connection, frame: &atspi::ObjectRefOwned, page_only: bool) -> Survey {
+async fn survey(
+    bus: &zbus::Connection,
+    frame: &atspi::ObjectRefOwned,
+    page_only: bool,
+) -> Result<Survey, UiError> {
     let mut seen = Survey::default();
     let mut stack: Vec<(atspi::ObjectRefOwned, Option<atspi::ObjectRefOwned>)> =
         vec![(frame.clone(), None)];
@@ -345,13 +365,13 @@ async fn survey(bus: &zbus::Connection, frame: &atspi::ObjectRefOwned, page_only
         let Ok(node) = object.as_accessible_proxy(bus).await else {
             continue;
         };
-        let Ok(role) = node.get_role().await else {
+        let Some(role) = answer(node.get_role()).await? else {
             continue;
         };
-        let states = node.get_state().await.unwrap_or_default();
+        let states = answer(node.get_state()).await?.unwrap_or_default();
         if role == atspi::Role::DocumentWeb {
             if seen.page.is_none()
-                && let Some(page) = shown_page(&node, states).await
+                && let Some(page) = shown_page(&node, states).await?
             {
                 seen.page = Some((page, parent));
                 if page_only {
@@ -360,9 +380,11 @@ async fn survey(bus: &zbus::Connection, frame: &atspi::ObjectRefOwned, page_only
             }
         } else if role == atspi::Role::Entry {
             if seen.address_bar.is_none()
-                && node.get_attributes().await.is_ok_and(|attributes| {
-                    attributes.get("class").map(String::as_str) == Some(ADDRESS_BAR_CLASS)
-                })
+                && answer(node.get_attributes())
+                    .await?
+                    .is_some_and(|attributes| {
+                        attributes.get("class").map(String::as_str) == Some(ADDRESS_BAR_CLASS)
+                    })
             {
                 seen.address_bar = Some(object);
             }
@@ -376,9 +398,8 @@ async fn survey(bus: &zbus::Connection, frame: &atspi::ObjectRefOwned, page_only
             if parent.is_some() && !states.contains(atspi::State::Showing) {
                 continue;
             }
-            for child in node
-                .get_children()
-                .await
+            for child in answer(node.get_children())
+                .await?
                 .unwrap_or_default()
                 .into_iter()
                 .rev()
@@ -387,7 +408,7 @@ async fn survey(bus: &zbus::Connection, frame: &atspi::ObjectRefOwned, page_only
             }
         }
     }
-    seen
+    Ok(seen)
 }
 
 impl BrowserUi {
@@ -395,22 +416,15 @@ impl BrowserUi {
     /// window's client as KWin reports it; the accessibility bus sees the same
     /// process namespace.
     pub async fn locate(address: &str, caption: &str, pid: i32) -> Result<Self, UiError> {
-        tokio::time::timeout(
-            UI_SURVEY_TIMEOUT,
-            Self::locate_unbounded(address, caption, pid),
-        )
-        .await
-        .map_err(|_| UiError::TimedOut)?
-    }
-
-    async fn locate_unbounded(address: &str, caption: &str, pid: i32) -> Result<Self, UiError> {
         let bus_error = |error: zbus::Error| UiError::Bus(error.to_string());
-        let bus = zbus::connection::Builder::address(address)
-            .map_err(bus_error)?
-            .auth_mechanism(zbus::AuthMechanism::Anonymous)
-            .build()
-            .await
-            .map_err(bus_error)?;
+        let bus = in_time(
+            zbus::connection::Builder::address(address)
+                .map_err(bus_error)?
+                .auth_mechanism(zbus::AuthMechanism::Anonymous)
+                .build(),
+        )
+        .await?
+        .map_err(bus_error)?;
         let root = atspi::proxy::accessible::AccessibleProxy::builder(&bus)
             .destination("org.a11y.atspi.Registry")
             .map_err(bus_error)?
@@ -418,34 +432,34 @@ impl BrowserUi {
             .build()
             .await
             .map_err(bus_error)?;
-        let daemon = zbus::fdo::DBusProxy::new(&bus).await.map_err(bus_error)?;
+        let daemon = in_time(zbus::fdo::DBusProxy::new(&bus))
+            .await?
+            .map_err(bus_error)?;
         let mut frames = Vec::new();
-        for app in root.get_children().await.map_err(bus_error)? {
+        for app in in_time(root.get_children()).await?.map_err(bus_error)? {
             let Some(owner) = app.name().cloned() else {
                 continue;
             };
-            let owner_pid = daemon
-                .get_connection_unix_process_id(zbus::names::BusName::Unique(owner))
-                .await
-                .ok();
+            let owner_pid =
+                answer(daemon.get_connection_unix_process_id(zbus::names::BusName::Unique(owner)))
+                    .await?;
             if owner_pid.is_some_and(|owner_pid| i64::from(owner_pid) != i64::from(pid)) {
                 continue;
             }
             let Ok(app) = app.as_accessible_proxy(&bus).await else {
                 continue;
             };
-            for frame in app.get_children().await.unwrap_or_default() {
+            for frame in answer(app.get_children()).await?.unwrap_or_default() {
                 let Ok(node) = frame.as_accessible_proxy(&bus).await else {
                     continue;
                 };
                 if crate::input_bridge::caption_starts_with(
-                    &node.name().await.unwrap_or_default(),
+                    &answer(node.name()).await?.unwrap_or_default(),
                     caption,
                 ) {
-                    let active = node
-                        .get_state()
-                        .await
-                        .is_ok_and(|states| states.contains(atspi::State::Active));
+                    let active = answer(node.get_state())
+                        .await?
+                        .is_some_and(|states| states.contains(atspi::State::Active));
                     frames.push((frame, active));
                 }
             }
@@ -458,7 +472,7 @@ impl BrowserUi {
             1 => frames.swap_remove(0).0,
             count => return Err(UiError::Ambiguous(count)),
         };
-        let seen = survey(&bus, &frame, false).await;
+        let seen = survey(&bus, &frame, false).await?;
         let address_bar = seen.address_bar.ok_or(UiError::NoAddressBar)?;
         Ok(Self {
             bus,
@@ -466,111 +480,131 @@ impl BrowserUi {
             address_bar,
             tabs: seen.tabs,
             page_parent: std::sync::Mutex::new(seen.page.and_then(|(_, parent)| parent)),
+            silent: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// What `read` finds. A browser that has left one question unanswered is not asked
+    /// another: each would take the whole limit again.
+    async fn ask<T>(&self, read: impl Future<Output = Result<Option<T>, UiError>>) -> Option<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.silent.load(Relaxed) {
+            return None;
+        }
+        read.await.unwrap_or_else(|_| {
+            self.silent.store(true, Relaxed);
+            None
         })
     }
 
     /// Whether the address bar holds the window's keyboard focus.
     pub async fn address_focused(&self) -> bool {
-        let read = async {
-            let node = self.address_bar.as_accessible_proxy(&self.bus).await.ok()?;
-            node.get_state().await.ok()
-        };
-        tokio::time::timeout(UI_READ_TIMEOUT, read)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|states| states.contains(atspi::State::Focused))
+        self.ask(async {
+            let Ok(node) = self.address_bar.as_accessible_proxy(&self.bus).await else {
+                return Ok(None);
+            };
+            answer(node.get_state()).await
+        })
+        .await
+        .is_some_and(|states| states.contains(atspi::State::Focused))
     }
 
     /// Ask the browser to focus its address bar. Unlike ctrl+l this does not
     /// pass through the page, which can delay or consume the shortcut.
     pub async fn focus_address(&self) -> bool {
-        let focus = async {
-            let node = self.address_bar.as_accessible_proxy(&self.bus).await.ok()?;
-            node.proxies()
-                .await
-                .ok()?
-                .component()
-                .await
-                .ok()?
-                .grab_focus()
-                .await
-                .ok()
-        };
-        tokio::time::timeout(UI_READ_TIMEOUT, focus)
-            .await
-            .ok()
-            .flatten()
+        self.ask(async {
+            let Ok(node) = self.address_bar.as_accessible_proxy(&self.bus).await else {
+                return Ok(None);
+            };
+            let Some(parts) = answer(node.proxies()).await? else {
+                return Ok(None);
+            };
+            let Ok(component) = parts.component().await else {
+                return Ok(None);
+            };
+            answer(component.grab_focus()).await
+        })
+        .await
             == Some(true)
     }
 
-    /// The whole text of the address bar. `wait` bounds the read: a pasted
-    /// address of hundreds of thousands of characters takes longer than a typed one.
-    pub async fn address_text(&self, wait: Duration) -> Option<String> {
-        let read = async {
-            let node = self.address_bar.as_accessible_proxy(&self.bus).await.ok()?;
-            let text = node.proxies().await.ok()?.text().await.ok()?;
-            let characters = text.character_count().await.ok()?;
-            text.get_text(0, characters).await.ok()
-        };
-        tokio::time::timeout(wait, read).await.ok().flatten()
+    /// The whole text of the address bar.
+    pub async fn address_text(&self) -> Option<String> {
+        self.ask(async {
+            let Ok(node) = self.address_bar.as_accessible_proxy(&self.bus).await else {
+                return Ok(None);
+            };
+            let Some(parts) = answer(node.proxies()).await? else {
+                return Ok(None);
+            };
+            let Ok(text) = parts.text().await else {
+                return Ok(None);
+            };
+            let Some(characters) = answer(text.character_count()).await? else {
+                return Ok(None);
+            };
+            answer(text.get_text(0, characters)).await
+        })
+        .await
     }
 
     /// The accessibility object of the selected tab, which a tab keeps while it
     /// navigates.
     pub async fn selected_tab(&self) -> Option<String> {
         let tabs = self.tabs.as_ref()?;
-        let read = async {
-            let list = tabs.as_accessible_proxy(&self.bus).await.ok()?;
-            for tab in list.get_children().await.ok()? {
+        self.ask(async {
+            let Ok(list) = tabs.as_accessible_proxy(&self.bus).await else {
+                return Ok(None);
+            };
+            for tab in answer(list.get_children()).await?.unwrap_or_default() {
                 let Ok(node) = tab.as_accessible_proxy(&self.bus).await else {
                     continue;
                 };
-                if node
-                    .get_state()
-                    .await
-                    .is_ok_and(|states| states.contains(atspi::State::Selected))
+                if answer(node.get_state())
+                    .await?
+                    .is_some_and(|states| states.contains(atspi::State::Selected))
                 {
-                    return Some(tab.path_as_str().to_owned());
+                    return Ok(Some(tab.path_as_str().to_owned()));
                 }
             }
-            None
-        };
-        tokio::time::timeout(UI_READ_TIMEOUT, read)
-            .await
-            .ok()
-            .flatten()
+            Ok(None)
+        })
+        .await
     }
 
     /// The page the window shows now.
     pub async fn page(&self) -> Option<ShownPage> {
-        let read = async {
-            let parent = self.page_parent.lock().ok()?.clone();
+        self.ask(async {
+            let parent = self
+                .page_parent
+                .lock()
+                .ok()
+                .and_then(|parent| parent.clone());
             if let Some(parent) = parent
                 && let Ok(node) = parent.as_accessible_proxy(&self.bus).await
             {
-                for child in node.get_children().await.unwrap_or_default() {
+                for child in answer(node.get_children()).await?.unwrap_or_default() {
                     let Ok(child) = child.as_accessible_proxy(&self.bus).await else {
                         continue;
                     };
-                    if child.get_role().await.ok() == Some(atspi::Role::DocumentWeb)
-                        && let Some(page) =
-                            shown_page(&child, child.get_state().await.unwrap_or_default()).await
-                    {
-                        return Some(page);
+                    if answer(child.get_role()).await? != Some(atspi::Role::DocumentWeb) {
+                        continue;
+                    }
+                    let states = answer(child.get_state()).await?.unwrap_or_default();
+                    if let Some(page) = shown_page(&child, states).await? {
+                        return Ok(Some(page));
                     }
                 }
             }
-            let (page, parent) = survey(&self.bus, &self.frame, true).await.page?;
+            let Some((page, parent)) = survey(&self.bus, &self.frame, true).await?.page else {
+                return Ok(None);
+            };
             if let Ok(mut known) = self.page_parent.lock() {
                 *known = parent;
             }
-            Some(page)
-        };
-        tokio::time::timeout(UI_READ_TIMEOUT, read)
-            .await
-            .ok()
-            .flatten()
+            Ok(Some(page))
+        })
+        .await
     }
 }
 

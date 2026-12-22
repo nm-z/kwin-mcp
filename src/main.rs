@@ -14586,7 +14586,7 @@ async fn address_entered(
 ) -> Result<(), Option<String>> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let text = ui.address_text(wait).await;
+        let text = ui.address_text().await;
         if text.as_deref() == Some(address) {
             return Ok(());
         }
@@ -22481,7 +22481,7 @@ impl KwinMcp {
             }
             if !focused {
                 if attempts > 1 {
-                    break Err(ui.address_text(ADDRESS_TEXT_WAIT).await);
+                    break Err(ui.address_text().await);
                 }
                 return Err(navigation_error(
                 "address_bar_not_focused",
@@ -22562,7 +22562,7 @@ impl KwinMcp {
                 break Ok(());
             }
             if attempts == ADDRESS_ATTEMPTS {
-                break Err(ui.address_text(ADDRESS_TEXT_WAIT).await);
+                break Err(ui.address_text().await);
             }
         };
         if let Err(held_text) = entered {

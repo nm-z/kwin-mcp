@@ -9,6 +9,8 @@
 //!       issue was filed from: CHROME_CONFIG_HOME already set, and a launcher whose
 //!       flags file names the data directory
 //!   cdp_false_starts_chrome_without_a_port
+//!   a_slow_browser_without_a_port_is_navigated   #1109
+//!   a_browser_that_answers_nothing_is_given_up   #1109
 //!   a_browser_that_resolves_the_linked_default_gets_an_unlinked_one
 //!   an_app_window_is_read_and_navigated_through_the_port   #1069
 //!   an_app_window_of_a_browser_without_the_port_is_refused   #1069
@@ -615,6 +617,80 @@ fn cdp_false_starts_chrome_without_a_port() {
     assert!(!desk.workdir.join("browser-config").exists());
     let method = navigated["result"]["structuredContent"]["method"].as_str();
     assert!(method.is_some_and(|method| method != "cdp"), "{navigated}");
+}
+
+/// Limits this desk's session, and nothing else, to `quota` of one processor.
+fn slow_down(desk: &Desk, quota: &str) {
+    let scope = format!(
+        "{}.scope",
+        desk.workdir
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("the session's name")
+    );
+    let set = Command::new("systemctl")
+        .args(["--user", "set-property", "--runtime", &scope])
+        .arg(format!("CPUQuota={quota}"))
+        .status()
+        .expect("run systemctl");
+    assert!(set.success(), "no processor limit on {scope}");
+}
+
+/// A Chrome that has little of the processor answers every accessibility question, but
+/// not a hundred of them within three seconds (#1109).
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn a_slow_browser_without_a_port_is_navigated() {
+    let mut desk = Desk::start("slow", None, |_| {});
+    let (one, two) = (desk.page("slow-one"), desk.page("slow-two"));
+    slow_down(&desk, "15%");
+    desk.launch(&format!("google-chrome-stable {one}"), json!({"cdp":false}));
+    let asked = Instant::now();
+    let navigated = desk.tool("browser_navigate", json!({"url":two, "speed":3}));
+    eprintln!("browser_navigate took {:.1?}: {navigated}", asked.elapsed());
+    desk.evidence("slow-browser");
+
+    let landed = &navigated["result"]["structuredContent"];
+    assert_eq!(landed["method"], "address_bar_typed", "{navigated}");
+    assert_eq!(landed["url"], json!(two), "{navigated}");
+}
+
+/// The wait for a browser that answers nothing has an end, and it ends at once when that
+/// browser is gone (#1109).
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn a_browser_that_answers_nothing_is_given_up() {
+    let mut desk = Desk::start("silent", None, |_| {});
+    let (one, two) = (desk.page("silent-one"), desk.page("silent-two"));
+    desk.launch(&format!("google-chrome-stable {one}"), json!({"cdp":false}));
+    assert!(desk.window_titled("silent-one", 20));
+    desk.run("pkill -STOP -x chrome");
+    let asked = Instant::now();
+    let held = desk.tool("browser_navigate", json!({"url":two}));
+    let gave_up_after = asked.elapsed();
+
+    desk.run("(sleep 3; pkill -KILL -x chrome) > /dev/null 2>&1 &");
+    let asked = Instant::now();
+    let gone = desk.tool("browser_navigate", json!({"url":two}));
+    let ended_after = asked.elapsed();
+    eprintln!("held {gave_up_after:.1?}: {held}\ngone {ended_after:.1?}: {gone}");
+
+    assert_eq!(
+        held["error"]["data"]["reason"], "address_bar_unavailable",
+        "{held}"
+    );
+    assert!(
+        held["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unanswered for 10 s")),
+        "{held}"
+    );
+    assert!(
+        (10.0..15.0).contains(&gave_up_after.as_secs_f64()),
+        "{gave_up_after:?}"
+    );
+    assert!(!gone["error"].is_null(), "{gone}");
+    assert!(ended_after < Duration::from_secs(8), "{ended_after:?}");
 }
 
 /// Opens `page` as an `--app` window on the data directory `profile`, and
