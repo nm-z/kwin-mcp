@@ -443,6 +443,14 @@ fn a_compositor_hung_on_a_graphics_card_is_started_again_without_it() {
         "{launched}\n{windows}"
     );
 
+    // Without a render node there is no picture, and the warning said so.
+    let picture = server.call(8, "screenshot", json!({"session_id":session}));
+    eprintln!("hang, screenshot without a render node: {picture}");
+    assert!(
+        picture["error"].is_object() || picture["result"]["isError"] == true,
+        "{picture}"
+    );
+
     // The card is known now, so the next session does not wait for it.
     let began = Instant::now();
     let second = server.call(5, "session_start", size);

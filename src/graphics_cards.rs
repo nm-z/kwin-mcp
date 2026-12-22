@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 const SYSFS_DRM: &str = "/sys/class/drm";
 const DEVICE_NODES: &str = "/dev/dri";
 const RENDER_NODE: &str = "renderD";
+/// The kernel's software DRM device. It has no card that could be lost.
+const SOFTWARE_DEVICE: &str = "vgem";
 
 /// The cards a KWin of this server hung on, by sysfs device, with what it did
 /// there. Shared by the server's sessions, so that one hang is enough.
@@ -68,8 +70,15 @@ impl Hidden {
             .map(|(device, why)| format!("{}: {why}", device_name(device)))
             .collect::<Vec<_>>()
             .join("; ");
-        let rest = if nodes.iter().any(|node| is_render_node(node)) {
+        let drm = Path::new(SYSFS_DRM);
+        let (software, cards_left): (Vec<_>, Vec<_>) = nodes
+            .iter()
+            .filter(|node| is_render_node(node))
+            .partition(|node| device_of(drm, node).is_some_and(|device| is_software(&device)));
+        let rest = if !cards_left.is_empty() {
             "Another graphics card draws this session.".to_owned()
+        } else if !software.is_empty() {
+            format!("The software device {SOFTWARE_DEVICE} draws this session.")
         } else {
             format!("No other card is left, so {}", super::SOFTWARE_DRAWING)
         };
@@ -80,18 +89,26 @@ impl Hidden {
 }
 
 /// The nodes to blame when a program that holds `open` hangs in the driver:
-/// those of cards that are off the bus, or all of them when none is.
+/// those of cards that are off the bus, or those of every card when none is.
+/// The software device stays, so that the next desktop has it to draw on.
 pub(super) fn suspects(open: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-    let lost: Vec<PathBuf> = open
+    suspects_in(Path::new(SYSFS_DRM), open)
+}
+
+fn suspects_in(drm: &Path, open: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let device_is = |node: &Path, what: fn(&Path) -> bool| {
+        device_of(drm, node).is_some_and(|device| what(&device))
+    };
+    let cards: Vec<&PathBuf> = open
         .iter()
-        .filter(|node| device_of(Path::new(SYSFS_DRM), node).is_some_and(|device| off_bus(&device)))
-        .cloned()
+        .filter(|node| !device_is(node, is_software))
         .collect();
-    if lost.is_empty() {
-        open.iter().cloned().collect()
-    } else {
-        lost
-    }
+    let lost = cards.iter().any(|node| device_is(node, off_bus));
+    cards
+        .into_iter()
+        .filter(|node| !lost || device_is(node, off_bus))
+        .cloned()
+        .collect()
 }
 
 /// A node with its driver, its PCI address and whether the card is gone.
@@ -129,6 +146,13 @@ fn render_devices(drm: &Path) -> BTreeSet<PathBuf> {
         .filter(|path| is_render_node(path))
         .filter_map(|path| device_of(drm, &path))
         .collect()
+}
+
+fn is_software(device: &Path) -> bool {
+    device
+        .file_name()
+        .is_some_and(|name| name == SOFTWARE_DEVICE)
+        || device_driver(device).is_some_and(|driver| driver == SOFTWARE_DEVICE)
 }
 
 /// Whether a PCI card is gone from the bus. Reads of a missing device return
@@ -170,8 +194,8 @@ fn device_name(device: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hidden, device_name, device_of, off_bus, render_devices};
-    use std::collections::BTreeMap;
+    use super::{Hidden, device_name, device_of, off_bus, render_devices, suspects_in};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
     /// A sysfs tree with one card per entry: its render node, PCI address,
@@ -222,6 +246,37 @@ mod tests {
     }
 
     #[test]
+    fn a_hang_is_blamed_on_the_lost_card_and_never_on_the_software_device() -> std::io::Result<()> {
+        let present = [0x02, 0x10, 0x0f, 0x74];
+        let root = sysfs(&[
+            ("renderD128", "0000:04:00.0", [0xff; 4], "active"),
+            ("renderD129", "0000:05:00.0", present, "active"),
+        ])?;
+        let drm = root.path().join("drm");
+        let vgem = root.path().join("vgem");
+        std::fs::create_dir(&vgem)?;
+        std::fs::create_dir(drm.join("renderD130"))?;
+        std::os::unix::fs::symlink(&vgem, drm.join("renderD130/device"))?;
+        let blamed = |nodes: &[&str]| {
+            let open: BTreeSet<PathBuf> = nodes
+                .iter()
+                .map(|node| Path::new("/dev/dri").join(node))
+                .collect();
+            suspects_in(&drm, &open)
+                .iter()
+                .filter_map(|node| Some(node.file_name()?.to_string_lossy().into_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            blamed(&["renderD128", "renderD129", "renderD130"]),
+            ["renderD128"]
+        );
+        assert_eq!(blamed(&["renderD129", "renderD130"]), ["renderD129"]);
+        assert!(blamed(&["renderD130"]).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn the_warning_says_what_draws_the_session_instead() {
         let hidden = Hidden(BTreeMap::from([(
             PathBuf::from("/nonexistent/0000:04:00.0"),
@@ -231,7 +286,7 @@ mod tests {
         assert!(
             software.contains("0000:04:00.0: it no longer answers on the PCI bus")
                 && software.contains("No other card is left, so KWin composites without OpenGL")
-                && software.contains("screenshot and the viewer do not work"),
+                && software.contains("sudo modprobe vgem"),
             "{software}"
         );
         let other = hidden

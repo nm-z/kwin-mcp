@@ -4650,8 +4650,9 @@ fn compact_launch_result(payload: &mut serde_json::Value) {
 }
 
 /// What `session_start` reports for a session with no DRM device: KWin's virtual
-/// backend then composites with QPainter, where screen capture is cancelled.
-const SOFTWARE_DRAWING: &str = "KWin composites without OpenGL: screenshot and the viewer do not work. Load a DRM device (sudo modprobe vgem gives a software one) and start a new session.";
+/// backend then composites with QPainter, where screen capture is cancelled, and
+/// KWin 6.8 was seen to crash at the first capture and at the first key.
+const SOFTWARE_DRAWING: &str = "KWin composites without OpenGL: screenshot and the viewer do not work, and a screenshot or a key can end the desktop. What is missing is a DRM render device: load the software one (sudo modprobe vgem) and start a new session.";
 
 /// The `session_start` result without its empty fields.
 fn compact_session_result(payload: &mut serde_json::Value) {
