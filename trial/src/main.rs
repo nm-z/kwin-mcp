@@ -76,12 +76,24 @@ const FIREFOX: &[Case] = &[
     Case { name: "register, 0x27", request: REGISTER, end: End::Status(0x27) },
 ];
 
+/// What the program asks of the key's thread.
+#[derive(Default)]
+enum Step {
+    #[default]
+    Run,
+    /// Take the device away and make it again.
+    Again,
+    /// Close /dev/uhid.
+    Close,
+}
+
 #[derive(Default)]
 struct Shared {
     /// The case whose page was served last.
     current: usize,
     cases: &'static [Case],
     results: Vec<Option<String>>,
+    step: Step,
 }
 
 fn say(text: &str) {
@@ -435,6 +447,16 @@ fn run_key(mut device: Device, shared: &Mutex<Shared>) {
     let mut pending: Option<Pending> = None;
     let mut back: Option<Instant> = None;
     loop {
+        let step = shared.lock().map_or(Step::Run, |mut state| std::mem::take(&mut state.step));
+        match step {
+            Step::Run => {}
+            Step::Again => {
+                device.destroy();
+                std::thread::sleep(Duration::from_millis(300));
+                device.create();
+            }
+            Step::Close => return,
+        }
         if back.is_some_and(|time| Instant::now() >= time) {
             back = None;
             device.create();
@@ -564,10 +586,12 @@ fn judge(body: &str) -> String {
         return format!("page got an answer after {time} ms: {rest}");
     };
     let signed = [data.as_slice(), &Sha256::digest(client)].concat();
+    let site = data.get(..32) == Some(Sha256::digest(b"localhost").as_slice());
     let valid = Signature::from_der(signature).is_ok_and(|signature| signing_key().verifying_key().verify(&signed, &signature).is_ok());
     let flags = data.get(32).copied().unwrap_or(0);
     format!(
-        "signed in after {time} ms: signature valid={valid} presence={} verified={} challenge of {} bytes, client data {}",
+        "{} after {time} ms: site hash right={site} signature valid={valid} presence={} verified={} challenge of {} bytes, client data {}",
+        if site && valid { "SIGNED IN" } else { "THE PAGE GOT A WORTHLESS ANSWER" },
         flags & 1 != 0,
         flags & 4 != 0,
         challenge.len(),
@@ -686,7 +710,7 @@ fn picture(name: &str) {
     say(&format!("\tpicture {name}.png {}", said.lines().last().unwrap_or("")));
 }
 
-/// The number of sign-ins that did not end with a valid signature.
+/// The number of cases that did not end as wanted.
 fn run_browser(name: &str, port: u16, shared: &Mutex<Shared>) -> usize {
     let cases = if name == "chrome" { CHROME } else { FIREFOX };
     let mut failed = 0;
@@ -716,7 +740,14 @@ fn run_browser(name: &str, port: u16, shared: &Mutex<Shared>) -> usize {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if case.end == End::Sign && !result.as_ref().is_some_and(|result| result.contains("valid=true")) {
+        // An answer of zeros has to reach the page as this error, and never as an answer.
+        let wanted = match case.end {
+            End::Sign => "SIGNED IN",
+            End::Empty => "page got NotAllowedError",
+            End::Status(_) | End::HidError(_) | End::Removed => "",
+        };
+        if !result.as_deref().unwrap_or("").starts_with(wanted) {
+            say(&format!("NOT AS WANTED\t{name}\t{}", case.name));
             failed += 1;
         }
         match result {
@@ -761,8 +792,8 @@ fn main() {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let state = Arc::clone(&shared);
     std::thread::spawn(move || run_key(device, &state));
-    let node = node().expect("the kernel shows the device");
-    let path = format!("/dev/{node}");
+    let first = node().expect("the kernel shows the device");
+    let path = format!("/dev/{first}");
     let _ = shell("udevadm settle");
     say(&format!("node: {}open as this user: {}", shell(&format!("ls -l {path}")), try_open(&path)));
     say(&format!("open as another user: {}", shell(&format!("sudo -u nobody sh -c 'exec 3<>{path}'"))));
@@ -780,12 +811,34 @@ fn main() {
     // The case is chrome_1 to firefox_5, the last word that the machine gives.
     let case = std::env::args().last().unwrap_or_default();
     let name = case.split('_').next().unwrap_or_default();
-    let failed = run_browser(name, port, &shared);
+    let mut failed = run_browser(name, port, &shared);
 
     say("== the way back");
     say(&shell(&format!("sudo rm {RULES} {MODULE}; sudo udevadm control --reload && sudo setfacl --remove-all /dev/uhid; ls -l /dev/uhid; getfacl -p /dev/uhid")));
-    say(&format!("open: {}", try_open("/dev/uhid")));
-    say(&format!("{failed} sign-ins failed"));
+    let mut refused = |what: &str, path: &str| {
+        let answer = try_open(path);
+        say(&format!("{what}: {}{answer}", shell(&format!("ls -l {path}"))));
+        if !answer.contains("Permission denied") {
+            say(&format!("NOT AS WANTED\tthe user still opens {what}"));
+            failed += 1;
+        }
+    };
+    refused("/dev/uhid after the way back", "/dev/uhid");
+    // A key that is made without the rule, by a program that opened /dev/uhid before.
+    let tell = |step| {
+        if let Ok(mut state) = shared.lock() {
+            state.step = step;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    tell(Step::Again);
+    let made_again = node().expect("the kernel shows the device again");
+    let _ = shell("udevadm settle");
+    refused("a node made after the way back", &format!("/dev/{made_again}"));
+    tell(Step::Close);
+    say(&shell("sudo modprobe --remove uhid && sudo modprobe uhid && udevadm settle; lsmod | grep uhid"));
+    refused("/dev/uhid made again", "/dev/uhid");
+    say(&format!("{failed} not as wanted"));
     println!("finished in 0.0s");
     // The files of a case that passed are not kept, and those of the first run are wanted.
     std::process::exit(i32::from(failed > 0 || case.ends_with("_1")));
