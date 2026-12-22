@@ -66,6 +66,18 @@ caption (#1072), in a Wayland and in an X11 Chrome window, and checks that
 reach the showing tab, and that two windows with one caption are refused. It is
 run the same way.
 
+`tests/kwin_discovery_e2e.rs` covers `session_start` between KWin's ready
+Wayland socket and its input interface (#1067). A stand-in `kwin_wayland` ends,
+does not finish starting, does not answer, answers slowly or lacks its input
+plugin there, and the installed KWin is stopped or killed at its socket. For a
+hung graphics card the stand-in waits in the kernel's graphics code on the real
+render nodes, for work that is never submitted: on one of two, where the
+installed KWin then starts on the other, and on all of them. The installed KWin
+also runs without a renderer, as it does where no render device is usable. A card
+that is really lost is not covered: its wait may ignore SIGKILL, and the test of
+the check for it reads a made-up sysfs tree. Run it with
+`cargo test --test kwin_discovery_e2e -- --ignored`.
+
 `ruby tests/native_paste_e2e.rb /path/to/kwin-mcp /absolute/evidence` exercises
 native Ctrl+V and Shift+Insert through a fresh stdio/KWin/Chrome session. It checks
 multiline UTF-8 field receipts and independently receives the complete values
