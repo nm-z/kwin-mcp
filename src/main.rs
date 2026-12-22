@@ -300,6 +300,7 @@ mod fuse_bridge {
         Ok(())
     }
 }
+mod graphics_cards;
 mod host_environment;
 mod input_bridge;
 mod kwin_discovery;
@@ -7605,6 +7606,8 @@ struct KwinMcp {
     startup_sandbox_pid: Arc<std::sync::Mutex<Option<u32>>>,
     startup_snapshot: Arc<std::sync::Mutex<Option<String>>>,
     startup_deadline: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// Graphics cards a KWin of this server hung on; shared by its sessions.
+    hung_cards: graphics_cards::Hung,
     /// Workdir of a timed-out start whose blocked host call still owns the
     /// lifecycle gate. Set when that cleanup is deferred and cleared just
     /// before the gate is released.
@@ -8265,6 +8268,7 @@ impl KwinMcp {
             startup_sandbox_pid: Arc::new(std::sync::Mutex::new(None)),
             startup_snapshot: Arc::new(std::sync::Mutex::new(None)),
             startup_deadline: Arc::new(std::sync::Mutex::new(None)),
+            hung_cards: graphics_cards::Hung::default(),
             pending_cleanup: Arc::new(std::sync::Mutex::new(None)),
             launches: Arc::default(),
             pending_stop: Arc::default(),
@@ -11472,9 +11476,13 @@ fn exit_diagnostics_text(diagnostics: &ExitDiagnostics) -> String {
 /// driver unless the NVIDIA GBM backend is installed; KWin would probe every
 /// such node for seconds and still composite with llvmpipe. Without a render
 /// node KWin falls back to QPainter, which cannot serve screenshots, so one
-/// NVIDIA render node stays when the host has no other.
-fn usable_dri_nodes(nvidia_gbm_installed: bool) -> Option<Vec<PathBuf>> {
-    if nvidia_gbm_installed {
+/// NVIDIA render node stays when the host has no other. The nodes of a hidden
+/// card are never shown: KWin hangs on them (#1067).
+fn usable_dri_nodes(
+    nvidia_gbm_installed: bool,
+    hidden: &graphics_cards::Hidden,
+) -> Option<Vec<PathBuf>> {
+    if nvidia_gbm_installed && hidden.is_empty() {
         return None;
     }
     let entries = std::fs::read_dir("/dev/dri").ok()?;
@@ -11487,19 +11495,19 @@ fn usable_dri_nodes(nvidia_gbm_installed: bool) -> Option<Vec<PathBuf>> {
         if kind.is_dir() {
             continue;
         }
-        if is_nvidia_dri_node(&entry.path()) {
+        if hidden.covers(&entry.path()) {
+            continue;
+        }
+        if !nvidia_gbm_installed && is_nvidia_dri_node(&entry.path()) {
             nvidia.push(entry.path())
         } else {
             other.push(entry.path())
         }
     }
-    if nvidia.is_empty() {
+    if nvidia.is_empty() && hidden.is_empty() {
         return None;
     }
-    let is_render = |node: &PathBuf| {
-        node.file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
-    };
+    let is_render = |node: &PathBuf| graphics_cards::is_render_node(node);
     if !other.iter().any(is_render) {
         nvidia.sort();
         other.extend(nvidia.into_iter().find(is_render));
@@ -18794,7 +18802,16 @@ impl KwinMcp {
         let script_directory = session_disk_path(&host_xdg_dir).join(kwin_script::SCRIPT_DIRECTORY);
         let container_script_directory = host_xdg_dir.join(kwin_script::SCRIPT_DIRECTORY);
         cmd.args(["--dev", "/dev"]);
-        let trimmed_dri = usable_dri_nodes(nvidia_gbm_installed());
+        let cards = self.hung_cards.clone();
+        let hidden_cards = self
+            .host_blocking(
+                &host_work,
+                "checking the graphics cards (/sys/class/drm)",
+                move || cards.hidden(),
+            )
+            .await
+            .map_err(|e| ver_err(format!("graphics card check: {e}")))?;
+        let trimmed_dri = usable_dri_nodes(nvidia_gbm_installed(), &hidden_cards);
         match &trimmed_dri {
             // A compute-only host (NVIDIA without nvidia-drm) has no /dev/dri;
             // KWin then renders in software.
@@ -19213,11 +19230,29 @@ impl KwinMcp {
         };
         let discovered = match startup.sandbox_child.as_mut() {
             Some(sandbox) => search.run(sandbox).await,
-            None => Err("startup sandbox process is unavailable while KWin starts".to_owned()),
+            None => Err("startup sandbox process is unavailable while KWin starts"
+                .to_owned()
+                .into()),
         };
         let kwin_unique_name = match discovered {
             Ok(name) => name,
-            Err(reason) => return cleanup_err(reason, &mut startup),
+            Err(failure) if failure.cards.is_empty() => {
+                return cleanup_err(failure.message, &mut startup);
+            }
+            Err(failure) => {
+                self.hung_cards.add(
+                    &failure.cards,
+                    "KWin hung in its driver at an earlier start",
+                );
+                return cleanup_err(failure.message.clone(), &mut startup).map_err(|mut error| {
+                    error.data = Some(serde_json::json!({
+                        "reason": kwin_discovery::GRAPHICS_HANG,
+                        "cards": failure.cards,
+                        "cause": failure.message,
+                    }));
+                    error
+                });
+            }
         };
         eprintln!("session_start: KWin unique name = {kwin_unique_name}");
 
@@ -19442,8 +19477,13 @@ impl KwinMcp {
             },
         });
         compact_session_result(&mut started);
-        if let (false, Some(object)) = (Path::new("/dev/dri").is_dir(), started.as_object_mut()) {
-            object.insert("graphics_warning".to_owned(), NO_DRI_WARNING.into());
+        let graphics_warning = if Path::new("/dev/dri").is_dir() {
+            hidden_cards.warning(trimmed_dri.as_deref().unwrap_or_default())
+        } else {
+            Some(NO_DRI_WARNING.to_owned())
+        };
+        if let (Some(warning), Some(object)) = (graphics_warning, started.as_object_mut()) {
+            object.insert("graphics_warning".to_owned(), warning.into());
         }
         Ok(structured_result(&peer, msg, started).await)
     }
@@ -26623,6 +26663,42 @@ struct SessionRouter {
     implicit_start: Arc<tokio::sync::Mutex<()>>,
     /// Calls other local servers forwarded here that are still running.
     control_calls: Arc<ControlCalls>,
+    /// Graphics cards a KWin of this server hung on, hidden from later sessions.
+    hung_cards: graphics_cards::Hung,
+}
+
+/// The least time left of a start's budget that is worth a second attempt.
+const START_AGAIN_MIN: Duration = Duration::from_secs(10);
+
+/// The session_start call to make after one whose KWin hung on a graphics card,
+/// within what is left of the caller's time. None for any other failure, and
+/// for a start on another machine, whose own server has made that call.
+fn start_without_hung_card(
+    mut request: rmcp::model::CallToolRequestParams,
+    error: &McpError,
+    spent: Duration,
+) -> Option<rmcp::model::CallToolRequestParams> {
+    let data = error.data.as_ref()?;
+    if data["reason"] != kwin_discovery::GRAPHICS_HANG {
+        return None;
+    }
+    let arguments = request.arguments.get_or_insert_with(Default::default);
+    if arguments.get("host").is_some_and(|host| !host.is_null()) {
+        return None;
+    }
+    let budget = arguments
+        .get("startup_timeout_seconds")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(SESSION_START_DEFAULT_TIMEOUT, Duration::from_secs);
+    let left = budget.checked_sub(spent)?;
+    if left < START_AGAIN_MIN {
+        return None;
+    }
+    arguments.insert(
+        "startup_timeout_seconds".to_owned(),
+        serde_json::json!(left.as_secs()),
+    );
+    Some(request)
 }
 
 /// The connection to one listener: the MCP client on its control socket, and
@@ -27534,6 +27610,7 @@ impl SessionRouter {
             frame_sockets: Arc::default(),
             implicit_start: Arc::default(),
             control_calls: Arc::default(),
+            hung_cards: graphics_cards::Hung::default(),
             attached: Arc::new(tokio::sync::RwLock::new(std::collections::BTreeMap::new())),
             remote_input_orders: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             clipboards: Arc::new(std::sync::Mutex::new(ClipboardStore::default())),
@@ -28260,6 +28337,7 @@ impl SessionRouter {
             let mut session = KwinMcp::new(self.display);
             session.session_id = id.clone();
             session.clipboards = self.clipboards.clone();
+            session.hung_cards = self.hung_cards.clone();
             if self.listener_peer {
                 session.frame_sockets = Some(Arc::clone(&self.frame_sockets));
             }
@@ -28899,7 +28977,58 @@ impl SessionRouter {
         Ok(result)
     }
 
+    /// Runs one tool call. A session_start whose KWin hangs on a graphics card
+    /// is started once more, as a new session that does not see the card: a KWin
+    /// stuck in the driver may outlive SIGKILL and keep the first one's scope.
     async fn route_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: ToolContext,
+    ) -> Result<CallToolResult, McpError> {
+        if request.name != "session_start" {
+            return self.route_tool_once(request, context).await;
+        }
+        let began = std::time::Instant::now();
+        let hang = match self.route_tool_once(request.clone(), context.clone()).await {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+        let Some(again) = start_without_hung_card(request, &hang, began.elapsed()) else {
+            return Err(hang);
+        };
+        let cause = hang
+            .data
+            .as_ref()
+            .map_or(serde_json::Value::Null, |data| data["cause"].clone());
+        eprintln!("session_start: starting again without the graphics card: {cause}");
+        let mut result = self
+            .route_tool_once(again, context)
+            .await
+            .map_err(|mut error| {
+                error.message = format!(
+                    "{}; this was the second attempt, without the graphics card. The first: {cause}",
+                    error.message
+                )
+                .into();
+                error
+            })?;
+        // Without --autoclean the first attempt keeps its handle and workdir.
+        let kept = hang.data.as_ref().and_then(|data| data.get("session_id"));
+        let mut retry = serde_json::json!({"cause": cause});
+        if let (Some(id), Some(retry)) = (kept, retry.as_object_mut()) {
+            retry.insert("failed_session_id".to_owned(), id.clone());
+        }
+        if let Some(data) = result
+            .structured_content
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            data.insert("graphics_retry".to_owned(), retry);
+        }
+        Ok(result)
+    }
+
+    async fn route_tool_once(
         &self,
         mut request: rmcp::model::CallToolRequestParams,
         context: ToolContext,
@@ -32039,7 +32168,7 @@ mod startup_report_tests {
         compact_session_result, compact_typing_result, descriptor_targets, element_center,
         existing_text_warning, field_excerpt, find_elements_text, folds_into_ancestor,
         hard_timeout_error, lifecycle_busy_error, place_body, scaled_for_pressure,
-        screenshot_frame_timeout, screenshot_tool_timeout,
+        screenshot_frame_timeout, screenshot_tool_timeout, start_without_hung_card,
     };
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -32098,6 +32227,42 @@ mod startup_report_tests {
             data["pending_cleanup"]
                 .as_str()
                 .is_some_and(|text| text.contains("has not returned after 23s"))
+        );
+    }
+
+    #[test]
+    fn only_a_hang_on_a_card_with_time_left_starts_again() {
+        let request = |arguments: serde_json::Value| {
+            serde_json::from_value::<rmcp::model::CallToolRequestParams>(
+                serde_json::json!({"name": "session_start", "arguments": arguments}),
+            )
+            .ok()
+        };
+        let again = |arguments, reason: &str, spent| {
+            let error = rmcp::ErrorData::internal_error(
+                "failed",
+                Some(serde_json::json!({"reason": reason})),
+            );
+            start_without_hung_card(request(arguments)?, &error, Duration::from_secs(spent))?
+                .arguments?
+                .get("startup_timeout_seconds")?
+                .as_u64()
+        };
+        let hang = crate::kwin_discovery::GRAPHICS_HANG;
+        assert_eq!(again(serde_json::json!({}), hang, 20), Some(40));
+        assert_eq!(
+            again(
+                serde_json::json!({"startup_timeout_seconds": 120}),
+                hang,
+                20
+            ),
+            Some(100)
+        );
+        assert_eq!(again(serde_json::json!({}), hang, 55), None);
+        assert_eq!(again(serde_json::json!({}), "hard_timeout", 20), None);
+        assert_eq!(
+            again(serde_json::json!({"host": "elsewhere"}), hang, 20),
+            None
         );
     }
 

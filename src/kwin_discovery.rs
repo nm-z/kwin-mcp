@@ -7,11 +7,13 @@
 //! or blocks in between leaves a ready socket and no interface.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use zbus::fdo::DBusProxy;
+
+use super::graphics_cards;
 
 const COMPOSITOR: &str = "kwin_wayland";
 const EIS_PATH: &str = "/org/kde/KWin/EIS/RemoteDesktop";
@@ -31,13 +33,25 @@ const SILENCE: Duration = Duration::from_secs(1);
 /// How long the end of the sandbox may take to show after its bus went away.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 
+/// How often the search looks at what KWin's threads wait for, and how long one
+/// of them may stay in the graphics driver before KWin counts as hung there. A
+/// driver that resets its card does so sooner, and KWin then goes on.
+const LOOK: Duration = Duration::from_secs(1);
+const HANG: Duration = Duration::from_secs(15);
+/// At the end of the search a shorter wait is enough to blame the card.
+const HANG_AT_THE_END: Duration = Duration::from_secs(5);
+
+/// The error data `reason` of a start whose KWin hung on a graphics card.
+pub(super) const GRAPHICS_HANG: &str = "graphics_driver_hang";
+
 /// Kernel functions of the graphics stack, by the start of their names.
-const GRAPHICS_WAITS: [&str; 8] = [
+const GRAPHICS_WAITS: [&str; 9] = [
     "amdgpu",
     "dma_fence",
     "dma_resv",
     "drm_",
     "i915",
+    "nouveau",
     "nv_drm",
     "radeon",
     "xe_",
@@ -159,23 +173,43 @@ struct Process {
     pid: u32,
     state: char,
     wait_channel: Option<String>,
+    /// The wait of any of its threads in the graphics driver.
+    driver_wait: Option<String>,
+    /// The device nodes under /dev/dri that it holds open.
+    cards: BTreeSet<PathBuf>,
 }
 
 impl Process {
     fn describe(&self) -> String {
         let state = super::process_state_label(self.state);
-        match &self.wait_channel {
-            Some(symbol)
-                if GRAPHICS_WAITS
-                    .iter()
-                    .any(|prefix| symbol.starts_with(prefix)) =>
-            {
-                format!("{state} in {symbol}, a wait in the graphics driver")
+        let state = self
+            .wait_channel
+            .as_ref()
+            .map_or_else(|| state.to_owned(), |symbol| format!("{state} in {symbol}"));
+        match &self.driver_wait {
+            Some(wait) if self.wait_channel.as_ref() == Some(wait) => {
+                format!("{state}, a wait in the graphics driver")
             }
-            Some(symbol) => format!("{state} in {symbol}"),
-            None => state.to_owned(),
+            Some(wait) => {
+                format!("{state}, one of its threads in {wait}, a wait in the graphics driver")
+            }
+            None => state,
         }
     }
+}
+
+/// The kernel function a process or thread sleeps in, from its /proc directory.
+fn wait_channel(process: &Path) -> Option<String> {
+    std::fs::read_to_string(process.join("wchan"))
+        .ok()
+        .map(|symbol| symbol.trim().chars().take(48).collect::<String>())
+        .filter(|symbol| !symbol.is_empty() && symbol != "0")
+}
+
+fn in_graphics_driver(symbol: &str) -> bool {
+    GRAPHICS_WAITS
+        .iter()
+        .any(|prefix| symbol.starts_with(prefix))
 }
 
 /// The compositor's live processes below a sandbox root, oldest first: a wrapper
@@ -200,14 +234,29 @@ fn compositor_processes(root: &Path) -> std::io::Result<Vec<Process>> {
         if name != COMPOSITOR || matches!(state, 'Z' | 'X') {
             continue;
         }
-        let wait_channel = std::fs::read_to_string(entry.path().join("wchan"))
-            .ok()
-            .map(|symbol| symbol.trim().chars().take(48).collect::<String>())
-            .filter(|symbol| !symbol.is_empty() && symbol != "0");
+        let list = |name: &str| {
+            std::fs::read_dir(entry.path().join(name))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|item| item.path())
+        };
+        let wait_channel = wait_channel(&entry.path());
+        let driver_wait = wait_channel
+            .clone()
+            .into_iter()
+            .chain(list("task").filter_map(|thread| self::wait_channel(&thread)))
+            .find(|symbol| in_graphics_driver(symbol));
+        let cards = list("fd")
+            .filter_map(|descriptor| std::fs::read_link(descriptor).ok())
+            .filter(|target| graphics_cards::is_card_node(target))
+            .collect();
         found.push(Process {
             pid,
             state,
             wait_channel,
+            driver_wait,
+            cards,
         });
     }
     found.sort_by_key(|process| process.pid);
@@ -336,6 +385,66 @@ fn exit_report(status: &str) -> String {
     )
 }
 
+/// Why there is no KWin to talk to.
+pub(super) struct Failure {
+    pub(super) message: String,
+    /// The nodes of the graphics cards KWin hangs on, when it does.
+    pub(super) cards: Vec<PathBuf>,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            cards: Vec::new(),
+        }
+    }
+}
+
+/// KWin in one and the same wait of the graphics driver.
+struct Hang {
+    process: Process,
+    since: Instant,
+}
+
+impl Hang {
+    /// The wait seen now, which goes on from `before` when it is the same one.
+    fn follow(before: Option<Self>, processes: Vec<Process>, now: Instant) -> Option<Self> {
+        let process = processes
+            .into_iter()
+            .rev()
+            .find(|process| process.driver_wait.is_some())?;
+        let since = before
+            .filter(|before| {
+                before.process.pid == process.pid
+                    && before.process.driver_wait == process.driver_wait
+            })
+            .map_or(now, |before| before.since);
+        Some(Self { process, since })
+    }
+
+    fn failure(&self, now: Instant) -> Failure {
+        let cards = graphics_cards::suspects(&self.process.cards);
+        let open = if cards.is_empty() {
+            "no graphics device that could be read".to_owned()
+        } else {
+            cards
+                .iter()
+                .map(|node| graphics_cards::describe(node))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Failure {
+            message: format!(
+                "KWin hangs in the graphics driver: {COMPOSITOR} is alive ({}) and has been in that wait for {} s, with {open} open",
+                self.process.describe(),
+                now.saturating_duration_since(self.since).as_secs()
+            ),
+            cards,
+        }
+    }
+}
+
 pub(super) struct Search<'a> {
     pub(super) connection: &'a zbus::Connection,
     /// The unique names of this server's own connections, which are not asked.
@@ -349,7 +458,7 @@ pub(super) struct Search<'a> {
 
 impl Search<'_> {
     /// KWin's unique bus name, or why there is none.
-    pub(super) async fn run(&self, sandbox: &mut std::process::Child) -> Result<String, String> {
+    pub(super) async fn run(&self, sandbox: &mut std::process::Child) -> Result<String, Failure> {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + self.limit;
         let bus = DBusProxy::new(self.connection)
@@ -359,9 +468,11 @@ impl Search<'_> {
         let mut asked = BTreeSet::from(self.own_names.clone());
         // Dropping the set ends every question that is still open.
         let mut tasks = tokio::task::JoinSet::new();
+        let mut hang: Option<Hang> = None;
+        let mut looked = started;
         loop {
             if let Some(ended) = self.ended(sandbox)? {
-                return Err(ended);
+                return Err(ended.into());
             }
             match tokio::time::timeout_at(deadline, bus.list_names()).await {
                 Ok(Ok(names)) => {
@@ -377,7 +488,7 @@ impl Search<'_> {
                         }
                     }
                 }
-                Ok(Err(error)) => return Err(self.bus_lost(sandbox, &error).await),
+                Ok(Err(error)) => return Err(self.bus_lost(sandbox, &error).await.into()),
                 Err(_) => {}
             }
             tokio::select! {
@@ -385,15 +496,38 @@ impl Search<'_> {
                 Some(Ok(Some(name))) = tasks.join_next() => return Ok(name),
                 () = tokio::time::sleep(self.poll) => {}
             }
-            if tokio::time::Instant::now() >= deadline {
+            let over = tokio::time::Instant::now() >= deadline;
+            if over || looked.elapsed() >= LOOK {
+                looked = Instant::now();
+                hang = Hang::follow(hang, self.compositors().await.unwrap_or_default(), looked);
+                let limit = if over { HANG_AT_THE_END } else { HANG };
+                if let Some(hang) = &hang
+                    && looked.saturating_duration_since(hang.since) >= limit
+                {
+                    return Err(hang.failure(looked));
+                }
+            }
+            if over {
                 let facts = self.facts(&bus, &probes, started.elapsed()).await;
                 return Err(format!(
                     "{}; {}",
                     facts.describe(),
                     super::startup_sandbox_process_diagnostic(self.sandbox_pid)
-                ));
+                )
+                .into());
             }
         }
+    }
+
+    /// KWin's processes in the sandbox, or None when they could not be read.
+    async fn compositors(&self) -> Option<Vec<Process>> {
+        let sandbox_pid = self.sandbox_pid;
+        tokio::task::spawn_blocking(move || {
+            super::sandbox_root(sandbox_pid).and_then(|root| compositor_processes(&root).ok())
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Why no KWin can appear any more, once its process or the sandbox ended.
@@ -450,13 +584,7 @@ impl Search<'_> {
             };
             connections.push((name, pid, probe.finding(now)));
         }
-        let sandbox_pid = self.sandbox_pid;
-        let compositors = tokio::task::spawn_blocking(move || {
-            super::sandbox_root(sandbox_pid).and_then(|root| compositor_processes(&root).ok())
-        })
-        .await
-        .ok()
-        .flatten();
+        let compositors = self.compositors().await;
         let mut facts = Facts {
             waited,
             compositors,
@@ -495,8 +623,55 @@ impl Search<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, Facts, Finding, Probe, Process, compositor_processes, exit_report};
+    use super::{
+        Answer, Facts, Finding, HANG, Hang, Probe, Process, compositor_processes, exit_report,
+        in_graphics_driver,
+    };
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    fn process(pid: u32, state: char, wait_channel: Option<&str>) -> Process {
+        Process {
+            pid,
+            state,
+            wait_channel: wait_channel.map(str::to_owned),
+            driver_wait: wait_channel
+                .filter(|symbol| in_graphics_driver(symbol))
+                .map(str::to_owned),
+            cards: BTreeSet::from([PathBuf::from("/dev/dri/renderD9999")]),
+        }
+    }
+
+    #[test]
+    fn only_one_long_wait_in_the_driver_is_a_hang() {
+        let start = Instant::now();
+        let look = |before, symbol, seconds| {
+            Hang::follow(
+                before,
+                vec![process(31, 'D', Some(symbol))],
+                start + Duration::from_secs(seconds),
+            )
+        };
+        let hang = look(None, "dma_fence_default_wait", 0);
+        let hang = look(hang, "dma_fence_default_wait", 15);
+        assert!(hang.as_ref().is_some_and(|hang| hang.since == start));
+        let message = hang
+            .as_ref()
+            .map(|hang| hang.failure(start + HANG))
+            .map(|failure| (failure.message, failure.cards))
+            .unwrap_or_default();
+        assert!(
+            message.0.starts_with("KWin hangs in the graphics driver: kwin_wayland is alive (uninterruptible kernel wait in dma_fence_default_wait, a wait in the graphics driver) and has been in that wait for 15 s, with /dev/dri/renderD9999 open"),
+            "{}",
+            message.0
+        );
+        assert_eq!(message.1, [PathBuf::from("/dev/dri/renderD9999")]);
+        // Another wait starts anew, and a wait elsewhere is none.
+        let other = look(hang, "drm_sched_entity_flush", 16);
+        assert!(other.as_ref().is_some_and(|hang| hang.since > start));
+        assert!(look(other, "futex_do_wait", 17).is_none());
+    }
 
     fn facts(
         state: char,
@@ -515,16 +690,8 @@ mod tests {
         Facts {
             waited: Duration::from_secs(30),
             compositors: Some(vec![
-                Process {
-                    pid: 30,
-                    state: 'S',
-                    wait_channel: Some("do_wait".to_owned()),
-                },
-                Process {
-                    pid: 31,
-                    state,
-                    wait_channel: wait_channel.map(str::to_owned),
-                },
+                process(30, 'S', Some("do_wait")),
+                process(31, state, wait_channel),
             ]),
             connections,
             plugins: plugins.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),

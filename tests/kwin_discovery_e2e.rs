@@ -6,7 +6,10 @@
 //! Each case puts a `kwin_wayland` of its own first on PATH; the server, pasta,
 //! bwrap, the session bus and the systemd scope are the real ones. The stand-in
 //! is this test binary, started again as `stand_in_compositor`; two cases run
-//! the installed KWin and stop or kill it once its socket is there.
+//! the installed KWin and stop or kill it once its socket is there. In the case
+//! of a hung graphics card the stand-in waits in the kernel's graphics code for
+//! work that is never submitted, which changes nothing on the card, and the
+//! installed KWin takes over where no card is shown.
 //! `KWIN_MCP_E2E_SERVER` names another server binary.
 
 use serde_json::{Value, json};
@@ -39,6 +42,7 @@ struct Server {
     stdin: Option<ChildStdin>,
     responses: Receiver<Value>,
     stderr: PathBuf,
+    runtime: PathBuf,
 }
 
 impl Server {
@@ -102,12 +106,26 @@ fn installed_kwin() -> PathBuf {
 /// The stand-in as a `kwin_wayland` script. The binary behind it carries the
 /// same name, which is how a process table shows KWin.
 fn stand_in(bin: &Path, _socket: &str) -> String {
+    format!("#!/bin/sh\nexec {}\n", stand_in_command(bin))
+}
+
+/// The stand-in where a graphics card is shown, and the installed KWin where
+/// none is.
+fn stand_in_on_a_card(bin: &Path, _socket: &str) -> String {
+    format!(
+        "#!/bin/sh\nfor node in /dev/dri/renderD*; do [ -e \"$node\" ] && exec {}; done\nexec '{}' \"$@\"\n",
+        stand_in_command(bin),
+        installed_kwin().display()
+    )
+}
+
+fn stand_in_command(bin: &Path) -> String {
     let copy = bin.join("stand-in/kwin_wayland");
     std::fs::create_dir_all(copy.parent().expect("stand-in directory"))
         .expect("create stand-in directory");
     std::fs::copy(std::env::current_exe().expect("test binary"), &copy).expect("copy test binary");
     format!(
-        "#!/bin/sh\nexec '{}' --exact stand_in_compositor --ignored --nocapture\n",
+        "'{}' --exact stand_in_compositor --ignored --nocapture",
         copy.display()
     )
 }
@@ -137,14 +155,12 @@ impl Started {
     }
 }
 
-/// Starts a session whose `kwin_wayland` is the script `compositor` writes, and
-/// checks that a failed start left nothing behind.
-fn start_with(
+/// A server whose sessions run the script `compositor` writes as `kwin_wayland`.
+fn server_with(
     case: &str,
     compositor: impl Fn(&Path, &str) -> String,
     behavior: &str,
-    timeout: Option<u64>,
-) -> Started {
+) -> (Server, Fixture) {
     let root = std::env::var_os("KWIN_MCP_TEST_TMPDIR")
         .map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
     let fixture = Fixture(root.join(format!("k1067-{}-{case}", std::process::id())));
@@ -214,6 +230,7 @@ fn start_with(
         stdin,
         responses,
         stderr,
+        runtime,
     };
     server.send(json!({
         "jsonrpc":"2.0", "id":1, "method":"initialize",
@@ -224,6 +241,18 @@ fn start_with(
     }));
     assert!(server.reply(1)["result"].is_object());
     server.send(json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
+    (server, fixture)
+}
+
+/// Starts a session on such a server, and checks that a failed start left
+/// nothing behind.
+fn start_with(
+    case: &str,
+    compositor: impl Fn(&Path, &str) -> String,
+    behavior: &str,
+    timeout: Option<u64>,
+) -> Started {
+    let (mut server, _fixture) = server_with(case, compositor, behavior);
     let mut arguments = json!({"width":800, "height":600, "browser_profiles":"fresh"});
     if let Some(seconds) = timeout {
         arguments["startup_timeout_seconds"] = json!(seconds);
@@ -244,7 +273,7 @@ fn start_with(
             json!([]),
             "{listed}"
         );
-        let left: Vec<_> = std::fs::read_dir(&runtime)
+        let left: Vec<_> = std::fs::read_dir(&server.runtime)
             .expect("read runtime root")
             .flatten()
             .map(|entry| entry.file_name())
@@ -378,6 +407,64 @@ fn an_installed_kwin_killed_at_its_socket_is_reported_with_the_signal() {
     );
 }
 
+#[test]
+#[ignore = "requires KWin, a render node, pasta, uinput and systemd user D-Bus"]
+fn a_compositor_hung_on_a_graphics_card_is_started_again_without_it() {
+    let (mut server, _fixture) = server_with("hang", stand_in_on_a_card, "hang");
+    let size = json!({"width":800, "height":600, "browser_profiles":"fresh"});
+    let first = server.call(2, "session_start", size.clone());
+    eprintln!("hang: {first}");
+    let started = &first["result"]["structuredContent"];
+    let cause = started["graphics_retry"]["cause"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no second attempt: {first}"));
+    assert!(
+        cause.starts_with("KWin hangs in the graphics driver: kwin_wayland is alive")
+            && cause.contains("drm_syncobj")
+            && cause.contains("/dev/dri/renderD"),
+        "{cause}"
+    );
+    let warning = started["graphics_warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("KWin hung in its driver at an earlier start")
+            && warning.contains("draws in software"),
+        "{first}"
+    );
+    // The desktop is a working one: a program opens its window in it.
+    let session = started["session_id"].as_str().expect("session handle");
+    let launched = server.call(
+        3,
+        "launch_app",
+        json!({"session_id":session, "command":"kdialog --title k1067-software --msgbox software"}),
+    );
+    let windows = server.call(4, "window_list", json!({"session_id":session}));
+    assert!(
+        windows.to_string().contains("k1067-software"),
+        "{launched}\n{windows}"
+    );
+
+    // The card is known now, so the next session does not wait for it.
+    let began = Instant::now();
+    let second = server.call(5, "session_start", size);
+    let elapsed = began.elapsed();
+    let started = &second["result"]["structuredContent"];
+    assert!(
+        started["graphics_warning"].is_string() && started["graphics_retry"].is_null(),
+        "{second}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "the second session waited {elapsed:?}"
+    );
+    for (id, session) in [
+        (6, session),
+        (7, started["session_id"].as_str().expect("handle")),
+    ] {
+        let stopped = server.call(id, "session_stop", json!({"session_id":session}));
+        assert!(stopped["error"].is_null(), "{stopped}");
+    }
+}
+
 /// The compositor of the cases above. Not a test: it returns at once unless
 /// one of them started it.
 #[test]
@@ -404,6 +491,7 @@ fn stand_in_compositor() {
             drop(bus);
         }
         "slow" => answer_slowly(),
+        "hang" => wait_in_the_graphics_driver(),
         // Answers, but has nothing where KWin puts its plugins and its input.
         "early" => serve("/KWin"),
         "plugins" => serve("/Plugins"),
@@ -442,6 +530,47 @@ fn answer_slowly() {
             )
         };
         sent.expect("answer a question");
+    }
+}
+
+/// Waits on every render node's driver for work that nobody submits. The wait
+/// is on a synchronization object of this process and involves no other work.
+fn wait_in_the_graphics_driver() {
+    use std::os::fd::AsRawFd;
+    // DRM_IOCTL_SYNCOBJ_CREATE and _WAIT of <drm/drm.h>, with their arguments as
+    // plain words: handle and flags; then the address of the handles, the end
+    // of the wait, the count with the flags above it, and the first signaled.
+    const CREATE: u64 = 0xc008_64bf;
+    const WAIT: u64 = 0xc020_64c3;
+    const ONE_WAIT_FOR_SUBMIT: u64 = 1 | (1 << 1) << 32;
+    let cards: Vec<_> = std::fs::read_dir("/dev/dri")
+        .expect("graphics devices")
+        .flatten()
+        .filter(|node| node.file_name().to_string_lossy().starts_with("renderD"))
+        .filter_map(|node| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(node.path())
+                .ok()
+        })
+        .collect();
+    for card in &cards {
+        let mut object = [0_u32; 2];
+        if unsafe { nix::libc::ioctl(card.as_raw_fd(), CREATE, &raw mut object) } != 0 {
+            continue;
+        }
+        let mut wait = [
+            u64::try_from(object.as_ptr().addr()).expect("address"),
+            i64::MAX.unsigned_abs(),
+            ONE_WAIT_FOR_SUBMIT,
+            0,
+        ];
+        let done = unsafe { nix::libc::ioctl(card.as_raw_fd(), WAIT, &raw mut wait) };
+        eprintln!(
+            "stand-in: the driver wait returned {done}: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
