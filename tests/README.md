@@ -1,5 +1,34 @@
 # Real-system test storage
 
+## At GitHub
+
+`.github/workflows/desktop.yml` builds the commit once on GitHub's standard runner and
+runs clippy, fmt and the unit tests. For master and for a branch `batch-*` it runs every
+case of `tests/*.rs` as well. The summary of the run names the result of each case. The
+artifact `results-N` has the log of each case of job N, and the journal and the
+screenshots of those that failed.
+
+A pull request gets the desktop cases that its text names, in a line of its own. The
+pattern is a regular expression for the names in the summary, and counts from the next
+push on:
+
+	Cases: browser_navigate_e2e|a_paste_of_any_size
+
+Each case boots a virtual machine of its own with Arch Linux, a user manager and KWin,
+and ends with it, so it finds nothing that another case left. `ci/Makefile` has the
+steps, `ci/Dockerfile` the packages and `ci/guest/` the services of that machine. A case
+may use `sudo -n` there, load modules and fill `/tmp`. It has six minutes.
+
+- A new case needs no entry anywhere: the test programs are asked for their tests.
+- A test that another one starts says so at the start of its `ignore` text: `helper`,
+  `invoked`, `host graphical socket fixture` or `the stand-in compositor`.
+- `ci/not-run.tsv` names the cases that need what the runner cannot have, each with its
+  reason. They are shown as not run. So is a case that says `skipped: REASON` itself.
+- A case that fails stays red. To run the failed jobs of a run again:
+  `gh run rerun RUN --failed`.
+
+## One file after the other
+
 `tests/browser_navigate_e2e.rs` drives `browser_navigate` in fresh sessions
 against a local HTTP server that records what Chrome asked for, so each result
 is checked against the request Chrome made: one test per report of #908 without
