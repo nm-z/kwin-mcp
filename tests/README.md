@@ -1,5 +1,34 @@
 # Real-system test storage
 
+## At GitHub
+
+`.github/workflows/desktop.yml` builds the commit once on GitHub's standard runner and
+runs clippy, fmt and the unit tests. For master and for a branch `batch-*` it runs every
+case of `tests/*.rs` as well. The summary of the run names the result of each case. The
+artifact `results-N` has the log of each case of job N, and the journal and the
+screenshots of those that failed.
+
+A pull request gets the desktop cases that its text names, in a line of its own. The
+pattern is a regular expression for the names in the summary, and counts from the next
+push on:
+
+	Cases: browser_navigate_e2e|a_paste_of_any_size
+
+Each case boots a virtual machine of its own with Arch Linux, a user manager and KWin,
+and ends with it, so it finds nothing that another case left. `ci/Makefile` has the
+steps, `ci/Dockerfile` the packages and `ci/guest/` the services of that machine. A case
+may use `sudo -n` there, load modules and fill `/tmp`. It has six minutes.
+
+- A new case needs no entry anywhere: the test programs are asked for their tests.
+- A test that another one starts says so at the start of its `ignore` text: `helper`,
+  `invoked`, `host graphical socket fixture` or `the stand-in compositor`.
+- `ci/not-run.tsv` names the cases that need what the runner cannot have, each with its
+  reason. They are shown as not run. So is a case that says `skipped: REASON` itself.
+- A case that fails stays red. To run the failed jobs of a run again:
+  `gh run rerun RUN --failed`.
+
+## One file after the other
+
 `tests/browser_navigate_e2e.rs` drives `browser_navigate` in fresh sessions
 against a local HTTP server that records what Chrome asked for, so each result
 is checked against the request Chrome made: one test per report of #908 without
@@ -28,11 +57,12 @@ signed in. A third case needs no desktop and reads the texts a client gets. Run 
 the same way.
 
 `remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
-gives a server a list of three machines (itself, a listener on loopback, and a
-port nobody listens on) and a script in place of the ranking command. It checks
-where each session runs, what `placement` says, that every place taken is given
-back, that nothing starts when no machine has room, and that a server without the
-list never runs the command.
+gives a server a list of machines (a listener on loopback and a port nobody
+listens on) and a small daemon that answers `place`, `bind` and `end`. It checks
+where each session runs, what `placement` says, that each lease is tied to a
+process of its desktop and given back when none started, that nothing starts when
+no machine has room, that a session starts here while the daemon is gone, and that
+a server without the list asks nobody.
 
 `tests/paste_verification_e2e.rs` pastes into Chrome.
 `a_paste_of_any_size_arrives_whole_and_is_verified_without_a_wait` pastes 100,
@@ -71,6 +101,12 @@ Edge case runs when `microsoft-edge-stable` is on PATH or `KWIN_MCP_E2E_EDGE`
 names an Edge launcher (an unpacked `.deb`'s `opt/microsoft/msedge/microsoft-edge`
 on a path a session sees, such as under `/var/tmp`), and reports itself skipped
 otherwise.
+
+`tests/home_overlays_e2e.rs` starts sessions on a made-up HOME with 500 folders and
+a mount below one of them (#1094), and counts the session's overlays with and
+without root's view of HOME. A user namespace around the server stands in for
+root. The server has to be a debug build, which takes another path for the view.
+It is run the same way.
 
 `tests/caption_titles_e2e.rs` opens made-up PDFs and pages from 127.0.0.1 whose
 titles hold characters that KWin's caption lacks (#1068) or are longer than the
@@ -181,6 +217,8 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   another server forwards while the new image still waits; the other is listed
   as `unreachable` with nothing of it removed, also after a second re-execution,
   comes back when its compositor goes on, and can be stopped when it does not;
+- the desktop whose clipboard a server filled ends: an update still reaches that
+  server (#1127);
 - `session_stop` with a stopped compositor, with processes that ignore
   SIGTERM, and with a browser that does not exit (needs Google Chrome) answers
   within its bounds, lists its stages, and leaves nothing of the session
@@ -193,31 +231,45 @@ the session's files; run it by name. `startup_handshake_e2e.rs` needs no
 desktop: it seeds an orphaned workdir with 150,000 files and checks that
 `initialize` is answered before the startup sweep has removed them.
 
-## Startup with a stand-in bwrap (#852, #1102)
+## Startup with a stand-in program (#852, #1102, #1108)
 
 ```bash
 cargo test --test startup_uid_map_e2e -- --ignored --test-threads=1 --nocapture
+cargo test --test host_folders_e2e -- --ignored
 ```
 
-These production-stdio cases run the real server and pasta with a stand-in
+These production-stdio cases run the real server with a stand-in `pasta` or
 `bwrap`. They require uinput access and the host's systemd user D-Bus. In two of
-them it prints the refusal the real one prints where nested user namespaces are
-forbidden (`NoNewPrivs` alone no longer causes one), with `XDG_RUNTIME_DIR` and
-`DBUS_SESSION_BUS_ADDRESS` unset to exercise the validated host fallback from
-#852. In the other two it removes a folder with host sockets or with a live
-database, as another program may while a desktop starts, and then runs the real
-bwrap: the desktop starts without the folder. Those two need KWin.
+them `bwrap` prints the refusal the real one prints where nested user namespaces
+are forbidden (`NoNewPrivs` alone no longer causes one), with `XDG_RUNTIME_DIR`
+and `DBUS_SESSION_BUS_ADDRESS` unset to exercise the validated host fallback from
+#852.
 
 The default mode must return the actual UID-map refusal, structured stderr and
 namespace guidance while retaining its workdir. The `--autoclean` mode must
-return the same diagnostics after deleting its workdir and disk twin. The tests
-independently read the retained sandbox log, clear the failed session handle,
-and require successful server exit on stdin EOF. All fixture files are private
+return the same diagnostics after deleting its workdir and disk twin, and keep
+the log under `XDG_STATE_HOME` (#1116). The tests independently read the sandbox
+log that the error names, ask for the windows of the failed handle, which must
+name the same reason, clear that handle, and require successful server exit on
+stdin EOF. All fixture files are private
 and removed afterward; no desktop is started.
 
+In the other three the stand-in waits while the test removes a folder of
+host sockets, the folder of a live database, or a masked socket, as another
+program may while a desktop starts, and then runs the real program: the desktop
+starts without it, and every other socket of the host's desktop keeps its mask.
+Each does so once at `pasta`, before the host's folders are taken, and once at
+`bwrap`, after that. Those three need KWin.
+
+`host_folders_e2e.rs` tests the step that takes the folders alone, in a user
+namespace with the real bwrap and without a desktop: also for the lower layer of
+an overlay, which a session has for each folder of a HOME with mounts below it,
+for a folder shared with `host_write_paths`, and for a HOME that is not HOME.
+
 To show the regression against an older binary, set `KWIN_MCP_E2E_SERVER` to its
-absolute path. Before the fix, the default case fails because its response omits
-the stderr, while the autoclean case passes.
+absolute path. Before the fix of #852, the default case fails because its
+response omits the stderr, while the autoclean case passes. Before the step, the
+cases with a removed folder or socket fail with what bwrap could not find.
 
 ## System Monitor startup and Qt diagnostics
 
@@ -337,7 +389,11 @@ and temp root. Chrome and the ordinary desktop dependencies are required.
 
 ## Typing and paste targets
 
-`tests/typing_targets_e2e.rs` has four ignored cases. One types into an `--app`
+`tests/typing_targets_e2e.rs` has six ignored cases.
+`a_paste_into_konsole_reports_what_it_did_however_late` stops Konsole alone for 1.5
+seconds in the middle of a paste (#1111): plain text, a control character and 9,000
+characters each give the same result as without the stop.
+`a_paste_into_xterm_arrives_and_stays_unverified` pastes into an X11 window. One types into an `--app`
 window, which is refused without a focused field like any browser window (#1088);
 one gives an Electron app that calls itself Chrome the CDP port, and checks that the
 page tools refuse it and that it takes keys like any application (#1089). The Chrome case types into
@@ -541,3 +597,7 @@ two private PipeWire daemons with their own WirePlumber and a bare
 `dbus-run-session` on PATH. `a_confined_server_links_no_host_socket_and_its_viewer_opens`
 runs the server under `unshare --user --map-current-user`, which needs
 unprivileged user namespaces.
+`a_clipboard_write_reaches_a_desktop_that_was_started_again` gives two desktops the
+same name, one after the other (#1127), and
+`a_viewer_opens_although_the_clipboard_cannot_be_filled` stops the compositor of the
+desktop until the server has given its clipboard up.

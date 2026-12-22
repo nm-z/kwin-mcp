@@ -663,15 +663,88 @@ fn the_agent_hears_that_the_user_closed_the_viewer() {
     );
 }
 
-// The review of #1101: the desktop started again under the same name, so the
-// server's clipboard connection to it is dead. The viewer opens all the same,
-// the result says that the clipboard was not filled, and the server knows the
-// viewer it opened.
+/// The compositor of `session`.
+fn compositor(session: &str) -> nix::unistd::Pid {
+    let scope = format!("kwin-mcp-{}.scope", session.trim_start_matches('s'));
+    let pid = std::fs::read_dir("/proc")
+        .expect("list processes")
+        .flatten()
+        .find(|process| {
+            let text =
+                |file: &str| std::fs::read_to_string(process.path().join(file)).unwrap_or_default();
+            text("comm").trim() == "kwin_wayland" && text("cgroup").contains(&scope)
+        })
+        .unwrap_or_else(|| panic!("no kwin_wayland in {scope}"))
+        .file_name()
+        .into_string()
+        .expect("process name");
+    nix::unistd::Pid::from_raw(pid.parse().expect("pid"))
+}
+
+// The review of #1101: the desktop does not answer while the clipboard is to be
+// filled. The viewer opens all the same, the result says that the clipboard was
+// not filled, and the server knows the viewer it opened.
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
 fn a_viewer_opens_although_the_clipboard_cannot_be_filled() {
+    use nix::sys::signal::{Signal, kill};
     require_e2e();
     let fixture = Fixture::new("clip");
+    let home = fixture.home();
+    let mut desk = Server::start(&home, &[], &["--autoclean"], &[]);
+    let (desk_id, desk_dir) = desk.session(1280, 800);
+    let display = desk_dir.join("wayland-0");
+    let name = display.to_str().expect("desktop name");
+    let mut server = Server::start(&home, &[], &["--autoclean"], &[("WAYLAND_DISPLAY", name)]);
+    let (session, workdir) = server.session(800, 600);
+
+    server.look(&session);
+    // The server gives the clipboard up before it starts the viewer, whose log
+    // is the first thing of it.
+    let compositor = compositor(&desk_id);
+    let log = workdir.join("viewer.log");
+    assert!(!log.exists(), "a viewer started before");
+    kill(compositor, Signal::SIGSTOP).expect("stop the desktop's compositor");
+    let resumed = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !log.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill(compositor, Signal::SIGCONT)
+    });
+    let shown = server.tool(
+        "viewer_open",
+        json!({"session_id":session, "clipboard":"246813"}),
+    );
+    resumed
+        .join()
+        .expect("wait for the viewer")
+        .expect("resume the desktop's compositor");
+    opened(&shown);
+    assert!(
+        shown["result"]["structuredContent"]["clipboard_error"].is_string(),
+        "{shown}"
+    );
+    let waiting = on_end(&shown);
+    let closed = server.tool("viewer_close", json!({"session_id":session}));
+    assert_eq!(
+        closed["result"]["structuredContent"]["status"], "closed",
+        "{closed}"
+    );
+    let line = heard(waiting);
+    assert!(
+        line.starts_with("viewer: closed by the agent at "),
+        "{line}"
+    );
+}
+
+// #1127: the desktop started again under the same name, so the server's clipboard
+// connection to it had ended. The first write afterwards reaches the new desktop.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap and input devices"]
+fn a_clipboard_write_reaches_a_desktop_that_was_started_again() {
+    require_e2e();
+    let fixture = Fixture::new("again");
     let home = fixture.home();
     let display = fixture.0.join("display");
     let mut desk = Server::start(&home, &[], &["--autoclean"], &[]);
@@ -688,30 +761,19 @@ fn a_viewer_opens_although_the_clipboard_cannot_be_filled() {
 
     let stopped = desk.tool("session_stop", json!({"session_id":first}));
     assert!(stopped["error"].is_null(), "{stopped}");
-    let (_second, second_dir) = desk.session(1280, 800);
+    let (second, second_dir) = desk.session(1280, 800);
     std::fs::remove_file(&display).expect("unname the desktop");
     std::os::unix::fs::symlink(second_dir.join("wayland-0"), &display).expect("name it again");
 
-    server.look(&session);
-    let shown = server.tool(
-        "viewer_open",
-        json!({"session_id":session, "clipboard":"246813"}),
+    let filled = server.tool(
+        "clipboard_write",
+        json!({"session_id":session, "target":"host", "text":"after"}),
     );
-    opened(&shown);
-    assert!(
-        shown["result"]["structuredContent"]["clipboard_error"].is_string(),
-        "{shown}"
-    );
-    let waiting = on_end(&shown);
-    let closed = server.tool("viewer_close", json!({"session_id":session}));
+    assert!(filled["error"].is_null(), "{filled}");
+    let read = desk.tool("clipboard_read", json!({"session_id":second}));
     assert_eq!(
-        closed["result"]["structuredContent"]["status"], "closed",
-        "{closed}"
-    );
-    let line = heard(waiting);
-    assert!(
-        line.starts_with("viewer: closed by the agent at "),
-        "{line}"
+        read["result"]["structuredContent"]["text"], "after",
+        "{read}"
     );
 }
 
