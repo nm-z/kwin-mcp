@@ -4342,7 +4342,16 @@ impl ProcessRequest {
                     return;
                 }
                 use std::os::unix::process::CommandExt;
-                let _ = reply.send(command.exec());
+                if let Some(pause) = test_reload_pause("exec") {
+                    std::thread::sleep(pause);
+                }
+                let error = command.exec();
+                // `exec` puts SIGPIPE back to its default before it tries, and this
+                // server goes on: a closed pipe must not kill it.
+                unsafe {
+                    nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_IGN);
+                }
+                let _ = reply.send(error);
             }
         }
     }
@@ -32780,6 +32789,26 @@ struct SessionRestore {
     fuse_enabled: bool,
     lease_fd: Option<i32>,
 }
+
+/// A desktop of the previous image, for the case that this one ends before it is among
+/// its sessions.
+struct LeftDesktop {
+    id: String,
+    /// The server that made its workdir deletes it.
+    owns_workdir: bool,
+    remains: DesktopRemains,
+}
+
+impl From<&SessionRestore> for LeftDesktop {
+    fn from(saved: &SessionRestore) -> Self {
+        Self {
+            id: saved.id.clone(),
+            owns_workdir: saved.lease_fd.is_some(),
+            remains: saved.remains(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct ServerRestore {
     #[serde(default)]
@@ -33180,6 +33209,9 @@ fn restore_state() -> anyhow::Result<Option<ServerRestore>> {
     let Some(number) = std::env::var_os(RESUME_DESCRIPTOR) else {
         return Ok(None);
     };
+    // The sessions are this image's from here on, and a signal ends them in order: it
+    // is recorded, and the server gets it from `EndSignals`.
+    signal_sender::watch();
     let number: i32 = number.to_string_lossy().parse()?;
     let mut file = std::fs::File::from(adopt_descriptor(number)?);
     use std::io::Seek;
@@ -33205,9 +33237,38 @@ fn restore_state() -> anyhow::Result<Option<ServerRestore>> {
     Ok(Some(state))
 }
 impl SessionRouter {
+    /// Stops those of `desktops` that are not among this server's sessions, because
+    /// [`Self::reattach`] failed or was cut off before it had entered them.
+    async fn stop_left(&self, desktops: Vec<LeftDesktop>) {
+        let taken = self.entries().unwrap_or_default();
+        let left = desktops
+            .into_iter()
+            .filter(|desktop| !taken.contains_key(&desktop.id));
+        futures::future::join_all(left.map(|desktop| async move {
+            eprintln!("reload: stopping {}, which was not taken over", desktop.id);
+            let mut service = KwinMcp::new(self.display);
+            service.session_id = desktop.id;
+            let workdir = desktop.remains.host_xdg_dir.clone();
+            service.path = workdir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                clear_remains(desktop.remains, &StopProgress::default());
+                // Not with the lease of the reload state: what failed can have closed it.
+                if desktop.owns_workdir
+                    && let Err(error) = remove_session_workdir(&workdir)
+                {
+                    eprintln!("reload: retained {}: {error}", workdir.display());
+                }
+            })
+            .await;
+            service.record_lifecycle(
+                SESSION_LIFECYCLE_STATE_SHUTDOWN_FINISHED,
+                SESSION_LIFECYCLE_REASON_SERVER_SHUTDOWN,
+                service.startup_cleanup_label(),
+            );
+        }))
+        .await;
+    }
     async fn reattach(&self, state: ServerRestore) -> anyhow::Result<Vec<u8>> {
-        // First, so that the listeners get a goodbye when the rest fails.
-        self.remote.restore(state.remote, state.client).await;
         // Before anything asks a desktop: a frozen compositor does not answer, and the
         // image before this one can be one that did not resume its idle desktops.
         for saved in &state.sessions {
@@ -33470,6 +33531,11 @@ impl SessionRouter {
         unsafe {
             use std::os::unix::process::CommandExt;
             command.pre_exec(move || {
+                // The next image would know nothing of it.
+                if let Some(cause) = signal_sender::arrived() {
+                    eprintln!("reload: {cause} came before the exec, so this server ends");
+                    return Err(std::io::Error::other("a signal came before the exec"));
+                }
                 for socket in &remote_sockets {
                     nix::fcntl::fcntl(
                         std::os::fd::BorrowedFd::borrow_raw(*socket),
@@ -33480,12 +33546,13 @@ impl SessionRouter {
                 Ok(())
             });
         }
+        if let Some(pause) = test_reload_pause("waiting") {
+            tokio::time::sleep(pause).await;
+        }
         if binary_stamp(executable) != stamp {
             anyhow::bail!("{} changed once more meanwhile", executable.display());
         }
-        let error = exec_on_main(command).await?;
-        wire.thaw();
-        Err(error.into())
+        Err(exec_on_main(command).await?.into())
     }
 }
 
@@ -33523,6 +33590,38 @@ fn ensure_program(path: &Path) -> anyhow::Result<()> {
     );
     Ok(())
 }
+/// The client's requests and the calls other servers forward, which wait for a
+/// re-execution. They go on when there was none.
+struct ReloadPause<'a> {
+    router: &'a SessionRouter,
+    wire: &'a SessionStdio,
+    /// The re-execution failed by itself.
+    failed: bool,
+}
+
+impl Drop for ReloadPause<'_> {
+    fn drop(&mut self) {
+        self.wire.thaw();
+        self.router.control_calls.resume();
+        if !self.failed {
+            eprintln!("reload: given up before the exec, because this server ends");
+        }
+    }
+}
+
+/// How long a debug build stands still at `place` of a reload, for a test that names
+/// it: `waiting` between the locks and the exec, `exec` on the main thread right before
+/// it, and `reattach` in the next image. The main thread goes on after 5 seconds; the
+/// other two stand still until something ends them.
+fn test_reload_pause(place: &str) -> Option<Duration> {
+    let named = cfg!(debug_assertions)
+        && std::env::var("KWIN_MCP_TEST_RELOAD_PAUSE").is_ok_and(|named| named == place);
+    named.then(|| {
+        eprintln!("reload: test pause: {place}");
+        Duration::from_secs(if place == "exec" { 5 } else { 600 })
+    })
+}
+
 async fn watch_reload(
     router: SessionRouter,
     wire: SessionStdio,
@@ -33596,12 +33695,17 @@ async fn watch_reload(
             if binary_stamp(&executable) != next {
                 continue;
             }
-            if let Err(error) = router
+            let mut pause = ReloadPause {
+                router: &router,
+                wire: &wire,
+                failed: false,
+            };
+            let outcome = router
                 .reexecute(&wire, peer.peer_info().cloned(), &executable)
-                .await
-            {
-                wire.thaw();
-                router.control_calls.resume();
+                .await;
+            pause.failed = true;
+            drop(pause);
+            if let Err(error) = outcome {
                 eprintln!("reload: re-execution failed: {error}");
             }
             // A file that has changed since then is another one, for the next look.
@@ -33907,10 +34011,7 @@ async fn run_listener(
     let callers = Callers::default();
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut peers = tokio::task::JoinSet::new();
-    signal_sender::watch();
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut ends = EndSignals::new()?;
     let mut look = tokio::time::interval(LISTEN_ADDRESS_CHECK);
     let cause = loop {
         tokio::select! {
@@ -33950,9 +34051,7 @@ async fn run_listener(
                     eprintln!("listen: peer task failed: {error}");
                 }
             }
-            _ = sigterm.recv() => break signal_cause("SIGTERM", nix::libc::SIGTERM),
-            _ = sigint.recv() => break signal_cause("SIGINT", nix::libc::SIGINT),
-            _ = sighup.recv() => break signal_cause("SIGHUP", nix::libc::SIGHUP),
+            cause = ends.next() => break cause,
             Some(request) = process_commands.recv() => request.execute(),
         }
     };
@@ -34022,8 +34121,47 @@ async fn serve_client(
     let resumed = restored.is_some();
     let resumed_client = restored.as_ref().and_then(|state| state.client.clone());
     let shutdown = router.clone();
+    let mut ends = EndSignals::new()?;
     let input = match restored {
-        Some(state) => router.reattach(state).await?,
+        Some(mut state) => {
+            // Before all that can take long or fail, so that each listener has a
+            // connection on which it gets the goodbye.
+            let connections = std::mem::take(&mut state.remote);
+            router
+                .remote
+                .restore(connections, state.client.take())
+                .await;
+            let desktops: Vec<LeftDesktop> = state.sessions.iter().map(LeftDesktop::from).collect();
+            let reattached = async {
+                if let Some(pause) = test_reload_pause("reattach") {
+                    tokio::time::sleep(pause).await;
+                }
+                router.reattach(state).await
+            };
+            tokio::select! {
+                reattached = reattached => match reattached {
+                    Ok(input) => input,
+                    Err(error) => {
+                        // The records of the desktops name it.
+                        begin_shutdown(format!("the server could not go on: {error}"));
+                        router.stop_left(desktops).await;
+                        return Err(error.into());
+                    }
+                },
+                // A desktop that does not answer must not hold it up.
+                cause = ends.next() => {
+                    eprintln!("shutdown: {cause}");
+                    eprintln!("reload: the new image ends the desktops while it takes them over");
+                    begin_shutdown(cause);
+                    // Nobody carries out what is asked for there any more.
+                    drop(process_commands);
+                    router.remote.close().await;
+                    router.shutdown().await;
+                    router.stop_left(desktops).await;
+                    return Ok(());
+                }
+            }
+        }
         None => Vec::new(),
     };
     sweep_stale_control_sockets();
@@ -34045,11 +34183,22 @@ async fn serve_client(
                 shutdown.shutdown().await;
                 return Ok(());
             },
+            // Nothing has been started before the handshake.
+            cause = ends.next() => {
+                eprintln!("shutdown: {cause}");
+                return Ok(());
+            },
         },
     };
-    if resumed && let Err(error) = service.peer().notify_tool_list_changed().await {
-        // A client that has gone ends this server below, as it does at any time.
-        eprintln!("reload: the client was not told of the new tools: {error}");
+    if resumed {
+        let peer = service.peer().clone();
+        // Not waited for: a client that does not read must not keep the loop below from
+        // the signals. One that has gone ends this server there, as at any time.
+        tokio::spawn(async move {
+            if let Err(error) = peer.notify_tool_list_changed().await {
+                eprintln!("reload: the client was not told of the new tools: {error}");
+            }
+        });
     }
     tokio::spawn(shutdown.clone().tell_client(service.peer().clone()));
     let reload = tokio::spawn(watch_reload(
@@ -34059,10 +34208,6 @@ async fn serve_client(
     ));
     let cancellation = service.cancellation_token();
     let reaper = tokio::spawn(shutdown.clone().look_after());
-    signal_sender::watch();
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     // Why the server is going away. It is logged, given to every call that is
     // still running, and kept in the lifecycle record of each session stopped.
     let mut cause;
@@ -34080,9 +34225,7 @@ async fn serve_client(
                     };
                     break Some(result);
                 },
-                _ = sigterm.recv() => { cause = signal_cause("SIGTERM", nix::libc::SIGTERM); break None },
-                _ = sigint.recv() => { cause = signal_cause("SIGINT", nix::libc::SIGINT); break None },
-                _ = sighup.recv() => { cause = signal_cause("SIGHUP", nix::libc::SIGHUP); break None },
+                ended = ends.next() => { cause = ended; break None },
                 result = wire.client.readable() => {
                     if let Err(error) = result { eprintln!("client lifetime watcher: {error}"); }
                     cause = "launching client exited; stopping owned session scopes".to_owned();
@@ -34099,6 +34242,10 @@ async fn serve_client(
         }
     };
     eprintln!("shutdown: {cause}");
+    // A reload under way holds the locks that `close` waits for, and waits itself for
+    // the loop above, the only one to carry out its exec (#1139).
+    reload.abort();
+    let _ = reload.await;
     // Sessions on other machines end with this server's client, --keep-sessions
     // or not: closing the connections makes their listeners stop them.
     shutdown.remote.close().await;
@@ -34112,7 +34259,6 @@ async fn serve_client(
         && session_control.is_some()
         && let Some(idle) = shutdown.least_idle_running_session().await
     {
-        reload.abort();
         eprintln!(
             "shutdown: keeping running sessions for forwarded requests until they have been idle {} minute(s) (idle now: {} s)",
             grace.as_secs() / 60,
@@ -34137,9 +34283,7 @@ async fn serve_client(
                         Some(_) => {}
                     }
                 },
-                _ = sigterm.recv() => { cause = signal_cause("SIGTERM", nix::libc::SIGTERM); eprintln!("shutdown: {cause}"); break },
-                _ = sigint.recv() => { cause = signal_cause("SIGINT", nix::libc::SIGINT); eprintln!("shutdown: {cause}"); break },
-                _ = sighup.recv() => { cause = signal_cause("SIGHUP", nix::libc::SIGHUP); eprintln!("shutdown: {cause}"); break },
+                ended = ends.next() => { cause = ended; eprintln!("shutdown: {cause}"); break },
                 result = wire.client.readable() => {
                     if let Err(error) = result { eprintln!("client lifetime watcher: {error}"); }
                     cause = "launching client exited; stopping owned session scopes".to_owned();
@@ -34169,8 +34313,6 @@ async fn serve_client(
     if waited.is_none() {
         cancellation.cancel();
     }
-    reload.abort();
-    let _ = reload.await;
     shutdown.end(reaper).await;
     if let Some(session_control) = session_control {
         session_control.abort();
@@ -34180,6 +34322,37 @@ async fn serve_client(
         result?;
     }
     Ok(())
+}
+
+/// The signals that end a server.
+struct EndSignals {
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl EndSignals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal_sender::watch();
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+    /// Waits for one of them and says which it was and who sent it. One that came
+    /// before this was made counts too: the first steps of a new image only record it.
+    async fn next(&mut self) -> String {
+        if let Some(cause) = signal_sender::arrived() {
+            return cause;
+        }
+        tokio::select! {
+            _ = self.terminate.recv() => signal_cause("SIGTERM", nix::libc::SIGTERM),
+            _ = self.interrupt.recv() => signal_cause("SIGINT", nix::libc::SIGINT),
+            _ = self.hangup.recv() => signal_cause("SIGHUP", nix::libc::SIGHUP),
+        }
+    }
 }
 
 /// Who sent a signal that ends this server. A server that several unrelated
@@ -34283,10 +34456,25 @@ mod signal_sender {
         nix::errno::Errno::set_raw(errno);
     }
 
-    /// Starts recording the senders of SIGTERM, SIGINT and SIGHUP. Called just
+    /// The first of the watched signals that has arrived, with its sender.
+    pub(crate) fn arrived() -> Option<String> {
+        let sender = SENDERS
+            .iter()
+            .find(|sender| sender.seen.load(Ordering::Relaxed))?;
+        let name = nix::sys::signal::Signal::try_from(sender.signal)
+            .map_or("a signal", |signal| signal.as_str());
+        Some(super::signal_cause(name, sender.signal))
+    }
+
+    /// Starts recording the senders of SIGTERM, SIGINT and SIGHUP. Called
     /// before the server installs its own handlers for them, so that this
-    /// handler has run by the time the server sees the signal.
+    /// handler has run by the time the server sees the signal. A second call
+    /// changes nothing.
     pub(crate) fn watch() {
+        static WATCHED: AtomicBool = AtomicBool::new(false);
+        if WATCHED.swap(true, Ordering::Relaxed) {
+            return;
+        }
         for sender in &SENDERS {
             // SAFETY: `record` calls only async-signal-safe functions.
             let registered = unsafe {

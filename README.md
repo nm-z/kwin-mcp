@@ -1312,7 +1312,10 @@ servers forwarded to it first, and a forwarding server retries for up to
 87 seconds while the owner is running, so such a call is slower, not lost. That is
 longer than a re-execution takes when everything it waits for uses its whole time. An
 owner that takes the connection and answers nothing for 5 seconds hangs, and the caller
-is told that it could not be reached.
+is told that it could not be reached. A signal that comes during a re-execution ends the
+server and its sessions all the same, and the log says whether the old image did that
+(`reload: given up before the exec`, or that the signal `came before the exec`) or the
+new one.
 
 <a id="compositor-does-not-answer"></a>
 Before it re-executes itself, a server resumes the desktops it froze to save RAM and

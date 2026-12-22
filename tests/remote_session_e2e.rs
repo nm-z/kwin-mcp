@@ -1935,6 +1935,54 @@ fn a_client_that_leaves_during_a_reload_takes_its_sessions_along() {
 }
 
 #[test]
+#[ignore = "requires KDE, KWin, and bubblewrap"]
+fn a_signal_during_a_reload_ends_the_server_and_its_desktops() {
+    let home = home_with_secret("signal", Some("signal-secret-0123456789"));
+    let listener = patient_listener(&home);
+    let log = home.join("server.log");
+    // Between the locks and the exec; on the main thread right before the exec, where
+    // nothing but the signal's handler sees it; and in the next image while it waits for
+    // a desktop. The first and the last would stand still for longer than this waits.
+    let images = [
+        ("waiting", "reload: given up before the exec"),
+        ("exec", "came before the exec, so this server ends"),
+        ("reattach", "reload: the new image ends the desktops"),
+    ];
+    for (place, ended_by) in images {
+        let pause = [("KWIN_MCP_TEST_RELOAD_PAUSE", place)];
+        let (mut server, program) = Server::start_copy_in(&home, &pause);
+        let (_, there) = server.start_remote(&listener.address);
+        let (_, here) = server.start_remote("local");
+        touch(&program);
+        let paused = format!("reload: test pause: {place}");
+        wait_for_log(&log, &paused, 1, Duration::from_secs(60));
+        signal(&server.child, "TERM");
+        wait_for("the server to end", Duration::from_secs(60), || {
+            server
+                .child
+                .try_wait()
+                .expect("look at the server")
+                .is_some()
+        });
+        assert!(
+            exited(here, Duration::from_secs(5)),
+            "{place}: the desktop here"
+        );
+        assert!(
+            exited(there, Duration::from_secs(30)),
+            "{place}: the desktop on the listener"
+        );
+        let said = std::fs::read_to_string(&log).expect("read the server log");
+        assert!(said.contains("shutdown: SIGTERM from PID"), "{said}");
+        assert!(said.contains(ended_by), "{place}: {said}");
+        assert!(!said.contains("reload: reattached"), "{place}: {said}");
+    }
+
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
 #[ignore = "requires KDE, KWin, bubblewrap, and pasta"]
 fn a_session_that_was_given_up_is_stopped_at_its_listener() {
     let home = home_with_secret("given-up", Some("given-up-secret-0123456789"));
