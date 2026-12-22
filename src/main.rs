@@ -12934,7 +12934,7 @@ async fn activate_window(
     Ok(window)
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct WindowGeometry {
     x: f64,
     y: f64,
@@ -13697,7 +13697,8 @@ impl LevelTree {
 
 #[derive(Deserialize, schemars::JsonSchema, Default)]
 struct ScreenshotParams {
-    /// Capture the entire composited display. Mutually exclusive with region and cursor.
+    /// Capture the entire composited display, also when no window is on it.
+    /// Mutually exclusive with region and cursor.
     #[serde(default)]
     full: bool,
     /// Crop region [x1, y1, x2, y2] in window-relative pixels (the same space
@@ -20422,27 +20423,45 @@ impl KwinMcp {
                 None,
             ));
         }
-        let (win_x, win_y, win_geo) = awaited_active_window_info(&conn, &kwin_unique, &xdg).await?;
-        let windows = window_snapshots(&conn, &kwin_unique, &xdg).await?;
-        let observed = windows
-            .iter()
-            .find(|window| window.id == win_geo.id)
-            .filter(|window| window.active && !window.minimized)
-            .ok_or_else(|| {
-                transient_capture_error(
+        let target = match awaited_active_window_info(&conn, &kwin_unique, &xdg).await {
+            Err(KwinError::Msg(message)) if message.starts_with(NO_ACTIVE_WINDOW) => {
+                if !params.full {
+                    return Err(KwinError::Msg(format!(
+                        "{message}. full=true captures the screen without a window"
+                    ))
+                    .into());
+                }
+                None
+            }
+            found => Some(found?),
+        };
+        // An empty desktop is a target without an ID or a size.
+        let empty = target.is_none();
+        let (win_x, win_y, win_geo) = target.unwrap_or_default();
+        let transient = if empty {
+            false
+        } else {
+            let windows = window_snapshots(&conn, &kwin_unique, &xdg).await?;
+            let observed = windows
+                .iter()
+                .find(|window| window.id == win_geo.id)
+                .filter(|window| window.active && !window.minimized)
+                .ok_or_else(|| {
+                    transient_capture_error(
+                        &win_geo.id,
+                        "capture target changed before dialog classification",
+                    )
+                })?;
+            if [observed.x, observed.y, observed.w, observed.h]
+                != [win_geo.x, win_geo.y, win_geo.w, win_geo.h]
+            {
+                return Err(transient_capture_error(
                     &win_geo.id,
-                    "capture target changed before dialog classification",
-                )
-            })?;
-        if [observed.x, observed.y, observed.w, observed.h]
-            != [win_geo.x, win_geo.y, win_geo.w, win_geo.h]
-        {
-            return Err(transient_capture_error(
-                &win_geo.id,
-                "capture target geometry changed before dialog classification",
-            ));
-        }
-        let transient = observed.dialog || observed.modal || observed.transient;
+                    "capture target geometry changed before dialog classification",
+                ));
+            }
+            observed.dialog || observed.modal || observed.transient
+        };
 
         #[expect(clippy::as_conversions)]
         let (win_w, win_h) = (win_geo.w.round() as i32, win_geo.h.round() as i32);
@@ -20477,8 +20496,13 @@ impl KwinMcp {
         // CaptureScreen returns the composited display, which can change focus
         // while we wait for it to settle. Do not crop or label another window's
         // pixels using the identity and geometry sampled before that wait.
-        let (_, _, observed_window) = active_window_info(&conn, &kwin_unique, &xdg)
-            .await
+        let recheck = match active_window_info(&conn, &kwin_unique, &xdg).await {
+            Err(KwinError::Msg(message)) if empty && message == NO_ACTIVE_WINDOW => {
+                Ok(Default::default())
+            }
+            found => found,
+        };
+        let (_, _, observed_window) = recheck
             .map_err(|error| {
                 McpError::internal_error(
                     format!(
@@ -20654,7 +20678,7 @@ impl KwinMcp {
         let cursor_abs_y = win_geo.cy.round() as i32;
         let crop_ox_i = i32::try_from(cx1).unwrap_or(0);
         let crop_oy_i = i32::try_from(cy1).unwrap_or(0);
-        if include_cursor {
+        if include_cursor && !empty {
             Self::overlay_cursor(
                 &mut out_rgba,
                 out_w,
@@ -20748,6 +20772,9 @@ impl KwinMcp {
             remove_fields(&mut payload, &["include_cursor"]);
         }
         drop_empty_fields(&mut payload, &["saved_as"]);
+        if empty {
+            payload["window"] = serde_json::Value::Null;
+        }
         if params.region.is_some() && (x1 < 0 || y1 < 0 || x2 > win_w || y2 > win_h) {
             payload["extends_outside_window"] = serde_json::json!(true);
         }

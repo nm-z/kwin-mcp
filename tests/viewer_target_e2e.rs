@@ -229,8 +229,12 @@ fn refused(reply: &Value, workdir: &Path, why: &str) {
 
 fn opened(reply: &Value) {
     let content = &reply["result"]["structuredContent"];
-    assert_eq!(content["status"], "opened", "{reply}");
-    assert_eq!(content["viewer"]["state"], "ready", "{reply}");
+    let log = content["viewer"]["log"]
+        .as_str()
+        .and_then(|log| std::fs::read_to_string(log).ok())
+        .unwrap_or_default();
+    assert_eq!(content["status"], "opened", "{reply}\n{log}");
+    assert_eq!(content["viewer"]["state"], "ready", "{reply}\n{log}");
 }
 
 /// A desk whose screen the viewer windows open on, a server on that desk, and
@@ -555,6 +559,14 @@ fn a_confined_server_links_no_host_socket_and_its_viewer_opens() {
     assert!(
         links.is_empty(),
         "host sockets were linked into the session: {links:?}"
+    );
+    // No window is on this screen yet, and it can be looked at all the same.
+    let window = confined.tool("screenshot", json!({"session_id":session}));
+    assert!(
+        window["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("full=true")),
+        "{window}"
     );
     confined.look(&session);
     let opened = confined.tool("viewer_open", json!({"session_id":session}));
