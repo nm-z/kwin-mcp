@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// A profile's Local Storage database.
@@ -79,26 +80,39 @@ struct ProfileRecord {
     indexed_db: Option<BTreeMap<String, Option<u64>>>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct SavedLocalStorage {
+/// The saved Local Storage of a profile. Its keys and values are base64, whose
+/// text is `T`: a start reads it where it lies in the file (`&str`), since the
+/// file can hold tens of megabytes, and a stop owns what it changes.
+#[derive(Serialize, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de> + Ord"))]
+struct SavedLocalStorage<T = String> {
     #[serde(default)]
-    origins: BTreeMap<String, SavedOrigin>,
+    origins: BTreeMap<String, SavedOrigin<T>>,
+}
+
+impl<T> Default for SavedLocalStorage<T> {
+    fn default() -> Self {
+        Self {
+            origins: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct SavedOrigin {
+#[serde(bound(deserialize = "T: Deserialize<'de> + Ord"))]
+struct SavedOrigin<T = String> {
     #[serde(default)]
-    meta: Option<String>,
+    meta: Option<T>,
     #[serde(default)]
-    access: Option<String>,
+    access: Option<T>,
     #[serde(default)]
-    keys: BTreeMap<String, SavedKey>,
+    keys: BTreeMap<T, SavedKey<T>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-struct SavedKey {
-    base: Option<String>,
-    value: Option<String>,
+struct SavedKey<T = String> {
+    base: Option<T>,
+    value: Option<T>,
     /// base::Time of the change: the origin's last modification in the session.
     time: i64,
 }
@@ -127,6 +141,20 @@ fn b64(bytes: &[u8]) -> String {
 
 fn unb64(text: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(text).ok()
+}
+
+/// Whether the base64 `text` stands for `bytes`, both absent included. Only a
+/// text of the right length is decoded: most are megabytes of another value.
+fn encodes(text: Option<&str>, bytes: Option<&[u8]>) -> bool {
+    match (text, bytes) {
+        (None, None) => true,
+        (Some(text), Some(bytes)) => {
+            let padding = text.bytes().rev().take_while(|byte| *byte == b'=').count();
+            text.len() / 4 * 3 == bytes.len() + padding
+                && unb64(text).is_some_and(|decoded| decoded == bytes)
+        }
+        _ => false,
+    }
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -185,28 +213,124 @@ fn file_number(kind: FileKind) -> Option<u64> {
     }
 }
 
+/// The bytes one start or stop may still copy, shared by its threads.
+struct Budget(AtomicU64);
+
+impl Budget {
+    fn new() -> Self {
+        Self(AtomicU64::new(COPY_BUDGET))
+    }
+
+    /// Takes `bytes`, or nothing when fewer are left.
+    fn take(&self, bytes: u64) -> bool {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+
+    fn give_back(&self, bytes: u64) {
+        self.0.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// How many threads one store's work is spread over. More would take the
+/// processors from the desktop that is starting beside it.
+const THREADS: usize = 4;
+
+fn threads_for(items: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(THREADS)
+        .min(items)
+}
+
+/// Runs `work` on every item, on `threads` threads which each take the next
+/// one, and returns the results in the order of the items. Each thread has a
+/// state of its own, which `state` makes from the thread's number.
+fn on_threads<T: Sync, S, R: Send>(
+    items: &[T],
+    threads: usize,
+    state: impl Fn(usize) -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let run = |thread: usize| {
+        let mut state = state(thread);
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(index) else {
+                return done;
+            };
+            done.push((index, work(&mut state, item)));
+        }
+    };
+    let run = &run;
+    let mut done = std::thread::scope(|scope| {
+        // A thread that cannot be started leaves its work to the others.
+        let others: Vec<_> = (1..threads)
+            .filter_map(|thread| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || run(thread))
+                    .ok()
+            })
+            .collect();
+        let mut done = run(0);
+        for other in others {
+            match other.join() {
+                Ok(part) => done.extend(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Runs `other` on a thread of its own beside `this`, or after it when no thread
+/// can be started.
+fn beside<A: Send, B>(other: impl Fn() -> A + Sync, this: impl FnOnce() -> B) -> (A, B) {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().spawn_scoped(scope, &other).ok();
+        let this = this();
+        let other = match thread.map(std::thread::ScopedJoinHandle::join) {
+            Some(Ok(other)) => other,
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
+            None => other(),
+        };
+        (other, this)
+    })
+}
+
 /// A hard link of `source` at `destination`, or a copy charged to `budget`
-/// when the file systems differ.
-fn link_or_copy(source: &Path, destination: &Path, budget: &mut u64) -> std::io::Result<()> {
+/// when the file systems differ. Returns the bytes charged.
+fn link_or_copy(source: &Path, destination: &Path, budget: &Budget) -> std::io::Result<u64> {
     match std::fs::hard_link(source, destination) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(0),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(error),
         Err(_) => copy_charged(source, destination, budget),
     }
 }
 
-fn copy_charged(source: &Path, destination: &Path, budget: &mut u64) -> std::io::Result<()> {
+/// A copy charged to `budget`, with the bytes charged. A file that grows while
+/// it is copied is charged the size it had before.
+fn copy_charged(source: &Path, destination: &Path, budget: &Budget) -> std::io::Result<u64> {
     let size = std::fs::metadata(source)?.len();
-    if size > *budget {
+    if !budget.take(size) {
         return Err(std::io::Error::other(format!(
             "copying {} would pass the {} MiB copy budget",
             source.display(),
             COPY_BUDGET >> 20
         )));
     }
-    let copied = std::fs::copy(source, destination)?;
-    *budget = budget.saturating_sub(copied);
-    Ok(())
+    if let Err(error) = std::fs::copy(source, destination) {
+        budget.give_back(size);
+        return Err(error);
+    }
+    Ok(size)
 }
 
 fn is_not_found(error: &anyhow::Error) -> bool {
@@ -217,7 +341,7 @@ fn is_not_found(error: &anyhow::Error) -> bool {
 
 /// A copy of a LevelDB directory nothing writes: tables linked, the files
 /// LevelDB appends to or replaces copied.
-fn copy_leveldb(source: &Path, destination: &Path, budget: &mut u64) -> Result<()> {
+fn copy_leveldb(source: &Path, destination: &Path, budget: &Budget) -> Result<()> {
     private_dir(destination)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
@@ -227,9 +351,11 @@ fn copy_leveldb(source: &Path, destination: &Path, budget: &mut u64) -> Result<(
         let name = entry.file_name();
         let target = destination.join(&name);
         match file_kind(&name.to_string_lossy()) {
-            FileKind::Table(_) => link_or_copy(&entry.path(), &target, budget)?,
+            FileKind::Table(_) => {
+                link_or_copy(&entry.path(), &target, budget)?;
+            }
             FileKind::Current | FileKind::Manifest(_) | FileKind::Log(_) => {
-                copy_charged(&entry.path(), &target, budget)?
+                copy_charged(&entry.path(), &target, budget)?;
             }
             FileKind::Other => {}
         }
@@ -244,14 +370,15 @@ fn copy_leveldb(source: &Path, destination: &Path, budget: &mut u64) -> Result<(
 /// LevelDB's recovery drops as after a crash. A flush or compaction during the
 /// copy can delete a table the copied manifest still names, or the log it
 /// recovers from, so the image is checked and the copy repeated.
-fn snapshot_leveldb(source: &Path, destination: &Path, budget: &mut u64) -> Result<()> {
+fn snapshot_leveldb(source: &Path, destination: &Path, budget: &Budget) -> Result<()> {
     let mut last_error = None;
     for attempt in 0..SNAPSHOT_ATTEMPTS {
         if attempt > 0 {
             std::thread::sleep(SNAPSHOT_RETRY_DELAY);
         }
         let _ = std::fs::remove_dir_all(destination);
-        let before = *budget;
+        // What a failed attempt copied is gone with it.
+        let mut charged = 0;
         let result = (|| -> Result<()> {
             private_dir(destination)?;
             let current = std::fs::read(source.join("CURRENT")).context("read CURRENT")?;
@@ -260,7 +387,7 @@ fn snapshot_leveldb(source: &Path, destination: &Path, budget: &mut u64) -> Resu
                 matches!(file_kind(&manifest), FileKind::Manifest(_)),
                 "CURRENT names no manifest"
             );
-            copy_charged(
+            charged += copy_charged(
                 &source.join(&manifest),
                 &destination.join(&manifest),
                 budget,
@@ -274,11 +401,10 @@ fn snapshot_leveldb(source: &Path, destination: &Path, budget: &mut u64) -> Resu
                     FileKind::Log(_) => {
                         // A log retired since the listing is skipped; the
                         // check below tells whether the image needed it.
-                        if let Err(error) =
-                            copy_charged(&entry.path(), &destination.join(&name), budget)
-                            && error.kind() != std::io::ErrorKind::NotFound
-                        {
-                            return Err(error.into());
+                        match copy_charged(&entry.path(), &destination.join(&name), budget) {
+                            Ok(bytes) => charged += bytes,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
                         }
                     }
                     FileKind::Table(_) => tables.push(name),
@@ -286,11 +412,10 @@ fn snapshot_leveldb(source: &Path, destination: &Path, budget: &mut u64) -> Resu
                 }
             }
             for name in tables {
-                if let Err(error) =
-                    link_or_copy(&source.join(&name), &destination.join(&name), budget)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(error.into());
+                match link_or_copy(&source.join(&name), &destination.join(&name), budget) {
+                    Ok(bytes) => charged += bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
             let state = leveldb_state(destination)?;
@@ -308,7 +433,7 @@ fn snapshot_leveldb(source: &Path, destination: &Path, budget: &mut u64) -> Resu
         match result {
             Ok(()) => return Ok(()),
             Err(error) => {
-                *budget = before;
+                budget.give_back(charged);
                 last_error = Some(error);
             }
         }
@@ -630,6 +755,7 @@ impl Reader {
             .collect())
     }
 
+    /// The keys of an origin with their values.
     fn entries(&mut self, origin: &str) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         Ok(self.scan(&data_prefix(origin))?.into_iter().collect())
     }
@@ -681,54 +807,44 @@ fn meta_time(meta: &[u8]) -> Option<i64> {
 
 type Operations = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
-/// The writes that bring the saved keys into a session's copy of the host's
-/// Local Storage (see the module documentation for the rule).
-fn plan_local_storage(
-    saved: &SavedLocalStorage,
-    metas: &BTreeMap<String, Vec<u8>>,
-    mut host_entries: impl FnMut(&str) -> Result<BTreeMap<Vec<u8>, Vec<u8>>>,
-) -> Result<Operations> {
-    let decode = |value: &Option<String>| -> Option<Option<Vec<u8>>> {
-        match value {
-            Some(value) => unb64(value).map(Some),
-            None => Some(None),
-        }
-    };
+/// The writes that bring an origin's saved keys into a session's copy of the
+/// host's Local Storage (see the module documentation for the rule). `host` is
+/// what the host holds for the origin.
+fn plan_origin<T: AsRef<str>>(
+    origin: &str,
+    saved: &SavedOrigin<T>,
+    host_meta: Option<&[u8]>,
+    host: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Operations {
+    let host_time = host_meta.and_then(meta_time).unwrap_or(0);
     let mut operations = Vec::new();
-    for (origin, saved_origin) in &saved.origins {
-        let host_time = metas
-            .get(origin)
-            .and_then(|meta| meta_time(meta))
-            .unwrap_or(0);
-        let host = host_entries(origin)?;
-        let mut changed = false;
-        for (key, entry) in &saved_origin.keys {
-            let (Some(key), Some(base), Some(value)) =
-                (unb64(key), decode(&entry.base), decode(&entry.value))
-            else {
-                continue;
-            };
-            let current = host.get(&key).cloned();
-            if current == value {
-                continue;
-            }
-            if current == base || entry.time > host_time {
-                operations.push(([data_prefix(origin), key].concat(), value));
-                changed = true;
-            }
+    for (key, entry) in &saved.keys {
+        let Some(key) = unb64(key.as_ref()) else {
+            continue;
+        };
+        let current = host.get(&key).map(Vec::as_slice);
+        let base: Option<&str> = entry.base.as_ref().map(AsRef::as_ref);
+        let value: Option<&str> = entry.value.as_ref().map(AsRef::as_ref);
+        if encodes(value, current) {
+            continue;
         }
-        if changed && !metas.contains_key(origin) {
-            for (prefix, value) in [
-                (META_PREFIX, &saved_origin.meta),
-                (ACCESS_PREFIX, &saved_origin.access),
-            ] {
-                if let Some(value) = value.as_deref().and_then(unb64) {
-                    operations.push((prefixed(prefix, origin), Some(value)));
-                }
+        if entry.time > host_time || encodes(base, current) {
+            let value = match value.map(unb64) {
+                Some(Some(value)) => Some(value),
+                Some(None) => continue,
+                None => None,
+            };
+            operations.push(([data_prefix(origin), key].concat(), value));
+        }
+    }
+    if !operations.is_empty() && host_meta.is_none() {
+        for (prefix, value) in [(META_PREFIX, &saved.meta), (ACCESS_PREFIX, &saved.access)] {
+            if let Some(value) = value.as_ref().and_then(|value| unb64(value.as_ref())) {
+                operations.push((prefixed(prefix, origin), Some(value)));
             }
         }
     }
-    Ok(operations)
+    operations
 }
 
 /// A changed key: its name, value at start, value at stop.
@@ -781,13 +897,23 @@ fn merge_local_storage(saved: &mut SavedLocalStorage, changes: BTreeMap<String, 
     saved.origins.retain(|_, origin| !origin.keys.is_empty());
 }
 
-fn load_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> Result<T> {
+/// The bytes of a state file, None when it does not exist.
+fn read_state(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn parse_state<'a, T: Deserialize<'a>>(path: &Path, bytes: &'a [u8]) -> Result<T> {
+    serde_json::from_slice(bytes).with_context(|| format!("parse {}", path.display()))
+}
+
+fn load_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> Result<T> {
+    match read_state(path)? {
+        Some(bytes) => parse_state(path, &bytes),
+        None => Ok(T::default()),
     }
 }
 
@@ -810,28 +936,74 @@ fn store_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 
 /// The session's private Local Storage: the host's, with the saved keys
 /// applied. Ok(false) when the profile has none.
-fn prepare_local_storage(record: &ProfileRecord, budget: &mut u64) -> Result<bool> {
+fn prepare_local_storage(record: &ProfileRecord, budget: &Budget) -> Result<bool> {
     let host = record.profile.join(LOCAL_STORAGE);
     if !host.join("CURRENT").is_file() {
         return Ok(false);
     }
     let lower = record.dir.join("ls-lower");
-    snapshot_leveldb(&host, &lower, budget)?;
-    let saved: SavedLocalStorage = load_json(&record.saved.join(SAVED_LOCAL_STORAGE))?;
+    let path = record.saved.join(SAVED_LOCAL_STORAGE);
+    let text = read_state(&path)?;
+    let copies = record.dir.join("ls-read");
+    let (saved, snapshot) = beside(
+        || match &text {
+            Some(text) => parse_state::<SavedLocalStorage<&str>>(&path, text),
+            None => Ok(SavedLocalStorage::default()),
+        },
+        || snapshot_leveldb(&host, &lower, budget),
+    );
+    snapshot?;
+    let saved = saved?;
     if !saved.origins.is_empty() {
-        let copy = record.dir.join("ls-read");
-        copy_leveldb(&lower, &copy, budget)?;
-        let planned = (|| {
-            let mut reader = Reader::open(&copy)?;
-            let metas = reader.metas()?;
-            let operations = plan_local_storage(&saved, &metas, |origin| reader.entries(origin))?;
-            Ok::<_, anyhow::Error>((operations, reader.sequence()))
-        })();
-        let _ = std::fs::remove_dir_all(&copy);
+        let planned = plan_local_storage(&saved, &lower, &copies, budget);
+        let _ = std::fs::remove_dir_all(&copies);
         let (operations, sequence) = planned?;
         append_batch(&lower, &operations, sequence)?;
     }
     Ok(true)
+}
+
+/// What to write into a session's copy of the host's Local Storage for all
+/// saved origins, in their order, and the last sequence number of the database
+/// `lower`. Each thread reads from a throwaway copy of its own in `copies`. The
+/// first of them is opened before the others are made from it, because opening
+/// does the work of LevelDB's recovery, which is then done once.
+fn plan_local_storage(
+    saved: &SavedLocalStorage<&str>,
+    lower: &Path,
+    copies: &Path,
+    budget: &Budget,
+) -> Result<(Operations, u64)> {
+    let first = copies.join("0");
+    copy_leveldb(lower, &first, budget)?;
+    let (metas, sequence) = {
+        let mut reader = Reader::open(&first)?;
+        (reader.metas()?, reader.sequence())
+    };
+    let origins: Vec<(&String, &SavedOrigin<&str>)> = saved.origins.iter().collect();
+    let threads = threads_for(origins.len());
+    for thread in 1..threads {
+        copy_leveldb(&first, &copies.join(thread.to_string()), budget)?;
+    }
+    let planned = on_threads(
+        &origins,
+        threads,
+        |thread| Reader::open(&copies.join(thread.to_string())),
+        |reader, item| -> Result<Operations> {
+            let (origin, saved): (&String, &SavedOrigin<&str>) = *item;
+            let reader = reader
+                .as_mut()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let host = reader.entries(origin)?;
+            let meta = metas.get(origin).map(Vec::as_slice);
+            Ok(plan_origin(origin, saved, meta, &host))
+        },
+    );
+    let mut operations = Operations::new();
+    for origin in planned {
+        operations.append(&mut origin?);
+    }
+    Ok((operations, sequence))
 }
 
 /// What the session changed in its Local Storage, per origin.
@@ -876,7 +1048,7 @@ fn local_storage_changes(start: &Path, end: &Path) -> Result<BTreeMap<String, Or
 }
 
 /// Save what the session changed in its Local Storage.
-fn persist_local_storage(record: &ProfileRecord, budget: &mut u64) -> Result<()> {
+fn persist_local_storage(record: &ProfileRecord, budget: &Budget) -> Result<()> {
     let lower = record.dir.join("ls-lower");
     let start = record.dir.join("ls-start");
     let end = record.dir.join("ls-end");
@@ -971,7 +1143,7 @@ fn newest_change(path: &Path) -> i128 {
 }
 
 /// Hard links of a tree's files, copies where linking fails.
-fn link_tree(source: &Path, destination: &Path, budget: &mut u64) -> Result<()> {
+fn link_tree(source: &Path, destination: &Path, budget: &Budget) -> Result<()> {
     let metadata = std::fs::symlink_metadata(source)?;
     if metadata.is_dir() {
         private_dir(destination)?;
@@ -992,7 +1164,7 @@ fn link_tree(source: &Path, destination: &Path, budget: &mut u64) -> Result<()> 
 
 /// One origin's parts copied: databases as LevelDB copies (`live` when the
 /// host may be writing them), anything else linked.
-fn copy_origin(parts: &[PathBuf], destination: &Path, live: bool, budget: &mut u64) -> Result<()> {
+fn copy_origin(parts: &[PathBuf], destination: &Path, live: bool, budget: &Budget) -> Result<()> {
     for part in parts {
         let target = destination.join(part.file_name().context("part has no name")?);
         if is_leveldb(part) && part.join("CURRENT").is_file() {
@@ -1012,7 +1184,7 @@ fn copy_origin(parts: &[PathBuf], destination: &Path, live: bool, budget: &mut u
 /// where that wins. Returns the host sequence each origin derives from.
 fn prepare_indexed_db(
     record: &ProfileRecord,
-    budget: &mut u64,
+    budget: &Budget,
 ) -> Result<BTreeMap<String, Option<u64>>> {
     let host = record.profile.join(INDEXED_DB);
     let saved_root = record.saved.join(INDEXED_DB);
@@ -1031,12 +1203,15 @@ fn prepare_indexed_db(
             }
         }
     }
-    let mut bases = BTreeMap::new();
-    for stem in host_origins
+    let stems: Vec<&String> = host_origins
         .keys()
         .chain(saved.keys())
         .collect::<BTreeSet<_>>()
-    {
+        .into_iter()
+        .collect();
+    // The sequence the session's copy of an origin derives from, None without
+    // a copy.
+    let prepare_origin = |stem: &String| -> Result<Option<Option<u64>>> {
         let parts = host_origins
             .get(stem)
             .map(Vec::as_slice)
@@ -1052,18 +1227,33 @@ fn prepare_indexed_db(
                         .unwrap_or(0)
         });
         if let Some(entry) = saved_entry {
-            if !entry.deleted {
-                let copy = saved_root.join(stem);
-                let parts: Vec<PathBuf> = std::fs::read_dir(&copy)
-                    .with_context(|| format!("read {}", copy.display()))?
-                    .map(|entry| entry.map(|entry| entry.path()))
-                    .collect::<std::io::Result<_>>()?;
-                copy_origin(&parts, &lower, false, budget)?;
-                bases.insert(stem.clone(), entry.base_sequence);
+            if entry.deleted {
+                return Ok(None);
             }
-        } else if !parts.is_empty() {
-            copy_origin(parts, &lower, true, budget)?;
-            bases.insert(stem.clone(), host_sequence);
+            let copy = saved_root.join(stem);
+            let parts: Vec<PathBuf> = std::fs::read_dir(&copy)
+                .with_context(|| format!("read {}", copy.display()))?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<_>>()?;
+            copy_origin(&parts, &lower, false, budget)?;
+            return Ok(Some(entry.base_sequence));
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        copy_origin(parts, &lower, true, budget)?;
+        Ok(Some(host_sequence))
+    };
+    let prepared = on_threads(
+        &stems,
+        threads_for(stems.len()),
+        |_| (),
+        |_, stem| prepare_origin(stem),
+    );
+    let mut bases = BTreeMap::new();
+    for (stem, base) in stems.into_iter().zip(prepared) {
+        if let Some(base) = base? {
+            bases.insert(stem.clone(), base);
         }
     }
     // Entries of no origin are kept as the host has them.
@@ -1081,7 +1271,7 @@ fn prepare_indexed_db(
 fn persist_indexed_db(
     record: &ProfileRecord,
     bases: &BTreeMap<String, Option<u64>>,
-    budget: &mut u64,
+    budget: &Budget,
 ) -> Result<()> {
     let lower = record.dir.join("idb-lower");
     let end = record.dir.join("idb-end");
@@ -1097,7 +1287,7 @@ fn save_indexed_db(
     bases: &BTreeMap<String, Option<u64>>,
     lower: &Path,
     end: &Path,
-    budget: &mut u64,
+    budget: &Budget,
 ) -> Result<()> {
     let before = origins(lower)?;
     let after = origins(end)?;
@@ -1187,7 +1377,7 @@ fn merge_layers(
     lower: &Path,
     upper: &Path,
     out: &Path,
-    budget: &mut u64,
+    budget: &Budget,
     leveldb: bool,
 ) -> Result<()> {
     private_dir(out)?;
@@ -1265,10 +1455,8 @@ fn profiles(config: &Path) -> Vec<PathBuf> {
 pub fn prepare(home: &Path, config_dirs: &[&str], root: &Path) -> Result<Prepared> {
     let state = state_root()?;
     private_dir(root)?;
-    let mut budget = COPY_BUDGET;
+    let budget = Budget::new();
     let mut records = Vec::new();
-    let mut mounts = Vec::new();
-    let mut errors = Vec::new();
     for config in config_dirs {
         for profile in profiles(&home.join(config)) {
             let Ok(relative) = profile.strip_prefix(home) else {
@@ -1276,57 +1464,76 @@ pub fn prepare(home: &Path, config_dirs: &[&str], root: &Path) -> Result<Prepare
             };
             let dir = root.join(records.len().to_string());
             private_dir(&dir)?;
-            let mut record = ProfileRecord {
+            records.push(ProfileRecord {
                 saved: state.join(relative),
                 profile,
                 dir,
                 local_storage: false,
                 indexed_db: None,
-            };
-            let layers = |dir: &Path, name: &str, destination: PathBuf| -> Result<Mount> {
-                let upper = dir.join(format!("{name}-upper"));
-                let work = dir.join(format!("{name}-work"));
-                private_dir(&upper)?;
-                private_dir(&work)?;
-                Ok(Mount {
-                    lower: dir.join(format!("{name}-lower")),
-                    upper,
-                    work,
-                    destination,
-                })
-            };
-            match prepare_local_storage(&record, &mut budget) {
-                Ok(true) => {
-                    mounts.push(layers(
-                        &record.dir,
-                        "ls",
-                        record.profile.join(LOCAL_STORAGE),
-                    )?);
-                    record.local_storage = true;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(record.dir.join("ls-lower"));
-                    errors.push(format!(
-                        "{}: {error:#}",
-                        record.profile.join(LOCAL_STORAGE).display()
-                    ));
-                }
+            });
+        }
+    }
+    let (local_storages, databases) = beside(
+        || -> Vec<Result<bool>> {
+            records
+                .iter()
+                .map(|record| prepare_local_storage(record, &budget))
+                .collect()
+        },
+        || -> Vec<Result<BTreeMap<String, Option<u64>>>> {
+            records
+                .iter()
+                .map(|record| prepare_indexed_db(record, &budget))
+                .collect()
+        },
+    );
+    let layers = |dir: &Path, name: &str, destination: PathBuf| -> Result<Mount> {
+        let upper = dir.join(format!("{name}-upper"));
+        let work = dir.join(format!("{name}-work"));
+        private_dir(&upper)?;
+        private_dir(&work)?;
+        Ok(Mount {
+            lower: dir.join(format!("{name}-lower")),
+            upper,
+            work,
+            destination,
+        })
+    };
+    let mut mounts = Vec::new();
+    let mut errors = Vec::new();
+    for ((record, local_storage), indexed_db) in
+        records.iter_mut().zip(local_storages).zip(databases)
+    {
+        match local_storage {
+            Ok(true) => {
+                mounts.push(layers(
+                    &record.dir,
+                    "ls",
+                    record.profile.join(LOCAL_STORAGE),
+                )?);
+                record.local_storage = true;
             }
-            match prepare_indexed_db(&record, &mut budget) {
-                Ok(bases) => {
-                    mounts.push(layers(&record.dir, "idb", record.profile.join(INDEXED_DB))?);
-                    record.indexed_db = Some(bases);
-                }
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(record.dir.join("idb-lower"));
-                    errors.push(format!(
-                        "{}: {error:#}",
-                        record.profile.join(INDEXED_DB).display()
-                    ));
-                }
+            Ok(false) => {}
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(record.dir.join("ls-lower"));
+                errors.push(format!(
+                    "{}: {error:#}",
+                    record.profile.join(LOCAL_STORAGE).display()
+                ));
             }
-            records.push(record);
+        }
+        match indexed_db {
+            Ok(bases) => {
+                mounts.push(layers(&record.dir, "idb", record.profile.join(INDEXED_DB))?);
+                record.indexed_db = Some(bases);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(record.dir.join("idb-lower"));
+                errors.push(format!(
+                    "{}: {error:#}",
+                    record.profile.join(INDEXED_DB).display()
+                ));
+            }
         }
     }
     store_json(&root.join(ROOTS_FILE), &records)?;
@@ -1359,11 +1566,11 @@ pub fn persist(root: &Path) -> Result<()> {
             Err(error) => return Err(error).context("another session is saving page storage"),
         }
     }
-    let mut budget = COPY_BUDGET;
+    let budget = Budget::new();
     let mut failures = Vec::new();
     for record in &records {
         if record.local_storage
-            && let Err(error) = persist_local_storage(record, &mut budget)
+            && let Err(error) = persist_local_storage(record, &budget)
         {
             failures.push(format!(
                 "{}: {error:#}",
@@ -1371,7 +1578,7 @@ pub fn persist(root: &Path) -> Result<()> {
             ));
         }
         if let Some(bases) = &record.indexed_db
-            && let Err(error) = persist_indexed_db(record, bases, &mut budget)
+            && let Err(error) = persist_indexed_db(record, bases, &budget)
         {
             failures.push(format!(
                 "{}: {error:#}",
@@ -1456,7 +1663,7 @@ mod tests {
             0,
         )?;
         let copy = root.join("copy");
-        copy_leveldb(&db, &copy, &mut COPY_BUDGET.clone())?;
+        copy_leveldb(&db, &copy, &Budget::new())?;
         let mut reader = Reader::open(&copy)?;
         let entries = reader.entries("https://a.example")?;
         assert_eq!(entries.len(), 1, "{entries:?}");
@@ -1482,12 +1689,12 @@ mod tests {
             .collect();
         database(&db, &entries)?;
         let copy = root.join("copy");
-        snapshot_leveldb(&db, &copy, &mut COPY_BUDGET.clone())?;
+        snapshot_leveldb(&db, &copy, &Budget::new())?;
         let state = leveldb_state(&copy)?;
         let present = present_numbers(&copy)?;
         assert!(state.live_tables.is_subset(&present));
         let read = root.join("read");
-        copy_leveldb(&copy, &read, &mut COPY_BUDGET.clone())?;
+        copy_leveldb(&copy, &read, &Budget::new())?;
         let entries = Reader::open(&read)?.entries("https://b.example")?;
         assert_eq!(entries.len(), 2000);
         let _ = std::fs::remove_dir_all(&root);
@@ -1503,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_key_applies_where_the_host_kept_the_base_or_changed_it_earlier() -> Result<()> {
+    fn a_saved_key_applies_where_the_host_kept_the_base_or_changed_it_earlier() {
         let origin = "https://c.example";
         let mut saved = SavedLocalStorage::default();
         let keys = &mut saved.origins.entry(origin.to_owned()).or_default().keys;
@@ -1511,14 +1718,13 @@ mod tests {
         keys.insert(b64(b"theme"), saved_key(Some(b"dark"), Some(b"light"), 100));
         keys.insert(b64(b"added"), saved_key(None, Some(b"yes"), 100));
         keys.insert(b64(b"removed"), saved_key(Some(b"v"), None, 100));
-        let metas = BTreeMap::from([(origin.to_owned(), meta(200))]);
         let host = BTreeMap::from([
             (b"token".to_vec(), b"old".to_vec()),
             // Changed on the host after the session: the host keeps it.
             (b"theme".to_vec(), b"blue".to_vec()),
             (b"removed".to_vec(), b"v".to_vec()),
         ]);
-        let mut operations = plan_local_storage(&saved, &metas, |_| Ok(host.clone()))?;
+        let mut operations = plan_origin(origin, &saved.origins[origin], Some(&meta(200)), &host);
         operations.sort();
         let prefix = data_prefix(origin);
         assert_eq!(
@@ -1535,6 +1741,149 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_text_encodes_only_the_very_bytes_it_was_made_from() {
+        for bytes in [&b""[..], b"a", b"ab", b"abc", b"abcd", &[255; 100]] {
+            assert!(encodes(Some(&b64(bytes)), Some(bytes)), "{bytes:?}");
+            assert!(!encodes(Some(&b64(bytes)), None));
+            assert!(!encodes(None, Some(bytes)));
+            let longer = [bytes, b"x"].concat();
+            assert!(!encodes(Some(&b64(bytes)), Some(&longer)));
+            assert!(!encodes(Some(&b64(&longer)), Some(bytes)));
+        }
+        assert!(encodes(None, None));
+        assert!(!encodes(Some(&b64(b"abc")), Some(b"abd")));
+        assert!(!encodes(Some("****"), Some(b"abc")), "no base64");
+    }
+
+    #[test]
+    fn the_threads_return_the_results_in_the_order_of_the_items() {
+        let items: Vec<usize> = (0..500).collect();
+        for threads in [0, 1, 4] {
+            let made = AtomicUsize::new(0);
+            let results = on_threads(
+                &items,
+                threads,
+                |_| made.fetch_add(1, Ordering::Relaxed),
+                |_, item| item * 2,
+            );
+            assert_eq!(results, (0..1000).step_by(2).collect::<Vec<_>>());
+            assert_eq!(made.into_inner(), threads.max(1), "one state for a thread");
+        }
+    }
+
+    #[test]
+    fn a_failed_copy_costs_nothing_of_the_budget() -> Result<()> {
+        let root = scratch("budget")?;
+        std::fs::write(root.join("file"), [0; 100])?;
+        let budget = Budget(AtomicU64::new(150));
+        assert!(copy_charged(&root.join("file"), &root.join("absent/copy"), &budget).is_err());
+        assert_eq!(
+            copy_charged(&root.join("file"), &root.join("copy"), &budget)?,
+            100
+        );
+        let refused = copy_charged(&root.join("file"), &root.join("second"), &budget);
+        assert!(refused.is_err_and(|error| error.to_string().contains("copy budget")));
+        assert_eq!(budget.0.into_inner(), 50);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// A profile with a Local Storage of many origins, of which some were
+    /// changed by an earlier session, and with several IndexedDB origins.
+    #[test]
+    fn a_start_gives_every_profile_the_host_stores_with_the_saved_changes() -> Result<()> {
+        let root = scratch("prepare")?;
+        let profile = root.join("home/.config/browser/Default");
+        std::fs::create_dir_all(&profile)?;
+        std::fs::write(profile.join("Preferences"), "{}")?;
+        let origin = |index: usize| format!("https://site-{index:02}.example");
+        let mut entries = Vec::new();
+        for index in 0..40 {
+            entries.push((
+                key(&origin(index), "kept"),
+                format!("\u{1}host {index}").into_bytes(),
+            ));
+            entries.push((key(&origin(index), "token"), b"\x01old".to_vec()));
+            entries.push((prefixed(META_PREFIX, &origin(index)), meta(5)));
+        }
+        std::fs::create_dir_all(profile.join("Local Storage"))?;
+        database(&profile.join(LOCAL_STORAGE), &entries)?;
+        std::fs::create_dir_all(profile.join(INDEXED_DB))?;
+        for index in 0..10 {
+            let name = format!("https_site-{index:02}.example_0.indexeddb.leveldb");
+            database(
+                &profile.join(INDEXED_DB).join(name),
+                &[(b"key".to_vec(), vec![b'v'; index + 1])],
+            )?;
+        }
+        let saved = root.join("saved");
+        let mut state = SavedLocalStorage::default();
+        for index in (0..40).step_by(2) {
+            let keys = &mut state.origins.entry(origin(index)).or_default().keys;
+            keys.insert(
+                b64(b"\x01token"),
+                saved_key(
+                    Some(b"\x01old"),
+                    Some(format!("\u{1}new {index}").as_bytes()),
+                    9,
+                ),
+            );
+        }
+        store_json(&saved.join(SAVED_LOCAL_STORAGE), &state)?;
+        let record = ProfileRecord {
+            profile,
+            saved,
+            dir: root.join("session"),
+            local_storage: false,
+            indexed_db: None,
+        };
+        private_dir(&record.dir)?;
+        let budget = Budget::new();
+        let (local_storage, indexed_db) = beside(
+            || prepare_local_storage(&record, &budget),
+            || prepare_indexed_db(&record, &budget),
+        );
+        assert!(local_storage?);
+        assert!(!record.dir.join("ls-read").exists());
+        let bases = indexed_db?;
+        assert_eq!(bases.len(), 10);
+        assert!(bases.values().all(Option::is_some), "{bases:?}");
+
+        let copy = root.join("read");
+        copy_leveldb(&record.dir.join("ls-lower"), &copy, &budget)?;
+        let mut reader = Reader::open(&copy)?;
+        for index in 0..40 {
+            let entries = reader.entries(&origin(index))?;
+            let token = if index % 2 == 0 {
+                format!("\u{1}new {index}")
+            } else {
+                "\u{1}old".to_owned()
+            };
+            assert_eq!(
+                entries,
+                BTreeMap::from([
+                    (
+                        b"\x01kept".to_vec(),
+                        format!("\u{1}host {index}").into_bytes()
+                    ),
+                    (b"\x01token".to_vec(), token.into_bytes()),
+                ]),
+                "origin {index}"
+            );
+        }
+        for index in 0..10 {
+            let name = format!("https_site-{index:02}.example_0.indexeddb.leveldb");
+            let copy = root.join(format!("read-{index}"));
+            copy_leveldb(&record.dir.join("idb-lower").join(name), &copy, &budget)?;
+            assert_eq!(
+                Reader::open(&copy)?.get(b"key"),
+                Some(vec![b'v'; index + 1])
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 
@@ -1590,7 +1939,7 @@ mod tests {
             std::fs::write(layer.join(file), name)?;
         }
         let out = root.join("out");
-        merge_layers(&lower, &upper, &out, &mut COPY_BUDGET.clone(), false)?;
+        merge_layers(&lower, &upper, &out, &Budget::new(), false)?;
         for (file, expected) in [
             ("kept", "lower"),
             ("replaced", "upper"),
