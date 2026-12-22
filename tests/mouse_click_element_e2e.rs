@@ -74,9 +74,12 @@ impl Desk {
             }),
         );
         desk.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
+        // Only a case that filled a Chrome profile in its HOME asks for the copy.
+        let seeded = desk.home.join(".config/google-chrome").is_dir();
         let started = desk.request(
             "tools/call",
-            json!({"name":"session_start", "arguments":{"width":1280, "height":720}}),
+            json!({"name":"session_start", "arguments":{
+                "width":1280, "height":720, "host_browser_profile":seeded}}),
         );
         let field = |key: &str| {
             started["result"]["structuredContent"][key]
