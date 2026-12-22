@@ -1045,7 +1045,14 @@ fn a_viewer_opened_through_another_server_follows_the_same_rule() {
 
     let [taken, together] = caller.pair(("screenshot", json!({"session_id":session})), open());
     assert!(taken["error"].is_null(), "{taken}");
-    refused(&together, &workdir, "without shot");
+    // Each call reaches the owner on a connection of its own, in either order:
+    // viewer_open comes without the word, or before the screenshot has ended.
+    let why = if together.to_string().contains("without shot") {
+        "without shot"
+    } else {
+        "launch_app, not a screenshot"
+    };
+    refused(&together, &workdir, why);
 
     caller.look(&session);
     let clicked = owner.tool(
