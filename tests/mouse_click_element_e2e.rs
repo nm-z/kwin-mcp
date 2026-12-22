@@ -16,6 +16,11 @@
 //!       tab, clicked in the window behind another one
 //!   prompts_at_one_place_are_told_apart_by_the_page_or_all_named   (#1110)
 //!   chromes_permission_prompt_is_clicked_by_name   (#1110)
+//!   the_closed_popup_of_the_address_bar_is_not_clicked   (#1122) loaded and hidden, over
+//!       the button "Bookmark this tab"
+//!   a_suggestion_of_the_address_bar_is_clicked_by_name   (#1122) a list that Chrome draws
+//!       into its window
+//!   an_entry_of_chromes_menu_is_clicked_by_name   (#1131) refused as covered by the menu
 //!
 //! Run an ignored case with `systemd-run --user --wait --pipe --collect env
 //! KWIN_MCP_E2E_SERVER=<binary> <test exe> --ignored --test-threads=1 NAME`; without
@@ -497,6 +502,112 @@ fn a_match_in_another_window_is_clicked_after_activating_it() {
         clicked_window.is_some(),
         "the back window's button was not clicked: {reply}"
     );
+}
+
+/// Chrome keeps a popup of its address bar loaded before it is first shown. Accessibility
+/// reports its "Dismiss" as visible, around the button that bookmarks the page.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn the_closed_popup_of_the_address_bar_is_not_clicked() {
+    let mut desk = Desk::start("closed-popup", |_| {});
+    let page = desk.page(
+        "plain.html",
+        "<html><head><title>plain-start</title></head><body>A plain page.</body></html>",
+    );
+    desk.launch(&format!("google-chrome-stable {page}"));
+    let listed = desk.shown("Dismiss", 40);
+    desk.evidence("closed-popup-before");
+    let visible = desk.tool(
+        "find_ui_elements",
+        json!({"query":"Dismiss", "role":"button", "visible_only":true}),
+    );
+    let reply = desk.tool(
+        "mouse_click_element",
+        json!({"query":"Dismiss", "role":"button"}),
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    let star = desk.shown("Bookmark this tab", 5);
+    desk.evidence("closed-popup-after");
+
+    let element = &listed["result"]["structuredContent"]["elements"][0];
+    assert_eq!(element["visible"], false, "{listed}");
+    assert_eq!(element["mouse_coordinates_usable"], false, "{listed}");
+    assert_eq!(
+        visible["result"]["structuredContent"]["matches"], 0,
+        "{visible}"
+    );
+    assert_eq!(reply["error"]["data"]["cause"], "not_shown", "{reply}");
+    // The button is named "Edit bookmark for this tab" once the page has a bookmark.
+    assert_eq!(
+        star["result"]["structuredContent"]["elements"][0]["name"], "Bookmark this tab",
+        "the page was bookmarked: {star}"
+    );
+}
+
+/// The open list below the address bar has no window in KWin either, and its rows reach
+/// to its edges.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn a_suggestion_of_the_address_bar_is_clicked_by_name() {
+    let mut desk = Desk::start("suggestion", |_| {});
+    let wanted = desk.page(
+        "wanted.html",
+        "<html><head><title>wanted-page</title></head><body>Wanted.</body></html>",
+    );
+    let other = desk.page(
+        "other.html",
+        "<html><head><title>other-page</title></head><body><h1>Another page.</h1></body></html>",
+    );
+    desk.launch(&format!("google-chrome-stable {wanted}"));
+    desk.shown("Wanted.", 40);
+    desk.tool("browser_navigate", json!({"url":other}));
+    let left = desk.window_titled("other-page", 10);
+    desk.tool("keyboard_key", json!({"key":"ctrl+l"}));
+    let typed = wanted.trim_end_matches("ted.html");
+    desk.tool("keyboard_type", json!({"text":typed}));
+    desk.shown("wanted-page", 10);
+    desk.evidence("suggestion-before");
+    let windows = desk.windows();
+    let reply = desk.tool(
+        "mouse_click_element",
+        json!({"query":"wanted-page", "role":"list item", "timeout_seconds":20}),
+    );
+    let landed = desk.window_titled("wanted-page", 10);
+    desk.evidence("suggestion-after");
+
+    assert!(left.is_some(), "the other page was not opened");
+    assert_eq!(windows.len(), 1, "the list has no window: {windows:?}");
+    assert!(reply["error"].is_null(), "{reply}");
+    assert!(landed.is_some(), "the click did not open it: {reply}");
+}
+
+/// KWin has a window for the menu, and that window covered the menu's own entries.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn an_entry_of_chromes_menu_is_clicked_by_name() {
+    let mut desk = Desk::start("menu-entry", |_| {});
+    desk.launch("google-chrome-stable about:blank");
+    let opened = desk.tool(
+        "mouse_click_element",
+        json!({"query":"Chrome", "role":"button", "exact":true, "timeout_seconds":20}),
+    );
+    desk.shown("New window", 10);
+    desk.evidence("menu-entry-before");
+    let menu = desk.windows();
+    let reply = desk.tool(
+        "mouse_click_element",
+        json!({"query":"New window", "role":"menu item", "timeout_seconds":20}),
+    );
+    let second = desk.window_titled("New Tab", 10);
+    desk.evidence("menu-entry-after");
+
+    assert!(opened["error"].is_null(), "{opened}");
+    assert!(
+        menu.iter().any(|window| window["popup"] == json!(true)),
+        "the menu has a window: {menu:?}"
+    );
+    assert!(reply["error"].is_null(), "{reply}");
+    assert!(second.is_some(), "no second window after {reply}");
 }
 
 /// A page that asks for a sign-in and the provider it asks (FedCM), on one port of the
