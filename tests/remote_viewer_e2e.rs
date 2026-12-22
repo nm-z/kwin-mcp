@@ -237,6 +237,13 @@ impl Server {
         reply["result"]["structuredContent"].clone()
     }
 
+    /// viewer_open as an agent calls it that has looked at a screenshot (#1063).
+    fn open_viewer(&mut self, arguments: Value) -> Value {
+        self.tool("screenshot", json!({"session_id":arguments["session_id"]}));
+        std::thread::sleep(Duration::from_millis(1200));
+        self.tool("viewer_open", arguments)
+    }
+
     /// Starts a session and returns its ID and work directory.
     fn start_session(&mut self, arguments: Value) -> (String, PathBuf) {
         let started = self.tool("session_start", arguments);
@@ -668,11 +675,19 @@ fn a_remote_session_streams_changed_frames_to_a_viewer_on_the_callers_machine() 
         json!({"session_id":session, "command":"konsole", "window_timeout_seconds":40}),
     );
 
-    // The window opens on the caller's side and reports ready as a local one does.
-    let opened = server.tool(
-        "viewer_open",
-        json!({"session_id":session, "reason":"watch"}),
+    // Sent with the screenshot, viewer_open opens no window here, and the
+    // session's machine starts no frame sender (#1063).
+    server.tool("screenshot", json!({"session_id":session}));
+    let refused = server.tool("viewer_open", json!({"session_id":session}));
+    assert_eq!(refused["status"], "not_opened", "{refused}");
+    assert_eq!(refused["retry_safe"], true, "{refused}");
+    assert!(
+        !workdir.join("viewer.log").exists(),
+        "a frame sender started"
     );
+
+    // The window opens on the caller's side and reports ready as a local one does.
+    let opened = server.open_viewer(json!({"session_id":session, "reason":"watch"}));
     let viewer = Viewer::opened(&opened, "opened", &host);
     let sender = sender_pid(&workdir);
     wait_for("the first frame", Duration::from_secs(10), || {
@@ -828,7 +843,7 @@ fn a_remote_session_streams_changed_frames_to_a_viewer_on_the_callers_machine() 
     assert!(alive(sandbox), "the session ended with its viewer");
 
     // viewer_open opens a new window; viewer_close closes it and the sender.
-    let reopened = server.tool("viewer_open", json!({"session_id":session}));
+    let reopened = server.open_viewer(json!({"session_id":session}));
     let viewer = Viewer::opened(&reopened, "opened", &host);
     let sender = sender_pid(&workdir);
     let closed = server.tool("viewer_close", json!({"session_id":session}));
@@ -840,7 +855,7 @@ fn a_remote_session_streams_changed_frames_to_a_viewer_on_the_callers_machine() 
 
     // The control connection ends (the caller dies): the listener stops the
     // capture and the session, and the window closes with its server.
-    let last = server.tool("viewer_open", json!({"session_id":session}));
+    let last = server.open_viewer(json!({"session_id":session}));
     let viewer = Viewer::opened(&last, "opened", &host);
     let sender = sender_pid(&workdir);
     server.child.kill().expect("kill the calling server");
@@ -911,7 +926,7 @@ fn raw_frames_show_the_sessions_exact_pixels_and_a_still_dsc_frame_becomes_exact
             "mouse_move",
             json!({"session_id":session, "x":1279, "y":719}),
         );
-        let opened = server.tool("viewer_open", json!({"session_id":session}));
+        let opened = server.open_viewer(json!({"session_id":session}));
         let viewer = Viewer::opened(&opened, "opened", &host);
         desk.activate(&session);
 
@@ -1040,7 +1055,7 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
         json!({"session_id":session, "command":scrolling_text(3600, 1), "window_timeout_seconds":40}),
     );
     let open = |server: &mut Server, desk: &mut Desk| {
-        let opened = server.tool("viewer_open", json!({"session_id":session}));
+        let opened = server.open_viewer(json!({"session_id":session}));
         let viewer = Viewer::opened(&opened, "opened", &host);
         let sender = sender_pid(&workdir);
         wait_for("frames, presented", Duration::from_secs(10), || {
@@ -1116,7 +1131,7 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
         "launch_app",
         json!({"session_id":session, "command":"konsole", "window_timeout_seconds":40}),
     );
-    let opened = server.tool("viewer_open", json!({"session_id":session}));
+    let opened = server.open_viewer(json!({"session_id":session}));
     let viewer = Viewer::opened(&opened, "opened", &host);
     let sender = sender_pid(&workdir);
     listener.child.kill().expect("kill the listener");
@@ -1251,7 +1266,7 @@ fn a_remote_session_and_its_viewer_survive_the_callers_reexecution() {
         "launch_app",
         json!({"session_id":session, "command":"konsole", "window_timeout_seconds":40}),
     );
-    let opened = server.tool("viewer_open", json!({"session_id":session}));
+    let opened = server.open_viewer(json!({"session_id":session}));
     let viewer = Viewer::opened(&opened, "opened", &host);
     let sender = sender_pid(&workdir);
     wait_for("frames, presented", Duration::from_secs(10), || {
@@ -1372,7 +1387,7 @@ fn a_remote_session_and_its_viewer_survive_the_callers_reexecution() {
         "launch_app",
         json!({"session_id":session, "command":"konsole", "window_timeout_seconds":40}),
     );
-    let opened = server.tool("viewer_open", json!({"session_id":session}));
+    let opened = server.open_viewer(json!({"session_id":session}));
     let viewer = Viewer::opened(&opened, "opened", &host);
     let sender = sender_pid(&workdir);
     server.child.kill().expect("kill the calling server");
@@ -1559,7 +1574,7 @@ fn measure_the_stream_under_scrolling_text() {
                     "window_timeout_seconds":40,
                 }),
             );
-            let opened = server.tool("viewer_open", json!({"session_id":session}));
+            let opened = server.open_viewer(json!({"session_id":session}));
             let viewer = Viewer::opened(&opened, "opened", &host);
             desk.activate(&session);
             viewer.sized(width, height);
@@ -1723,7 +1738,7 @@ fn two_viewers_stay_stable_through_minutes_of_changes_resizes_and_mode_switches(
                 "launch_app",
                 json!({"session_id":session, "command":scrolling_text(4, 1), "window_timeout_seconds":40}),
             );
-            let opened = server.tool("viewer_open", json!({"session_id":session}));
+            let opened = server.open_viewer(json!({"session_id":session}));
             let viewer = Viewer::opened(&opened, "opened", &host);
             let sender = sender_pid(&workdir);
             Soaked {
@@ -1955,7 +1970,7 @@ impl Shared {
                 "window_timeout_seconds":40,
             }),
         );
-        let opened = server.tool("viewer_open", json!({"session_id":session}));
+        let opened = server.open_viewer(json!({"session_id":session}));
         let viewer = Viewer::opened(&opened, "opened", host);
         viewer.sized(u64::from(size.0), u64::from(size.1));
         Self {
@@ -2286,7 +2301,7 @@ fn a_stream_is_bound_to_its_path_and_moves_to_another_when_that_path_dies() {
             "launch_app",
             json!({"session_id":session, "command":"konsole", "window_timeout_seconds":40}),
         );
-        let opened = server.tool("viewer_open", json!({"session_id":session}));
+        let opened = server.open_viewer(json!({"session_id":session}));
         let viewer = Viewer::opened(&opened, "opened", &host);
         (session, workdir, viewer, opened)
     };
@@ -2485,7 +2500,7 @@ fn a_window_the_compositor_does_not_show_still_presents_the_frames_it_receives()
         "launch_app",
         json!({"session_id":session, "command":scrolling_text(3600, 1), "window_timeout_seconds":40}),
     );
-    let opened = server.tool("viewer_open", json!({"session_id":session}));
+    let opened = server.open_viewer(json!({"session_id":session}));
     let viewer = Viewer::opened(&opened, "opened", &host);
     let sender = sender_pid(&workdir);
     desk.activate(&session);
@@ -2580,7 +2595,7 @@ fn the_local_viewer_keeps_showing_a_changing_session() {
         "launch_app",
         json!({"session_id":session, "command":scrolling_text(3600, 1), "window_timeout_seconds":40}),
     );
-    let opened = server.tool("viewer_open", json!({"session_id":session}));
+    let opened = server.open_viewer(json!({"session_id":session}));
     assert_eq!(opened["viewer"]["state"], "ready", "{opened}");
     let viewer = opened["viewer"]["pid"].as_u64().expect("viewer pid");
     desk.activate(&session);
@@ -2638,7 +2653,7 @@ fn session_with_document(server: &mut Server, host: &str) -> (String, PathBuf, P
             "window_timeout_seconds":40,
         }),
     );
-    let opened = server.tool("viewer_open", json!({"session_id":session}));
+    let opened = server.open_viewer(json!({"session_id":session}));
     let viewer = Viewer::opened(&opened, "opened", host);
     wait_for("the first frame", Duration::from_secs(10), || {
         (viewer.frames() > 0).then_some(())
@@ -3131,10 +3146,7 @@ fn the_viewer_presents_the_frames_it_receives_on_the_testers_own_desktop() {
                 "window_timeout_seconds":40,
             }),
         );
-        let opened = server.tool(
-            "viewer_open",
-            json!({"session_id":session, "reason":"present check"}),
-        );
+        let opened = server.open_viewer(json!({"session_id":session, "reason":"present check"}));
         let viewer = Viewer::opened(&opened, "opened", &host);
         // KWIN_MCP_REAL_DESKTOP_MOVE=X,Y moves the window there (kdotool), to
         // put it on a particular output.

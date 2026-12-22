@@ -1782,6 +1782,7 @@ dependencies = [
  "evdev",
  "futures",
  "glob",
+ "icu_properties",
  "keyboard-codes",
  "libc",
  "nix 0.30.1",
