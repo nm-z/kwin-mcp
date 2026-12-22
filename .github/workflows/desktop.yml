@@ -136,7 +136,21 @@ jobs:
         with: {name: programs}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {pattern: results-*, merge-multiple: true}
-      - run: echo 'clippy and fmt, ${{ needs.check.result }}' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: {path: master.tsv, key: results-of-master, restore-keys: results-of-master-}
       - env:
           ASKED: ${{ needs.programs.outputs.asked }}
-        run: awk -f source/ci/summary.awk cases results-*.tsv >> "$GITHUB_STEP_SUMMARY"
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECK: ${{ needs.check.result }}
+        run: make -s -f source/ci/Makefile summary
+      - if: always()
+        run: cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      # All results in one piece, so that a finished run is read with one download.
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: summary, path: "summary.md\nresults.tsv", overwrite: true}
+      - if: always() && github.event_name == 'push' && github.ref_name == 'master'
+        run: cp results.tsv master.tsv
+      - if: always() && github.event_name == 'push' && github.ref_name == 'master'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: {path: master.tsv, key: "results-of-master-${{ github.run_id }}-${{ github.run_attempt }}"}

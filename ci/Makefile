@@ -10,13 +10,14 @@
 #	make -f source/ci/Makefile run SHARD=unit	the unit tests
 #	make -f source/ci/Makefile run SHARD=1 SHARDS=10	the desktop cases of one job
 #	CASES=wallet make -f source/ci/Makefile run SHARD=1 SHARDS=1	those that match
+#	make -f source/ci/Makefile summary	summary.md and results.tsv
 #
 # Each case has a machine of its own, which starts for it and ends with it, so a case
 # finds nothing of another one. results-SHARD.tsv gets a line for each, and failed/ has the
 # files of those that did not pass. The log of each case stays in ran/.
 SHELL := /usr/bin/bash
 .SHELLFLAGS := -euo pipefail -c
-.PHONY: plan machine builder programs check disk run
+.PHONY: plan machine builder programs check disk run summary
 IN_BUILDER = zstd -dc builder.tar.zst | docker load && docker run --user "$$(id -u)" -e HOME=/build -v "$$PWD:/build" -w /build/source builder make -f ci/build.mk
 
 # What a run has to do, as outputs of a job: every case for master and for a batch of
@@ -111,3 +112,10 @@ $(mine):
 	@awk -v name='$(case)' -f source/ci/judge.awk $@/result $@/log > $@/line
 	@cat $@/line | tee -a results-$(SHARD).tsv
 	@grep -q '^ok' $@/line || { mkdir -p $(patsubst ran%,failed%,$(@D)); mv $@ $(patsubst ran%,failed%,$@); }
+
+# summary.md and results.tsv of a run, from what its jobs left. ASKED, COMMIT and CHECK
+# come from the environment.
+summary:
+	cat /dev/null $$(ls results-*.tsv 2> /dev/null) > results.tsv
+	bad=0; { awk -v commit="$$COMMIT" -f source/ci/summary.awk cases $$(ls master.tsv 2> /dev/null) results.tsv || bad=$$?; \
+		echo; echo "clippy and fmt: $$CHECK"; } > summary.md; exit $$bad
