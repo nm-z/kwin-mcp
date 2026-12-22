@@ -697,8 +697,15 @@ fn a_remote_browsers_cdp_port_is_reachable_on_the_callers_loopback() {
     let service = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a service");
     let other = service.local_addr().expect("service address").port();
     std::thread::spawn(move || {
-        for mut stream in service.incoming().map_while(Result::ok) {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        for stream in service.incoming().map_while(Result::ok) {
+            // Up to the blank line: a socket closed with a request unread resets
+            // the connection, and the client may still be writing (#1118).
+            let mut request = BufReader::new(&stream);
+            let mut line = String::new();
+            while request.read_line(&mut line).is_ok_and(|read| read > 2) {
+                line.clear();
+            }
+            let _ = (&stream).write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         }
     });
     assert_eq!(http_get(other, "/"), "ok", "the service does not answer");
