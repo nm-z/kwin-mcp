@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 
 use nix::sys::inotify::{AddWatchFlags, Inotify};
 
+use crate::mount_calls;
+
 pub const HOST_DEV: &str = "/dev";
 
 /// How often a watcher checks that its session is still there.
@@ -49,20 +51,6 @@ const STACKED_MOUNTS: usize = 8;
 
 /// linux/nsfs.h: the user namespace that owns a namespace, as a new descriptor.
 const NS_GET_USERNS: libc::Ioctl = 0xb701;
-/// linux/mount.h
-const OPEN_TREE_CLONE: libc::c_uint = 1;
-const OPEN_TREE_CLOEXEC: libc::c_uint = libc::O_CLOEXEC.unsigned_abs();
-const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
-const MOUNT_ATTR_RDONLY: u64 = 0x1;
-
-/// linux/mount.h `struct mount_attr`, for mount_setattr.
-#[repr(C)]
-struct MountAttr {
-    attr_set: u64,
-    attr_clr: u64,
-    propagation: u64,
-    userns_fd: u64,
-}
 
 /// A name's file: a bind shows the host's inode, so the same pair in the
 /// session means the session shows this node.
@@ -338,53 +326,17 @@ struct Show {
 /// A detached mount of the host's node, cloned from this process's mount
 /// namespace, when it is still `show`'s.
 fn clone_node(show: &Show) -> std::io::Result<OwnedFd> {
-    let path = CString::new(format!("{HOST_DEV}/{}", show.name)).map_err(std::io::Error::other)?;
-    // SAFETY: the path is a NUL-terminated string that outlives the call.
-    let descriptor = unsafe {
-        libc::syscall(
-            libc::SYS_open_tree,
-            libc::c_long::from(libc::AT_FDCWD),
-            path.as_ptr(),
-            libc::c_long::from(OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC),
-        )
-    };
-    let descriptor = i32::try_from(descriptor).map_err(std::io::Error::other)?;
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: open_tree returned a new descriptor that nothing else owns.
-    let tree = unsafe { OwnedFd::from_raw_fd(descriptor) };
-    let (tree, cloned) = node_of_descriptor(tree)?;
+    let path = Path::new(HOST_DEV).join(&show.name);
+    let (tree, cloned) = node_of_descriptor(mount_calls::detached(&path, false)?)?;
     if cloned != show.node {
         return Err(std::io::Error::other("the host replaced it meanwhile"));
     }
     if show.links {
-        read_only(&tree);
+        // As bwrap's --ro-bind does. Nobody in the session may write to the
+        // host's link directories either way.
+        let _ = mount_calls::restrict(&tree, libc::MOUNT_ATTR_RDONLY);
     }
     Ok(tree)
-}
-
-/// Make a detached mount read-only, as bwrap's --ro-bind does. Best effort:
-/// nobody in the session may write to the host's link directories either way.
-fn read_only(tree: &OwnedFd) {
-    let attributes = MountAttr {
-        attr_set: MOUNT_ATTR_RDONLY,
-        attr_clr: 0,
-        propagation: 0,
-        userns_fd: 0,
-    };
-    // SAFETY: the empty path and the attributes outlive the call, and the
-    // size passed is that of the structure.
-    let _ = unsafe {
-        libc::syscall(
-            libc::SYS_mount_setattr,
-            libc::c_long::from(tree.as_raw_fd()),
-            c"".as_ptr(),
-            libc::c_long::from(libc::AT_EMPTY_PATH),
-            std::ptr::from_ref(&attributes),
-            std::mem::size_of::<MountAttr>(),
-        )
-    };
 }
 
 /// What the current directory has at `name`.
@@ -440,21 +392,9 @@ fn attach(show: &Show, tree: &OwnedFd) -> std::io::Result<()> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(name)?;
     }
-    let target = CString::new(name).map_err(std::io::Error::other)?;
-    // SAFETY: both paths are NUL-terminated strings that outlive the call. The
-    // target is not followed if it is a symlink: MOVE_MOUNT_T_SYMLINKS is unset.
-    let moved = unsafe {
-        libc::syscall(
-            libc::SYS_move_mount,
-            libc::c_long::from(tree.as_raw_fd()),
-            c"".as_ptr(),
-            libc::c_long::from(libc::AT_FDCWD),
-            target.as_ptr(),
-            libc::c_long::from(MOVE_MOUNT_F_EMPTY_PATH),
-        )
-    };
-    if moved != 0 {
-        let error = std::io::Error::last_os_error();
+    let attached =
+        mount_calls::handle(Path::new(name)).and_then(|target| mount_calls::attach(tree, &target));
+    if let Err(error) = attached {
         let _ = clear(name);
         return Err(error);
     }
