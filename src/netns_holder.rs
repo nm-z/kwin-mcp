@@ -43,7 +43,7 @@ pub const NAMESPACE_REFUSAL: &str = "cannot create the session's user and networ
 const NETWORK_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(5);
 /// Shell convention for a command that could not be executed.
-const EXEC_FAILED: i32 = 126;
+pub(crate) const EXEC_FAILED: i32 = 126;
 /// Shell convention for a command ended by a signal: this plus its number.
 pub(crate) const SIGNAL_EXIT_BASE: i32 = 128;
 

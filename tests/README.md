@@ -204,20 +204,19 @@ the session's files; run it by name. `startup_handshake_e2e.rs` needs no
 desktop: it seeds an orphaned workdir with 150,000 files and checks that
 `initialize` is answered before the startup sweep has removed them.
 
-## Startup with a stand-in bwrap (#852, #1102)
+## Startup with a stand-in program (#852, #1102, #1108)
 
 ```bash
 cargo test --test startup_uid_map_e2e -- --ignored --test-threads=1 --nocapture
+cargo test --test host_folders_e2e -- --ignored
 ```
 
-These production-stdio cases run the real server and pasta with a stand-in
+These production-stdio cases run the real server with a stand-in `pasta` or
 `bwrap`. They require uinput access and the host's systemd user D-Bus. In two of
-them it prints the refusal the real one prints where nested user namespaces are
-forbidden (`NoNewPrivs` alone no longer causes one), with `XDG_RUNTIME_DIR` and
-`DBUS_SESSION_BUS_ADDRESS` unset to exercise the validated host fallback from
-#852. In the other two it removes a folder with host sockets or with a live
-database, as another program may while a desktop starts, and then runs the real
-bwrap: the desktop starts without the folder. Those two need KWin.
+them `bwrap` prints the refusal the real one prints where nested user namespaces
+are forbidden (`NoNewPrivs` alone no longer causes one), with `XDG_RUNTIME_DIR`
+and `DBUS_SESSION_BUS_ADDRESS` unset to exercise the validated host fallback from
+#852.
 
 The default mode must return the actual UID-map refusal, structured stderr and
 namespace guidance while retaining its workdir. The `--autoclean` mode must
@@ -226,9 +225,22 @@ independently read the retained sandbox log, clear the failed session handle,
 and require successful server exit on stdin EOF. All fixture files are private
 and removed afterward; no desktop is started.
 
+In the other three the stand-in waits while the test removes a folder of
+host sockets, the folder of a live database, or a masked socket, as another
+program may while a desktop starts, and then runs the real program: the desktop
+starts without it, and every other socket of the host's desktop keeps its mask.
+Each does so once at `pasta`, before the host's folders are taken, and once at
+`bwrap`, after that. Those three need KWin.
+
+`host_folders_e2e.rs` tests the step that takes the folders alone, in a user
+namespace with the real bwrap and without a desktop: also for the lower layer of
+an overlay, which a session has for each folder of a HOME with mounts below it,
+for a folder shared with `host_write_paths`, and for a HOME that is not HOME.
+
 To show the regression against an older binary, set `KWIN_MCP_E2E_SERVER` to its
-absolute path. Before the fix, the default case fails because its response omits
-the stderr, while the autoclean case passes.
+absolute path. Before the fix of #852, the default case fails because its
+response omits the stderr, while the autoclean case passes. Before the step, the
+cases with a removed folder or socket fail with what bwrap could not find.
 
 ## System Monitor startup and Qt diagnostics
 
