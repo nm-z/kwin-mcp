@@ -58,7 +58,7 @@ fn start(home: &Path) -> (Child, Wire, String, String) {
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(std::fs::File::create(home.join("server.log")).expect("server log"))
         .spawn()
         .expect("spawn kwin-mcp");
     let mut wire = Wire {
@@ -111,7 +111,28 @@ fn click_field(wire: &mut Wire, session: &str) {
     std::thread::sleep(Duration::from_millis(500));
 }
 
-/// Pastes `text` and returns the delivery and how long the call took.
+/// How often the server read the field to check its last paste, and the calls to
+/// the application the last read took. Both are the same on a busy machine.
+fn field_reads(home: &Path) -> (usize, usize) {
+    let log = std::fs::read_to_string(home.join("server.log")).expect("server log");
+    let line = log
+        .lines()
+        .rfind(|line| line.starts_with("keyboard_paste:"))
+        .unwrap_or_default();
+    println!("{line}");
+    let before = |unit: &str| {
+        line.split(unit)
+            .next()
+            .filter(|start| *start != line)
+            .and_then(|start| start.rsplit(' ').next())
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| panic!("the server's log does not count {unit}: {line:?}"))
+    };
+    (before(" times"), before(" calls"))
+}
+
+/// Pastes `text` and returns the delivery and how long the call took, which is
+/// printed and never a condition.
 fn paste(wire: &mut Wire, session: &str, text: &str) -> (Value, Duration) {
     let began = Instant::now();
     let pasted = wire.tool("keyboard_paste", json!({"session_id":session, "text":text}));
@@ -177,7 +198,7 @@ const LINES: &str = "(() => { \
 
 /// #1077: one paste of 100, 10,000 and 100,000 characters into a plain field,
 /// into a rich-text box and into the editor of a chat page. The page holds every line in order, the paste is
-/// verified, and the call is about as long as the page takes.
+/// verified, and one check of a rich-text box asks for each line about once.
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
 fn a_paste_of_any_size_arrives_whole_and_is_verified_without_a_wait() {
@@ -202,9 +223,10 @@ fn a_paste_of_any_size_arrives_whole_and_is_verified_without_a_wait() {
             );
             println!("the page holds {}", held["result"]["structuredContent"]);
             let kept = held.to_string().contains(&format!("[{lines},-1]"));
-            if !kept || delivery["status"] != "verified" || took > Duration::from_secs(5) {
+            let (_, calls) = field_reads(&home);
+            if !kept || delivery["status"] != "verified" || calls > 3 * lines + 20 {
                 wrong.push(format!(
-                    "{lines} lines into {}: whole {kept}, {} in {took:?}",
+                    "{lines} lines into {}: whole {kept}, {}, {calls} calls, {took:?}",
                     field.split_whitespace().next().unwrap_or_default(),
                     delivery["status"]
                 ));
@@ -223,12 +245,18 @@ fn a_paste_of_any_size_arrives_whole_and_is_verified_without_a_wait() {
     );
     let took = began.elapsed();
     println!("without a check in {took:?}: {unchecked}");
-    std::thread::sleep(Duration::from_secs(1));
-    let held = wire.tool(
-        "browser_eval",
-        json!({"session_id":session, "expression":LINES}),
-    );
-    if took > Duration::from_secs(1)
+    let mut held = Value::Null;
+    for _ in 0..60 {
+        held = wire.tool(
+            "browser_eval",
+            json!({"session_id":session, "expression":LINES}),
+        );
+        if held.to_string().contains("[257,-1]") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if field_reads(&home).0 != 0
         || unchecked["result"]["structuredContent"]["application_text"] != "unverified"
         || !held.to_string().contains("[257,-1]")
     {
@@ -251,35 +279,39 @@ fn a_paste_into_a_long_rich_text_box_is_verified_without_a_wait() {
     // About 42,000 characters in 1,000 paragraphs, 2,000 elements.
     open(&mut wire, &session, &workdir, &editor(1000));
     let piece = "One piece of a message. ".repeat(125);
-    let (first, first_took) = paste(&mut wire, &session, &piece);
-    let (second, second_took) = paste(&mut wire, &session, &piece);
+    let (first, _) = paste(&mut wire, &session, &piece);
+    let first_calls = field_reads(&home).1;
+    let (second, _) = paste(&mut wire, &session, &piece);
+    let second_calls = field_reads(&home).1;
     let many_lines = "A line of the piece.\n".repeat(140);
-    let (_, lines_took) = paste(&mut wire, &session, &many_lines);
+    let (many, _) = paste(&mut wire, &session, &many_lines);
+    let many_calls = field_reads(&home).1;
     // More elements than are read.
     open(&mut wire, &session, &workdir, &editor(21_000));
-    let (huge, huge_took) = paste(&mut wire, &session, &piece);
+    let (huge, _) = paste(&mut wire, &session, &piece);
+    let huge_reads = field_reads(&home).0;
     let _ = wire.tool("session_stop", json!({"session_id":session}));
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
 
-    let limit = Duration::from_secs(5);
-    for (delivery, took) in [(&first, first_took), (&second, second_took)] {
+    for (delivery, calls) in [
+        (&first, first_calls),
+        (&second, second_calls),
+        (&many, many_calls),
+    ] {
         assert_eq!(delivery["status"], "verified", "{delivery}");
-        assert!(took < limit, "{took:?}: {delivery}");
+        // 1,000 paragraphs, and at most 140 more of the last paste.
+        assert!(calls <= 3 * 1140 + 20, "{calls} calls: {delivery}");
     }
-    assert!(
-        lines_took < limit,
-        "a paste of 140 lines took {lines_took:?}"
-    );
     assert_ne!(huge["status"], "verified", "{huge}");
+    assert!(huge_reads <= 1, "read {huge_reads} times: {huge}");
     assert!(
         huge["warning"]
             .as_str()
             .is_some_and(|warning| !warning.is_empty()),
         "the result does not say why: {huge}"
     );
-    assert!(huge_took < Duration::from_secs(8), "{huge_took:?}: {huge}");
 }
 
 #[test]

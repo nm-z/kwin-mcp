@@ -1079,6 +1079,8 @@ fn normalize_accessible_offset(text: &str, offset: usize) -> usize {
 }
 
 struct DescendantTextSnapshot {
+    /// Calls to the application this read took.
+    calls: usize,
     /// The `rich_text_content` of the whole field.
     text: String,
     normalized_node_texts: std::collections::HashMap<String, String>,
@@ -1100,15 +1102,15 @@ impl std::fmt::Display for RichTextTooLarge {
 
 impl std::error::Error for RichTextTooLarge {}
 
-/// One node below a rich-text field: its text, and the children that hold text
-/// of their own, in order. A node's text has U+FFFC in the place of each such
+/// One node below a rich-text field: its text, the children that hold text of
+/// their own, in order, and the calls this took. A node's text has U+FFFC in the place of each such
 /// child, so without one it is complete and nothing below it is read. The calls
 /// are made directly: an editor has thousands of nodes, and a proxy for each
 /// would ask for its interfaces and properties first.
 async fn rich_text_node(
     object: atspi::ObjectRefOwned,
     bus: &zbus::Connection,
-) -> anyhow::Result<(String, String, Vec<atspi::ObjectRefOwned>)> {
+) -> anyhow::Result<(String, String, Vec<atspi::ObjectRefOwned>, usize)> {
     let name = object
         .name_as_str()
         .ok_or_else(|| anyhow::anyhow!("a rich-text descendant has no bus name"))?;
@@ -1129,7 +1131,7 @@ async fn rich_text_node(
         Err(error) => return Err(error.into()),
     };
     if !text.is_empty() && !text.contains(EMBEDDED_OBJECT_CHARACTER) {
-        return Ok((path.to_owned(), text, Vec::new()));
+        return Ok((path.to_owned(), text, Vec::new(), 1));
     }
     let children = bus
         .call_method(
@@ -1142,7 +1144,7 @@ async fn rich_text_node(
         .await?
         .body()
         .deserialize()?;
-    Ok((path.to_owned(), text, children))
+    Ok((path.to_owned(), text, children, 2))
 }
 
 /// The text below a rich-text field, in document order. The tree is read one
@@ -1160,6 +1162,7 @@ async fn descendant_text_snapshot(
         .get_children()
         .await?;
     let top = level.len();
+    let mut calls = 1;
     // Each node's path and text, with where its children start and how many
     // there are: a level's nodes follow each other in document order.
     let mut nodes: Vec<(String, String, std::ops::Range<usize>)> = Vec::new();
@@ -1175,7 +1178,8 @@ async fn descendant_text_snapshot(
             .await?;
         level = Vec::new();
         let next = read_before + read.len();
-        for (path, text, children) in read {
+        for (path, text, children, taken) in read {
+            calls += taken;
             let first = next + level.len();
             nodes.push((path, text, first..first + children.len()));
             level.extend(children);
@@ -1183,6 +1187,7 @@ async fn descendant_text_snapshot(
     }
 
     let mut snapshot = DescendantTextSnapshot {
+        calls,
         text: String::new(),
         normalized_node_texts: std::collections::HashMap::with_capacity(nodes.len()),
         has_embedded_object: false,
@@ -1309,6 +1314,18 @@ pub struct TextDelivery {
     /// The field's text as last read, for the caller's result; not serialized.
     #[serde(skip)]
     pub observed_text: Option<String>,
+    #[serde(skip)]
+    pub field_reads: FieldReads,
+}
+
+/// What the check of a rich-text field after input took, for the server's log.
+/// Unlike its time, this does not depend on how busy the machine is.
+#[derive(Clone, Copy, Default)]
+pub struct FieldReads {
+    /// How often the elements of the field were read.
+    pub reads: usize,
+    /// Calls to the application in the last complete read.
+    pub calls: usize,
 }
 
 /// A window title as its reports compare: without the characters KWin leaves
@@ -1510,6 +1527,7 @@ impl TextDelivery {
             expected_field_characters: Some(expected_count),
             observed_field_characters: observed_count,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(
                 "KWin acknowledged the keys, but multiple accessibility windows match the active window's title and bounds. AT-SPI may have read a stale focused field in another window; expected/observed counts may therefore describe that field, not the active one. Inspect the active field before retrying; typing again can duplicate text.".to_owned(),
             ),
@@ -1548,6 +1566,7 @@ impl TextDelivery {
             expected_field_characters: None,
             observed_field_characters: None,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(format!(
                 "{focus}, so the text did not go into a field. Click the field first (a disabled field cannot take focus), then type again."
             )),
@@ -1564,6 +1583,7 @@ impl TextDelivery {
             expected_field_characters: None,
             observed_field_characters: None,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(
                 "KWin acknowledged the key events, but the focused terminal's text cannot be read through AT-SPI, so it was not verified. Inspect the terminal output with a screenshot before sending or retrying; retyping can run the command again.".to_owned(),
             ),
@@ -1601,6 +1621,7 @@ impl TextDelivery {
             expected_field_characters: None,
             observed_field_characters: None,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(format!(
                 "KWin acknowledged all key events, but field text could not be verified: {reason}. Inspect the field before sending or retrying; retyping can duplicate text."
             )),
@@ -1630,6 +1651,7 @@ impl TextDelivery {
             expected_field_characters: Some(expected_count),
             observed_field_characters: observed_count,
             observed_text: None,
+            field_reads: FieldReads::default(),
             warning: Some(warning),
         }
     }
@@ -2127,6 +2149,7 @@ impl TextReceipt {
         let initial_descendant_snapshot_error = self.initial_descendant_snapshot_error.clone();
         let mut observed_count = None;
         let mut observed_text: Option<String> = None;
+        let mut field_reads = FieldReads::default();
         let mut has_embedded_object = false;
         let mut last_snapshot_error = None;
         let check = async {
@@ -2196,8 +2219,10 @@ impl TextReceipt {
                     return Ok("atspi_rich_text_unreadable");
                 }
                 if poll_count == 0 || poll_count % 5 == 4 {
+                    field_reads.reads += 1;
                     match descendant_text_snapshot(&self.object, &self.bus).await {
                         Ok(snapshot) => {
+                            field_reads.calls = snapshot.calls;
                             has_embedded_object |= snapshot.has_embedded_object;
                             let changed_descendant_matches =
                                 self.initial_descendant_snapshot
@@ -2272,6 +2297,7 @@ impl TextReceipt {
                 expected_field_characters: Some(expected_count),
                 observed_field_characters: observed_count,
                 observed_text: None,
+                field_reads: FieldReads::default(),
                 warning: Some(
                     "KWin acknowledged all keys and the complete field matches the requested text, but the application replaced its initial blank line. The blank line may have been an empty-editor placeholder; its preservation could not be verified. Inspect the field before sending or retrying; do not retype blindly.".to_owned(),
                 ),
@@ -2283,6 +2309,7 @@ impl TextReceipt {
                 expected_field_characters: placeholder_expected_count,
                 observed_field_characters: observed_count,
                 observed_text: None,
+                field_reads: FieldReads::default(),
                 warning: Some(
                     "KWin acknowledged all keys and the focused field contains exactly the submitted text. Its initial accessible text matched its placeholder or label, so AT-SPI could not distinguish a placeholder from an existing value that the application replaced. The count excludes that ambiguous initial text. Inspect the field before sending; do not retype blindly.".to_owned(),
                 ),
@@ -2294,6 +2321,7 @@ impl TextReceipt {
                 expected_field_characters: Some(expected_count),
                 observed_field_characters: observed_count,
                 observed_text: None,
+                field_reads: FieldReads::default(),
                 warning: None,
             },
             Ok(Err(error)) => TextDelivery::unavailable(error.to_string()),
@@ -2307,6 +2335,7 @@ impl TextReceipt {
                 expected_field_characters: Some(expected_count),
                 observed_field_characters: observed_count,
                 observed_text: None,
+                field_reads: FieldReads::default(),
                 warning: Some("KWin acknowledged all keys, but this browser-toolbar field returned an empty accessibility readback. Its application value could not be verified. Inspect the address bar before pressing Enter or retrying; do not retype blindly.".to_owned()),
             },
             Err(_) if has_embedded_object => {
@@ -2334,11 +2363,13 @@ impl TextReceipt {
                     expected_field_characters: Some(expected_count),
                     observed_field_characters: observed_count,
                     observed_text: None,
+                    field_reads: FieldReads::default(),
                     warning: Some(warning),
                 }
             }
         };
         delivery.observed_text = observed_text;
+        delivery.field_reads = field_reads;
         delivery
     }
 }
