@@ -711,6 +711,59 @@ fn a_session_runs_on_the_listener_and_ends_with_its_owner() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// Changes this machine's address in a network namespace of its own, and says
+/// where the listener is after each change.
+const ADDRESSES: &str = r#"
+server=$1
+ip link set lo up
+"$server" --listen 10.78.0.0/24:4700 --autoclean 2> "$HOME/listen.log" &
+at() {
+	for _ in $(seq 100); do
+		ss -ltnH | grep -q " $1:4700 " && { echo "listens on $1"; return; }
+		sleep 0.1
+	done
+	echo "nothing on $1"
+}
+sleep 1
+echo "before: $(ss -ltnH | grep -c :4700) listening, $(jobs -r | wc -l) running"
+ip address add 10.78.0.5/24 dev lo
+at 10.78.0.5
+ip address del 10.78.0.5/24 dev lo
+ip address add 10.78.0.9/24 dev lo
+at 10.78.0.9
+ip address add 10.99.0.1/24 dev lo
+echo "after: $(ss -ltnH | grep -c :4700) listening, $(jobs -r | wc -l) running"
+kill %1
+"#;
+
+#[test]
+#[ignore = "requires unprivileged user namespaces, unshare, ip, and ss"]
+fn a_listener_on_a_network_follows_the_address_of_its_machine() {
+    let home = home_with_secret("lease", Some("lease-secret-0123456789"));
+    let output = Command::new("unshare")
+        .args(["--map-root-user", "--net", "bash", "-c", ADDRESSES, "bash"])
+        .arg(env!("CARGO_BIN_EXE_kwin-mcp"))
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("run unshare");
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    let log = std::fs::read_to_string(home.join("listen.log")).unwrap_or_default();
+    assert_eq!(
+        printed.lines().collect::<Vec<_>>(),
+        [
+            "before: 0 listening, 1 running",
+            "listens on 10.78.0.5",
+            "listens on 10.78.0.9",
+            "after: 1 listening, 1 running",
+        ],
+        "{log}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(home);
+}
+
 // ── The machine with the most room (#1075) ──────────────────────────────
 
 /// Stands in for the command that ranks machines. It answers from `order`, one

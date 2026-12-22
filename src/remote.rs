@@ -113,16 +113,86 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-/// `--listen` value: an IP address with an optional port.
-pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
-    value
-        .parse::<SocketAddr>()
-        .or_else(|_| {
-            value
-                .parse::<IpAddr>()
-                .map(|address| SocketAddr::new(address, DEFAULT_PORT))
-        })
-        .map_err(|_| format!("--listen '{value}' is not an IP address with an optional :PORT"))
+/// Where a listener binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listen {
+    Address(SocketAddr),
+    /// The address this machine has in a network. A router can give the machine
+    /// another one at any time (#1078).
+    Network {
+        network: IpAddr,
+        prefix: u8,
+        port: u16,
+    },
+}
+
+impl Listen {
+    /// The addresses to choose from now: none while the machine is not in the
+    /// network.
+    pub fn addresses(&self) -> Vec<SocketAddr> {
+        match *self {
+            Self::Address(address) => vec![address],
+            Self::Network {
+                network,
+                prefix,
+                port,
+            } => crate::links::interfaces()
+                .into_iter()
+                .filter(|interface| interface.running)
+                .flat_map(|interface| interface.addresses)
+                .filter(|(own, _)| crate::links::same_subnet(network, prefix, *own))
+                .map(|(own, _)| SocketAddr::new(own, port))
+                .collect(),
+        }
+    }
+}
+
+impl std::fmt::Display for Listen {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Address(address) => write!(formatter, "{address}"),
+            Self::Network {
+                network,
+                prefix,
+                port,
+            } => write!(formatter, "{network}/{prefix}:{port}"),
+        }
+    }
+}
+
+/// `--listen` value: an IP address or a network, each with an optional port.
+pub fn parse_listen(value: &str) -> Result<Listen, String> {
+    let address = value.parse::<SocketAddr>().or_else(|_| {
+        value
+            .parse::<IpAddr>()
+            .map(|address| SocketAddr::new(address, DEFAULT_PORT))
+    });
+    if let Ok(address) = address {
+        return Ok(Listen::Address(address));
+    }
+    parse_network(value).ok_or_else(|| {
+        format!(
+            "--listen '{value}' is not an IP address or a network such as 192.168.1.0/24, with an optional :PORT"
+        )
+    })
+}
+
+fn parse_network(value: &str) -> Option<Listen> {
+    let (network, rest) = value.split_once('/')?;
+    let network: IpAddr = network.parse().ok()?;
+    let (prefix, port) = match rest.split_once(':') {
+        Some((prefix, port)) => (prefix, port.parse().ok()?),
+        None => (rest, DEFAULT_PORT),
+    };
+    let longest = if network.is_ipv4() { 32 } else { 128 };
+    Some(Listen::Network {
+        network,
+        prefix: prefix
+            .parse()
+            .ok()
+            .filter(|prefix| (1..=longest).contains(prefix))?,
+        port,
+    })
 }
 
 /// `host` argument as `name:port`: a hostname or IP address, with the default
@@ -1223,10 +1293,38 @@ mod tests {
 
     #[test]
     fn listen_takes_an_address_with_an_optional_port() -> Result<(), String> {
-        assert_eq!(parse_listen("127.0.0.1:9000")?.port(), 9000);
-        assert_eq!(parse_listen("0.0.0.0")?.port(), DEFAULT_PORT);
-        assert!(parse_listen("sentry").is_err());
-        assert!(parse_listen("9000").is_err());
+        let shown = |value: &str| parse_listen(value).map(|listen| listen.to_string());
+        assert_eq!(shown("127.0.0.1:9000")?, "127.0.0.1:9000");
+        assert_eq!(shown("0.0.0.0")?, format!("0.0.0.0:{DEFAULT_PORT}"));
+        assert_eq!(shown("10.0.0.0/8:9000")?, "10.0.0.0/8:9000");
+        assert_eq!(shown("10.1.2.0/24")?, format!("10.1.2.0/24:{DEFAULT_PORT}"));
+        assert_eq!(shown("fd00:1::/32:9000")?, "fd00:1::/32:9000");
+        for bad in [
+            "sentry",
+            "9000",
+            "10.0.0.0/33",
+            "10.0.0.0/0",
+            "10.0.0/8",
+            "10.0.0.0/8:x",
+            "/8",
+        ] {
+            assert!(parse_listen(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_network_gives_the_addresses_this_machine_has_in_it() -> Result<(), String> {
+        // Loopback has an address in the first network, and nothing in the second.
+        assert_eq!(
+            parse_listen("127.0.0.0/8:9000")?
+                .addresses()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["127.0.0.1:9000"]
+        );
+        assert!(parse_listen("192.0.2.0/24")?.addresses().is_empty());
         Ok(())
     }
 }
