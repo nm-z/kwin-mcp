@@ -4056,12 +4056,24 @@ fn sandbox_log_tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> 
 /// One cut through all of them would show the lines of whoever writes most.
 fn session_log_tail(log: &Path, limit: u64) -> std::io::Result<(String, bool)> {
     const PROGRAMS: usize = 3;
+    // A byte that is no text becomes three in the decoding, so the text is cut
+    // again: the programs leave `log` its share whatever they write.
+    let tail_of = |path: &Path, limit: u64| -> std::io::Result<(String, bool)> {
+        let (text, cut) = sandbox_log_tail(path, limit)?;
+        let most = usize::try_from(limit).unwrap_or(usize::MAX);
+        let start = text.ceil_char_boundary(text.len().saturating_sub(most));
+        Ok((text[start..].to_owned(), cut || start > 0))
+    };
     let mut programs: Vec<(std::time::SystemTime, PathBuf)> =
         std::fs::read_dir(log.with_file_name(PROGRAM_LOGS))
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| {
+                // Only the server's own names: a program can put others there.
+                let name = entry.file_name().into_string().ok()?;
+                let number = name.strip_prefix("launch-")?.strip_suffix(".stderr")?;
+                number.parse::<u64>().ok()?;
                 let metadata = entry
                     .metadata()
                     .ok()
@@ -4073,7 +4085,7 @@ fn session_log_tail(log: &Path, limit: u64) -> std::io::Result<(String, bool)> {
     let mut said = String::new();
     let mut truncated = programs.len() > PROGRAMS;
     for (_, path) in programs.iter().rev().take(PROGRAMS).rev() {
-        let Ok((tail, cut)) = sandbox_log_tail(path, limit / 5) else {
+        let Ok((tail, cut)) = tail_of(path, limit / 5) else {
             continue;
         };
         truncated |= cut;
@@ -4081,7 +4093,7 @@ fn session_log_tail(log: &Path, limit: u64) -> std::io::Result<(String, bool)> {
         said.push_str(&format!("\n{name}:\n{}", tail.trim()));
     }
     let rest = limit.saturating_sub(u64::try_from(said.len()).unwrap_or(limit));
-    let (own, cut) = sandbox_log_tail(log, rest)?;
+    let (own, cut) = tail_of(log, rest)?;
     Ok((format!("{}{said}", own.trim_end()), truncated || cut))
 }
 
@@ -22045,6 +22057,26 @@ impl KwinMcp {
         ))
     }
 
+    /// The entry of a tab whose navigation Chrome has committed: as `cdp_entry` has
+    /// it, or, when the tab's session does not answer, as the browser's own list of
+    /// tabs shows it. On a slow machine that happens while the page keeps its script
+    /// busy. Before the commit the list can name an address that the tab only waits
+    /// for, so it is no source then.
+    async fn committed_entry(&self, page: &chromiumoxide::Page) -> Option<(String, String)> {
+        if let Some(entry) = cdp_entry(page).await {
+            return Some(entry);
+        }
+        let (cdp, port) = self
+            .with_session(|s| Ok((s.cdp.clone(), s.cdp_forward_port)))
+            .await
+            .ok()?;
+        let (_, targets) = cdp.answering(port).await.ok()?;
+        targets
+            .into_iter()
+            .find(|target| target.target_id == *page.target_id())
+            .map(|target| (target.url, target.title))
+    }
+
     /// `CdpSlot::replace_stalled` for the session's browser, after `page`
     /// gave no answer in time.
     async fn page_stall(&self, page: &chromiumoxide::Page) -> PageStall {
@@ -22110,26 +22142,6 @@ impl KwinMcp {
             others: std::borrow::Cow::Borrowed(windows),
             trouble,
         })
-    }
-
-    /// The entry of a tab whose navigation Chrome has committed: as `cdp_entry` has
-    /// it, or, when the tab's session does not answer, as the browser's own list of
-    /// tabs shows it. On a slow machine that happens while the page keeps its script
-    /// busy. Before the commit the list can name an address that the tab only waits
-    /// for, so it is no source then.
-    async fn committed_entry(&self, page: &chromiumoxide::Page) -> Option<(String, String)> {
-        if let Some(entry) = cdp_entry(page).await {
-            return Some(entry);
-        }
-        let (cdp, port) = self
-            .with_session(|s| Ok((s.cdp.clone(), s.cdp_forward_port)))
-            .await
-            .ok()?;
-        let (_, targets) = cdp.answering(port).await.ok()?;
-        targets
-            .into_iter()
-            .find(|target| target.target_id == *page.target_id())
-            .map(|target| (target.url, target.title))
     }
 
     /// The tab the active window shows, when that window's process is the
@@ -38691,6 +38703,22 @@ mod session_end_report_tests {
             tail.ends_with(
                 "last line\nlaunch-0.stderr:\nfirst words\nlaunch-2.stderr:\nlast words"
             ),
+            "{tail}"
+        );
+        assert!(
+            u64::try_from(tail.len()).unwrap_or(u64::MAX) <= DEATH_LOG_TAIL_BYTES,
+            "{}",
+            tail.len()
+        );
+
+        // Programs that write no text leave the session's own log its share.
+        for name in ["launch-3.stderr", "launch-4.stderr", "launch-5.stderr"] {
+            std::fs::write(programs.join(name), [0xff; 5000]).map_err(|error| error.to_string())?;
+        }
+        let binary = sandbox_exit_evidence(exited(0), &root, &log, SANDBOX_TOP_PASTA, now);
+        let tail = binary["sandbox_log_tail"].as_str().unwrap_or_default();
+        assert!(
+            tail.contains("kwin_wayland: lost the GPU\nlast line\nlaunch-3.stderr:\n"),
             "{tail}"
         );
         assert!(
