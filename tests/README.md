@@ -241,9 +241,11 @@ bwrap: the desktop starts without the folder. Those two need KWin.
 
 The default mode must return the actual UID-map refusal, structured stderr and
 namespace guidance while retaining its workdir. The `--autoclean` mode must
-return the same diagnostics after deleting its workdir and disk twin. The tests
-independently read the retained sandbox log, clear the failed session handle,
-and require successful server exit on stdin EOF. All fixture files are private
+return the same diagnostics after deleting its workdir and disk twin, and keep
+the log under `XDG_STATE_HOME` (#1116). The tests independently read the sandbox
+log that the error names, ask for the windows of the failed handle, which must
+name the same reason, clear that handle, and require successful server exit on
+stdin EOF. All fixture files are private
 and removed afterward; no desktop is started.
 
 To show the regression against an older binary, set `KWIN_MCP_E2E_SERVER` to its
