@@ -1,7 +1,8 @@
-# The summary of a run, from the list of cases and the results of all jobs. Ends with 1
-# unless each case that was to run has passed.
+# The summary of a run, from the list of cases and the results of all jobs. ASKED is a
+# pattern for the cases that were to run. Ends with 1 unless each of them has passed.
 BEGIN { FS = "\t" }
 FNR == NR {
+	if ($1 !~ ENVIRON["ASKED"]) { others++; next }
 	order[++count] = $1
 	if ($2 != "") { result[$1] = "not run"; note[$1] = $2 }
 	next
@@ -28,6 +29,7 @@ END {
 		total[class(order[i])]++
 	}
 	print "## Desktop tests: " total["ok"] + 0 " passed, " total["failed"] + 0 " failed, " total["not run"] + 0 " not run\n"
+	if (others) print others " desktop cases were not asked for. A line `Cases: PATTERN` in the text of the pull request names some for the next push.\n"
 	if (total["failed"]) { print "### Failed\n"; table("failed") }
 	if (total["not run"]) { print "### Not run\n"; table("not run") }
 	if (total["ok"]) { print "<details><summary>Passed</summary>\n"; table("ok"); print "</details>" }

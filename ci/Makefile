@@ -6,16 +6,26 @@
 #	make -f source/ci/Makefile programs	programs.tar.zst and the list `cases`
 #	make -f source/ci/Makefile check	clippy and fmt
 #	make -f source/ci/Makefile disk		installs qemu and puts the programs on the disk
-#	make -f source/ci/Makefile run SHARD=1 SHARDS=10	the cases of one job
-#	make -f source/ci/Makefile run SHARD=1 SHARDS=1 CASES=wallet	those that match
+#	EVENT=push make -f source/ci/Makefile plan	what a run has to do
+#	make -f source/ci/Makefile run SHARD=unit	the unit tests
+#	make -f source/ci/Makefile run SHARD=1 SHARDS=10	the desktop cases of one job
+#	CASES=wallet make -f source/ci/Makefile run SHARD=1 SHARDS=1	those that match
 #
 # Each case has a machine of its own, which starts for it and ends with it, so a case
 # finds nothing of another one. results-SHARD.tsv gets a line for each, and failed/ has the
 # files of those that did not pass. The log of each case stays in ran/.
 SHELL := /usr/bin/bash
 .SHELLFLAGS := -euo pipefail -c
-.PHONY: machine builder programs check disk run
+.PHONY: plan machine builder programs check disk run
 IN_BUILDER = zstd -dc builder.tar.zst | docker load && docker run --user "$$(id -u)" -e HOME=/build -v "$$PWD:/build" -w /build/source builder make -f ci/build.mk
+
+# What a run has to do, as outputs of a job: every case for master and for a batch of
+# branches. A pull request gets the unit tests, and of the desktop cases those that a
+# line `Cases: PATTERN` of its text names.
+plan:
+	@named=$$(printf '%s\n' "$$BODY" | tr -d '\r' | sed -n '/^Cases: */{s///p;q}'); \
+	if [ "$$EVENT" = push ]; then echo 'asked=.'; echo 'jobs=["unit", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]'; echo shards=10; \
+	else echo "asked=^unit/$${named:+|$$named}"; echo "jobs=[\"unit\"$${named:+, 1}]"; echo shards=1; fi
 
 machine:
 	mkdir -p machine root
@@ -61,9 +71,10 @@ disk:
 
 # A case is ran/FILE+NAME here: make has a meaning of its own for colons. A unit program
 # is unit/NAME, and all of its tests are one case.
-# The unit tests of the library code pictures for minutes, and have the job SHARD=library.
-mine := $(if $(SHARD),$(shell awk -F'\t' -v only='$(CASES)' -v shard=$(SHARD) -v shards=$(SHARDS) '$$2 == "" && $$1 ~ only { \
-	alone = $$1 == "unit/kwin_mcp"; if (shard == "library" ? !alone : alone || ++n % shards != shard % shards) next; \
+# The unit programs have the job SHARD=unit. CASES comes from the environment, so that no
+# shell reads the pattern.
+mine := $(if $(SHARD),$(shell awk -F'\t' -v shard=$(SHARD) -v shards=$(SHARDS) '$$2 == "" && $$1 ~ ENVIRON["CASES"] { \
+	unit = $$1 ~ "^unit/"; if (shard == "unit" ? !unit : unit || ++n % shards != shard % shards) next; \
 	gsub(/::/, "+", $$1); print "ran/" $$1 }' cases))
 case = $(subst +,::,$(patsubst ran/%,%,$@))
 program = $(firstword $(subst ::, ,$(case)))

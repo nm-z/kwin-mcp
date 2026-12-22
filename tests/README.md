@@ -1,11 +1,18 @@
 # Real-system test storage
 
-## At GitHub, for every pull request
+## At GitHub
 
-`.github/workflows/desktop.yml` builds the commit once and runs clippy, fmt, the unit
-tests and every case of `tests/*.rs` on GitHub's standard runner. The summary of the run
-names the result of each case. The artifact `results-N` has the log of each case of job N, and the journal and
-the screenshots of those that failed.
+`.github/workflows/desktop.yml` builds the commit once on GitHub's standard runner and
+runs clippy, fmt and the unit tests. For master and for a branch `batch-*` it runs every
+case of `tests/*.rs` as well. The summary of the run names the result of each case. The
+artifact `results-N` has the log of each case of job N, and the journal and the
+screenshots of those that failed.
+
+A pull request gets the desktop cases that its text names, in a line of its own. The
+pattern is a regular expression for the names in the summary, and counts from the next
+push on:
+
+	Cases: browser_navigate_e2e|a_paste_of_any_size
 
 Each case boots a virtual machine of its own with Arch Linux, a user manager and KWin,
 and ends with it, so it finds nothing that another case left. `ci/Makefile` has the
