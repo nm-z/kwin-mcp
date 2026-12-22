@@ -7,6 +7,7 @@
 //! So the picture of a window decides: what a shown frame holds stands in it at the
 //! reported bounds, with quiet space around it.
 
+use crate::browser_address::{BrowserUi, names_site};
 use crate::{Frame, FrameFacts, KWinScreenShot2Proxy, WindowSnapshot};
 use atspi::proxy::accessible::ObjectRefExt;
 use std::time::Duration;
@@ -61,8 +62,8 @@ pub(crate) enum Place<'a> {
     Shown(&'a WindowSnapshot, Bounds),
     /// In no window of its application.
     Unseen,
-    /// A window shows this frame or one with these titles, and its picture does not
-    /// tell which.
+    /// A window shows this frame or one with these titles, and neither its picture nor
+    /// its page tells which.
     Rivals(Vec<String>),
 }
 
@@ -192,9 +193,54 @@ pub(crate) fn hosts<'a>(
     hosts
 }
 
+/// The place of every drawn frame, each with the frame's index. Where the picture leaves
+/// more than one prompt, the page that their window shows is asked for its address, over
+/// the accessibility bus at `bus_address`.
+pub(crate) async fn places<'a>(
+    drawn: &[(usize, DrawnFrame<'a>)],
+    bus_address: &str,
+    errors: &mut Vec<String>,
+) -> Vec<(usize, Place<'a>)> {
+    let mut pages: Vec<(&str, Option<String>)> = Vec::new();
+    let mut places = Vec::new();
+    for (index, frame) in drawn {
+        let Some(mut place) = place_of(drawn, *index, None) else {
+            continue;
+        };
+        if matches!(place, Place::Rivals(_))
+            && let Some((window, _)) = frame.host
+        {
+            if pages.iter().all(|(id, _)| *id != window.id) {
+                let page = match BrowserUi::locate(bus_address, &window.title, window.pid).await {
+                    Ok(browser) => browser.page().await.map(|page| page.uri),
+                    Err(error) => {
+                        errors.push(format!("page of window {}: {error}", window.id));
+                        None
+                    }
+                };
+                pages.push((window.id.as_str(), page));
+            }
+            let page = pages.iter().find(|(id, _)| *id == window.id);
+            if let Some((_, Some(uri))) = page
+                && let Some(settled) = place_of(drawn, *index, Some(uri.as_str()))
+            {
+                place = settled;
+            }
+        }
+        places.push((*index, place));
+    }
+    places
+}
+
 /// Where the frame with this `index` is shown, or None when it is no drawn one. The
-/// prompts of two tabs can have one place, and the hidden one keeps its bounds.
-pub(crate) fn place_of<'a>(drawn: &[(usize, DrawnFrame<'a>)], index: usize) -> Option<Place<'a>> {
+/// prompts of two tabs can have one place, and the hidden one keeps its bounds. The
+/// picture decides between them, and where it does not, `page` does, the address of the
+/// page in front: the prompt that is shown is the one whose title names its site.
+pub(crate) fn place_of<'a>(
+    drawn: &[(usize, DrawnFrame<'a>)],
+    index: usize,
+    page: Option<&str>,
+) -> Option<Place<'a>> {
     let (_, own) = drawn.iter().find(|(other, _)| *other == index)?;
     let Some((window, origin)) = own.host else {
         return Some(Place::Unseen);
@@ -215,11 +261,24 @@ pub(crate) fn place_of<'a>(drawn: &[(usize, DrawnFrame<'a>)], index: usize) -> O
             rivals.push(frame.title.clone());
         }
     }
-    Some(if rivals.is_empty() {
-        Place::Shown(window, origin)
-    } else {
-        Place::Rivals(rivals)
-    })
+    if rivals.is_empty() {
+        return Some(Place::Shown(window, origin));
+    }
+    if let Some(page) = page {
+        let named: Vec<&String> = rivals
+            .iter()
+            .filter(|title| names_site(title, page))
+            .collect();
+        match (names_site(&own.title, page), named.as_slice()) {
+            (true, []) => return Some(Place::Shown(window, origin)),
+            // Two tabs of the site in front have one title.
+            (false, [title, others @ ..]) if others.iter().all(|other| other == title) => {
+                return Some(Place::Unseen);
+            }
+            _ => {}
+        }
+    }
+    Some(Place::Rivals(rivals))
 }
 
 fn overlap(a: Bounds, b: Bounds) -> bool {

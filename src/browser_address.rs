@@ -125,13 +125,40 @@ fn always_navigated(url: &str) -> bool {
     })
 }
 
+/// The host of `url` with its port, and what follows it.
+fn split_host(url: &str) -> (&str, &str) {
+    let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+    url.split_at(length_before(url, &['/', '?', '#']))
+}
+
+/// Whether `text`, such as the title of a browser's prompt, names the site of the page
+/// at `uri`: the host, or a domain that the host is part of, is a whole word in it.
+/// Chrome 152 writes "shop.example" for a page of www.shop.example (#1110).
+pub fn names_site(text: &str, uri: &str) -> bool {
+    if !uri.contains("://") {
+        return false;
+    }
+    let (host, _) = split_host(uri);
+    let host = host[..length_before(host, &[':'])].to_lowercase();
+    text.split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_')))
+        .map(|word| word.trim_matches('.').to_lowercase())
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            // The last label alone, such as "example", is no site of a longer host.
+            word == host
+                || word.contains('.')
+                    && host
+                        .strip_suffix(word.as_str())
+                        .is_some_and(|rest| rest.ends_with('.'))
+        })
+}
+
 /// Whether the page at `landed` is the one that was asked for: same host, path,
 /// query and fragment, ignoring the scheme, a leading `www.` and a trailing path
 /// slash. Paths, queries and fragments stay case-sensitive.
 pub fn same_destination(requested: &str, landed: &str) -> bool {
     let normalize = |url: &str| {
-        let url = url.split_once("://").map_or(url, |(_, rest)| rest);
-        let (host, rest) = url.split_at(length_before(url, &['/', '?', '#']));
+        let (host, rest) = split_host(url);
         let (path, suffix) = rest.split_at(length_before(rest, &['?', '#']));
         format!(
             "{}{}{}",
@@ -578,8 +605,49 @@ impl BrowserUi {
 mod tests {
     use super::{
         ADDRESS_BAR_MAX_CHARS, URL_MAX_CHARS, absolute_url, caption_names_tab, is_error_page,
-        same_destination, same_document, searched_for, shown_url, url_problem,
+        names_site, same_destination, same_document, searched_for, shown_url, url_problem,
     };
+
+    #[test]
+    fn issue1110_a_prompts_title_names_the_site_of_its_page() {
+        let title = "Sign in to shop.example with id.example";
+        for uri in [
+            "https://shop.example/",
+            "https://www.shop.example/cart?from=mail.example",
+            "https://eu.www.Shop.example:8443/",
+            "https://id.example/x",
+        ] {
+            assert!(names_site(title, uri), "{uri}");
+        }
+        for uri in [
+            "https://mail.example/shop.example",
+            "https://workshop.example/",
+            "https://shop.example.org/",
+            "https://example/",
+            "file:///tmp/shop.example",
+            "about:blank",
+            "",
+        ] {
+            assert!(!names_site(title, uri), "{uri}");
+        }
+        assert!(names_site(
+            "http://127.0.0.1:8411 wants to: Know your location",
+            "http://127.0.0.1:8411/where"
+        ));
+        // The provider's own host is a word of both titles of the desktop case.
+        assert!(names_site(
+            "Sign in to shop.localhost with localhost",
+            "http://localhost:80/"
+        ));
+        assert!(names_site(
+            "Sign in to localhost with localhost.",
+            "http://localhost/"
+        ));
+        assert!(!names_site(
+            "Sign in to shop.example with id.example",
+            "http://a.shop.test/"
+        ));
+    }
 
     #[test]
     fn urls_are_checked_for_what_chrome_can_open() {
