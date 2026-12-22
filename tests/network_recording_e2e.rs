@@ -673,9 +673,14 @@ impl DevTools {
 /// Each value of DevTools' entry that ours has not, by its place: how often, and
 /// the first one with ours.
 fn differ(place: &str, theirs: &Value, ours: &Value, found: &mut BTreeMap<String, (u32, String)>) {
+    // Milliseconds, and each connection to Chrome has its own reading of the clock.
+    let tolerance = if place.starts_with(".time") {
+        1.0
+    } else {
+        0.001
+    };
     let equal = match (theirs.as_f64(), ours.as_f64()) {
-        // Milliseconds, whose last digits depend on the order of the sums.
-        (Some(one), Some(other)) => (one - other).abs() < 0.001,
+        (Some(one), Some(other)) => (one - other).abs() < tolerance,
         (None, None) => theirs == ours,
         (Some(_), None) | (None, Some(_)) => false,
     };
@@ -699,6 +704,15 @@ fn differ(place: &str, theirs: &Value, ours: &Value, found: &mut BTreeMap<String
     let short = |value: &Value| value.to_string().chars().take(160).collect::<String>();
     let example = format!("{} for {}", short(ours), short(theirs));
     found.entry(place.to_owned()).or_insert((0, example)).0 += 1;
+}
+
+/// The seconds of an entry's day at which it started.
+fn started(entry: &Value) -> f64 {
+    let date = entry["startedDateTime"].as_str().unwrap_or_default();
+    let clock = date.get(11..23).unwrap_or_default().split(':');
+    clock.fold(0.0, |sum, part| {
+        sum * 60.0 + part.parse::<f64>().unwrap_or(f64::NAN)
+    })
 }
 
 /// Loads `url` once under both recorders, `loaded` says when to stop, and
@@ -739,18 +753,30 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
     let ours = read_har(&output.join("capture.har"));
     let mut used = vec![false; ours.len()];
     let mut found = BTreeMap::new();
-    let mut absent = Vec::new();
+    let (mut absent, mut poorer) = (Vec::new(), Vec::new());
     for entry in &theirs {
         // The same event gives both their start, so it names the request.
+        let worker = "_fetchedViaServiceWorker";
         let same = |other: &Value| {
-            other["startedDateTime"] == entry["startedDateTime"]
+            (started(other) - started(entry)).abs() < 0.0015
                 && other["request"]["url"] == entry["request"]["url"]
                 && other["request"]["method"] == entry["request"]["method"]
+                && other["response"][worker] == entry["response"][worker]
         };
         match (0..ours.len()).find(|index| !used[*index] && same(&ours[*index])) {
             Some(index) => {
                 used[index] = true;
-                differ("", entry, &ours[index], &mut found);
+                // Of a dedicated worker DevTools has no raw headers, and of its main
+                // script no response.
+                let full = |entry: &Value| {
+                    entry["response"]["headersSize"] != -1
+                        && entry["response"]["content"]["mimeType"] != "x-unknown"
+                };
+                if full(entry) || !full(&ours[index]) {
+                    differ("", entry, &ours[index], &mut found);
+                } else {
+                    poorer.push(entry["request"]["url"].to_string());
+                }
             }
             None => absent.push(format!(
                 "{} {}",
@@ -759,9 +785,15 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
         }
     }
     // The stack of an asynchronous call: DevTools looks up its parents.
-    found.retain(|place, _| !place.starts_with("._initiator.stack"));
+    // A page's number counts the pages of every tab here, and those of one there.
+    found.retain(|place, (_, example)| {
+        !place.starts_with("._initiator.stack")
+            && place != ".pageref"
+            // DevTools gets no binary body, and says 0.
+            && !(place == ".request.bodySize" && example.ends_with(" for 0"))
+    });
     eprintln!(
-        "{case}: {} entries of DevTools, {} of ours, {result}",
+        "{case}: {} entries of DevTools, {} of ours, poorer there: {poorer:?}, {result}",
         theirs.len(),
         ours.len()
     );

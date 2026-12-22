@@ -1289,7 +1289,7 @@ fn request(model: &Model, posted: Option<&Path>) -> anyhow::Result<Value> {
     };
     if !post.is_empty() {
         let kind = headers.joined("content-type").unwrap_or_default();
-        out["bodySize"] = json!(post.len());
+        out["bodySize"] = json!(bytes.as_ref().map_or(post.len(), Vec::len));
         out["postData"] = json!({"mimeType": kind, "text": post});
         if let Some(fields) = form(&kind, &post) {
             out["postData"]["params"] = fields;
