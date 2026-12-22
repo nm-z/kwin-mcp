@@ -245,42 +245,50 @@ impl Facts {
         let Some(process) = process else {
             return if self.compositors.is_some() {
                 format!(
-                    "no process named {COMPOSITOR} is running in the sandbox, and it recorded no exit status"
+                    "KWin has ended: no process named {COMPOSITOR} is running in the sandbox, and it recorded no exit status"
                 )
             } else {
-                "the sandbox's processes could not be read".to_owned()
+                "KWin's state is unknown: the sandbox's processes could not be read".to_owned()
             };
         };
         let state = process.describe();
         let Some((name, _, finding)) = connection else {
             return format!(
-                "{COMPOSITOR} is alive ({state}) but has not connected to the session bus"
+                "KWin has not finished starting: {COMPOSITOR} is alive ({state}) but has not connected to the session bus"
             );
         };
         match finding {
             Finding::Silent(open) => format!(
-                "{COMPOSITOR} is alive ({state}) and connected to the session bus as {name}, but has not answered for {} s",
+                "KWin does not answer: {COMPOSITOR} is alive ({state}) and connected to the session bus as {name}, but has left a question open for {} s",
                 open.as_secs()
             ),
             Finding::Answered(_) => {
-                let plugins = match &self.plugins {
-                    Some(loaded) if loaded.iter().any(|plugin| plugin == EIS_PLUGIN) => {
-                        format!("its {EIS_PLUGIN} plugin is loaded but registered no such interface")
-                    }
-                    Some(loaded) => format!(
-                        "its {EIS_PLUGIN} plugin, which provides the interface, is not loaded (loaded: {})",
-                        if loaded.is_empty() {
-                            "none".to_owned()
-                        } else {
-                            loaded.join(", ")
-                        }
+                let (cause, plugins) = match &self.plugins {
+                    None => (
+                        "KWin has not finished starting",
+                        "it does not list its plugins yet, which KWin does once it has loaded them"
+                            .to_owned(),
                     ),
-                    None => {
-                        "it did not list its plugins either, which KWin does once it has loaded them".to_owned()
-                    }
+                    Some(loaded) if loaded.iter().any(|plugin| plugin == EIS_PLUGIN) => (
+                        "KWin has started without its input interface",
+                        format!(
+                            "its {EIS_PLUGIN} plugin is loaded but registered no such interface"
+                        ),
+                    ),
+                    Some(loaded) => (
+                        "KWin has started without its input interface",
+                        format!(
+                            "its {EIS_PLUGIN} plugin, which provides the interface, is not loaded (loaded: {})",
+                            if loaded.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                loaded.join(", ")
+                            }
+                        ),
+                    ),
                 };
                 format!(
-                    "{COMPOSITOR} is alive ({state}) and {} on the session bus as {name}; {plugins}",
+                    "{cause}: {COMPOSITOR} is alive ({state}) and {} on the session bus as {name}; {plugins}",
                     finding.label()
                 )
             }
@@ -323,7 +331,7 @@ fn exit_report(status: &str) -> String {
         .map(|signal| format!(", killed by {}", super::signal_label(signal)))
         .unwrap_or_default();
     format!(
-        "{COMPOSITOR} exited with status {status}{signal} after creating its Wayland socket and before offering its input interface ({EIS_METHOD})"
+        "KWin has ended: {COMPOSITOR} exited with status {status}{signal} after creating its Wayland socket and before offering its input interface ({EIS_METHOD})"
     )
 }
 
@@ -532,11 +540,13 @@ mod tests {
         )
         .describe();
         assert!(
-            text.contains("kwin_wayland is alive (uninterruptible kernel wait in dma_fence_default_wait, a wait in the graphics driver)"),
+            text.contains("KWin does not answer: kwin_wayland is alive (uninterruptible kernel wait in dma_fence_default_wait, a wait in the graphics driver)"),
             "{text}"
         );
         assert!(
-            text.contains("connected to the session bus as :1.3, but has not answered for 28 s"),
+            text.contains(
+                "connected to the session bus as :1.3, but has left a question open for 28 s"
+            ),
             "{text}"
         );
         assert!(
@@ -549,7 +559,7 @@ mod tests {
     fn a_compositor_that_never_reached_the_bus_is_told_from_a_silent_one() {
         let text = facts('S', Some("futex_wait_queue"), None, None).describe();
         assert!(
-            text.contains("kwin_wayland is alive (sleeping in futex_wait_queue) but has not connected to the session bus"),
+            text.contains("KWin has not finished starting: kwin_wayland is alive (sleeping in futex_wait_queue) but has not connected to the session bus"),
             "{text}"
         );
     }
@@ -564,7 +574,8 @@ mod tests {
         );
         let text = facts('S', None, answered(), None).describe();
         assert!(
-            text.contains("it did not list its plugins either"),
+            text.contains("KWin has not finished starting: ")
+                && text.contains("it does not list its plugins yet"),
             "{text}"
         );
     }
@@ -575,7 +586,7 @@ mod tests {
         facts.compositors = Some(Vec::new());
         let text = facts.describe();
         assert!(
-            text.contains("no process named kwin_wayland is running"),
+            text.contains("KWin has ended: no process named kwin_wayland is running"),
             "{text}"
         );
         facts.compositors = None;
@@ -590,13 +601,14 @@ mod tests {
     fn an_exit_status_above_128_names_the_signal() {
         let aborted = exit_report("134");
         assert!(
-            aborted
-                .starts_with("kwin_wayland exited with status 134, killed by SIGABRT (signal 6)"),
+            aborted.starts_with(
+                "KWin has ended: kwin_wayland exited with status 134, killed by SIGABRT (signal 6)"
+            ),
             "{aborted}"
         );
         let refused = exit_report("1");
         assert!(
-            refused.starts_with("kwin_wayland exited with status 1 after creating"),
+            refused.starts_with("KWin has ended: kwin_wayland exited with status 1 after creating"),
             "{refused}"
         );
     }

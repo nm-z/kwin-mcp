@@ -24,7 +24,7 @@ const EIS_PATH: &str = "/org/kde/KWin/EIS/RemoteDesktop";
 /// Longer than the 500 ms after which each question used to be given up.
 const SLOW_ANSWER: Duration = Duration::from_millis(900);
 /// A budget that ends a search for a compositor that never answers early.
-const SHORT_START: u64 = 20;
+const SHORT_START: u64 = 15;
 
 struct Fixture(PathBuf);
 
@@ -265,7 +265,9 @@ fn a_compositor_that_exits_after_its_socket_is_reported_at_once() {
     let started = start_with("exits", stand_in, "exit", None);
     let message = started.message();
     assert!(
-        message.contains("kwin_wayland exited with status 7 after creating its Wayland socket"),
+        message.contains(
+            "KWin has ended: kwin_wayland exited with status 7 after creating its Wayland socket"
+        ),
         "{message}"
     );
     assert!(
@@ -297,16 +299,16 @@ fn a_compositor_that_answers_slowly_is_found() {
 
 #[test]
 #[ignore = "requires pasta, uinput and systemd user D-Bus"]
-fn a_compositor_that_leaves_questions_open_is_reported_as_silent() {
+fn a_compositor_that_leaves_questions_open_is_reported_as_not_answering() {
     let started = start_with("silent", stand_in, "silent", Some(SHORT_START));
     let message = started.message();
     assert!(
-        message.contains("kwin_wayland is alive (sleeping"),
+        message.contains("KWin does not answer: kwin_wayland is alive (sleeping"),
         "{message}"
     );
     assert!(
         message.contains("connected to the session bus as :")
-            && message.contains("has not answered for"),
+            && message.contains("has left a question open for"),
         "{message}"
     );
 }
@@ -317,19 +319,32 @@ fn a_compositor_without_the_interface_is_reported_with_its_plugins() {
     let started = start_with("plugins", stand_in, "plugins", Some(SHORT_START));
     let message = started.message();
     assert!(
-        message.contains("its eis plugin, which provides the interface, is not loaded (loaded: nightlight, screenshot)"),
+        message.contains("KWin has started without its input interface: ")
+            && message.contains("its eis plugin, which provides the interface, is not loaded (loaded: nightlight, screenshot)"),
         "{message}"
     );
 }
 
 #[test]
 #[ignore = "requires pasta, uinput and systemd user D-Bus"]
-fn a_compositor_that_never_joins_the_bus_is_reported_as_absent_there() {
+fn a_compositor_that_never_joins_the_bus_is_reported_as_still_starting() {
     let started = start_with("offbus", stand_in, "offbus", Some(SHORT_START));
     let message = started.message();
     assert!(
-        message.contains("kwin_wayland is alive (sleeping")
+        message.contains("KWin has not finished starting: kwin_wayland is alive (sleeping")
             && message.contains("but has not connected to the session bus"),
+        "{message}"
+    );
+}
+
+#[test]
+#[ignore = "requires pasta, uinput and systemd user D-Bus"]
+fn a_compositor_without_its_plugins_yet_is_reported_as_still_starting() {
+    let started = start_with("early", stand_in, "early", Some(SHORT_START));
+    let message = started.message();
+    assert!(
+        message.contains("KWin has not finished starting: kwin_wayland is alive (sleeping")
+            && message.contains("it does not list its plugins yet"),
         "{message}"
     );
 }
@@ -351,7 +366,9 @@ fn an_installed_kwin_killed_at_its_socket_is_reported_with_the_signal() {
     let started = start_with("killed", signalled_kwin("KILL"), "", None);
     let message = started.message();
     assert!(
-        message.contains("kwin_wayland exited with status 137, killed by SIGKILL (signal 9)"),
+        message.contains(
+            "KWin has ended: kwin_wayland exited with status 137, killed by SIGKILL (signal 9)"
+        ),
         "{message}"
     );
     assert!(
@@ -387,14 +404,9 @@ fn stand_in_compositor() {
             drop(bus);
         }
         "slow" => answer_slowly(),
-        "plugins" => {
-            let bus = zbus::blocking::connection::Builder::session()
-                .and_then(|builder| builder.serve_at("/Plugins", Plugins))
-                .and_then(zbus::blocking::connection::Builder::build)
-                .expect("serve on the session bus");
-            std::thread::sleep(RESPONSE_TIMEOUT);
-            drop(bus);
-        }
+        // Answers, but has nothing where KWin puts its plugins and its input.
+        "early" => serve("/KWin"),
+        "plugins" => serve("/Plugins"),
         other => panic!("unknown behavior {other}"),
     }
     std::thread::sleep(RESPONSE_TIMEOUT);
@@ -431,6 +443,15 @@ fn answer_slowly() {
         };
         sent.expect("answer a question");
     }
+}
+
+fn serve(path: &str) {
+    let bus = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.serve_at(path, Plugins))
+        .and_then(zbus::blocking::connection::Builder::build)
+        .expect("serve on the session bus");
+    std::thread::sleep(RESPONSE_TIMEOUT);
+    drop(bus);
 }
 
 struct Plugins;

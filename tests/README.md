@@ -45,9 +45,9 @@ on a path a session sees, such as under `/var/tmp`), and reports itself skipped
 otherwise.
 
 `tests/kwin_discovery_e2e.rs` covers `session_start` between KWin's ready
-Wayland socket and its input interface (#1067). A stand-in `kwin_wayland` exits,
-stays silent, answers slowly, lacks its input plugin or never joins the session
-bus there, and the installed KWin is stopped or killed at its socket. No case
+Wayland socket and its input interface (#1067). A stand-in `kwin_wayland` ends,
+does not finish starting, does not answer, answers slowly or lacks its input
+plugin there, and the installed KWin is stopped or killed at its socket. No case
 needs a GPU. What a hung graphics driver does to KWin is not covered: the test
 of the message for it uses made-up facts. Run it with
 `cargo test --test kwin_discovery_e2e -- --ignored`.

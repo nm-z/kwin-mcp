@@ -765,7 +765,7 @@ the failed session's workdir.
 4. Host discovers KWin's unique name by asking every connection for the EIS interface
 5. Host `kwin_conn` connects to KWin via unique name for EIS/screenshots/scripting
 
-KWin creates its Wayland socket before it opens the GPU and loads its plugins, so step 4 is where a KWin that dies or blocks in between shows. `session_start` then reports KWin's exit status at once, or, when the time is up, whether KWin is alive, its process state and kernel wait, whether it reached the session bus and what it answered there. The wait is 30 seconds, or longer when `startup_timeout_seconds` is larger.
+KWin creates its Wayland socket before it opens the GPU and loads its plugins, so step 4 is where a KWin that dies or blocks in between shows. `session_start` then names the cause: KWin has ended (at once, with its exit status or signal), has not finished starting, does not answer, or has started without its input interface. The last three come when the time is up, with KWin's process state and kernel wait and what it answered on the session bus. The wait is 30 seconds, or longer when `startup_timeout_seconds` is larger.
 
 This lets KCMs (like Mouse settings) see our virtual devices under `org.kde.KWin`, while the MCP server talks to the real KWin compositor via its unique bus name.
 
