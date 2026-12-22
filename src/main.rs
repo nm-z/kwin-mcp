@@ -8525,7 +8525,8 @@ impl KwinMcp {
             Some(Ok(None)) => {
                 let report =
                     viewer_report(&session.host_xdg_dir, session.viewer_child.as_mut(), None);
-                if report["state"] == "unavailable" || report["input_activity_reporting"] != true {
+                // One that still starts has no window that takes input.
+                if report["state"] == "unavailable" {
                     return Err(format!(
                         "The open viewer cannot report current input activity: {}. Let the user's current interaction finish, then call viewer_open to refresh it before sending agent input.",
                         report["reason"]
@@ -12547,7 +12548,8 @@ fn recent_viewer_input(
 }
 const VIEWER_INPUT_CHECK_INTERVAL: Duration = Duration::from_millis(20);
 /// How long viewer_open waits for the first successful host render submission
-/// before reporting the viewer as still starting.
+/// before reporting the viewer as still starting. It ends no viewer: one that
+/// cannot show a picture ends itself and says why (`Start` in kwin-viewer).
 const VIEWER_READY_WAIT: Duration = Duration::from_secs(6);
 const VIEWER_READY_POLL: Duration = Duration::from_millis(50);
 const VIEWER_STATUS_STALE_AFTER: Duration = Duration::from_secs(3);
@@ -12831,13 +12833,29 @@ fn viewer_report(
         "failed" | "closed" => {
             serde_json::json!({"state": "unavailable", "reason": field("detail"), "pid": child.id(), "log": log})
         }
-        phase => serde_json::json!({
-            "state": "starting",
-            "phase": if phase.is_empty() { "launching" } else { phase },
-            "pid": child.id(),
-            "log": log,
-            "input_activity_reporting": input_activity_reporting,
-        }),
+        _ => {
+            let mut phase = field("detail");
+            if phase.is_empty() {
+                phase = "launching".to_owned();
+            }
+            if let Ok(stream) = std::fs::read_to_string(host_xdg_dir.join("viewer-pipewire.json")) {
+                phase.push_str(&format!("; last PipeWire state: {}", stream.trim()));
+            }
+            serde_json::json!({
+                "state": "starting", "phase": phase, "pid": child.id(), "log": log,
+            })
+        }
+    }
+}
+
+/// The status of a viewer_open that ends with `viewer`, which was there before
+/// the call when it is `reused`.
+fn opened_status(viewer: &serde_json::Value, reused: bool) -> &'static str {
+    match viewer["state"].as_str() {
+        Some("unavailable") => "unavailable",
+        Some("starting") => "starting",
+        _ if reused => "already_open",
+        _ => "opened",
     }
 }
 
@@ -12859,7 +12877,7 @@ fn viewer_summary(report: &serde_json::Value) -> String {
         "ready" => "viewer=ready".to_owned(),
         "closed" => "viewer=closed".to_owned(),
         "starting" => format!(
-            "viewer=starting ({})",
+            "viewer=starting ({}). It goes on without this call: the next results say when it shows the session, or why it ended. viewer_open waits for it again",
             report["phase"].as_str().unwrap_or_default()
         ),
         state => format!(
@@ -20106,7 +20124,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "viewer_open",
-        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. It opens a new viewer only when your last call to this session was a screenshot that succeeded and whose image you have received: call viewer_open in a later response than the screenshot, never in the same one. Otherwise it returns not_opened with the reason, and you can call it again. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). Later results carry the viewer's state, also how and when it ended. Run the result's on_end command in the background: it returns the moment the viewer ends."
+        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. It opens a new viewer only when your last call to this session was a screenshot that succeeded and whose image you have received: call viewer_open in a later response than the screenshot, never in the same one. Otherwise it returns not_opened with the reason, and you can call it again. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, starting when that takes over 6 s and the viewer goes on, or unavailable with the startup failure. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). Later results carry the viewer's state, also how and when it ended. Run the result's on_end command in the background: it returns the moment the viewer ends."
     )]
     async fn viewer_open(
         &self,
@@ -20194,7 +20212,7 @@ impl KwinMcp {
                 drop(guard);
                 return Ok(viewer_not_opened(&peer, reason).await);
             }
-            if remote_window && frames.is_none() {
+            if remote_window && frames.is_none() && !reuse {
                 let viewer = serde_json::json!({
                     "state": "unavailable",
                     "reason": "no frame socket is open for this session; the server that started it opens one when its viewer_open is called",
@@ -20286,41 +20304,19 @@ impl KwinMcp {
         let mut child = sess.viewer_child.take();
         let unavailable = sess.viewer_unavailable.clone();
         drop(guard);
-        let mut viewer = match child.as_mut() {
+        let viewer = match child.as_mut() {
             Some(child) if unavailable.is_none() => wait_for_viewer(&host_xdg_dir, child).await,
             _ => viewer_report(&host_xdg_dir, None, unavailable.as_deref()),
         };
-        if viewer["state"] == "starting" {
-            let pipewire = std::fs::read_to_string(host_xdg_dir.join("viewer-pipewire.json"))
-                .unwrap_or_else(|_| "not connected".to_owned());
-            let reason = format!(
-                "viewer did not submit a frame within {} seconds; last PipeWire state: {}",
-                VIEWER_READY_WAIT.as_secs(),
-                pipewire.trim()
-            );
-            if let Some(stalled) = child.take() {
-                tokio::task::spawn_blocking(move || {
-                    end_viewer(stalled, viewer_end::Plan::Replaced, "stalled viewer")
-                })
-                .await
-                .map_err(|error| KwinError::Msg(format!("viewer cleanup task failed: {error}")))?;
-            }
-            std::fs::write(
-                host_xdg_dir.join(VIEWER_STATUS_FILE),
-                serde_json::json!({"state":"failed","detail":reason}).to_string(),
-            )
-            .map_err(KwinError::from)?;
-            viewer = serde_json::json!({"state":"unavailable","reason":reason,"log":host_xdg_dir.join("viewer.log")});
-        }
+        // It has said why it failed and is leaving. No plan is made for its
+        // end, so whoever waits for it gets that reason.
         if viewer["state"] == "unavailable"
             && let Some(mut failed) = child.take()
             && matches!(failed.try_wait(), Ok(None))
         {
-            tokio::task::spawn_blocking(move || {
-                end_viewer(failed, viewer_end::Plan::Replaced, "failed viewer")
-            })
-            .await
-            .map_err(|error| KwinError::Msg(format!("viewer cleanup task failed: {error}")))?;
+            tokio::task::spawn_blocking(move || terminate_child(failed, false, "failed viewer"))
+                .await
+                .map_err(|error| KwinError::Msg(format!("viewer cleanup task failed: {error}")))?;
         }
         let mut guard = self.session.write().await;
         match guard
@@ -20340,13 +20336,7 @@ impl KwinMcp {
             }
         }
         drop(guard);
-        let status = if viewer["state"] == "unavailable" {
-            "unavailable"
-        } else if reused {
-            "already_open"
-        } else {
-            "opened"
-        };
+        let status = opened_status(&viewer, reused);
         let result = structured_result(
             &peer,
             format!("viewer {status}: {}", viewer_summary(&viewer)),
@@ -29006,20 +28996,24 @@ impl SessionRouter {
             .or_insert_with(|| RemoteViewer::new(id));
         // An open window stays, and the session's machine takes the new title.
         if let Some(child) = viewer.child.as_mut() {
-            let shown = viewer_report(&viewer.dir, Some(child), None);
-            if shown["state"] == "ready" {
+            let mut shown = viewer_report(&viewer.dir, Some(child), None);
+            if shown["state"] != "unavailable" {
+                // The frame sender there waits for a window that still starts.
                 let sending = self
                     .remote
                     .call(listener, host, request.clone())
                     .await
                     .ok()
                     .and_then(|result| result.structured_content)
-                    .is_some_and(|data| data["status"] == "already_open");
-                if sending {
+                    .is_some_and(|data| {
+                        matches!(data["status"].as_str(), Some("already_open" | "starting"))
+                    });
+                shown = viewer_report(&viewer.dir, Some(child), None);
+                if sending && shown["state"] != "unavailable" {
                     let failed = clipboard_for_viewer(&self.clipboards, clipboard).await;
                     let result = remote_viewer_result(
                         peer,
-                        "already_open",
+                        opened_status(&shown, true),
                         with_path(shown, &viewer.dir),
                         host,
                     );
@@ -29076,7 +29070,7 @@ impl SessionRouter {
             }
         }
         // Returns once the frame sender there saw this window present a frame,
-        // or with the reason it could not.
+        // while it still waits for that, or with the reason it could not.
         let sender = self.remote.call(listener, host, request).await;
         let refused = match &sender {
             Err(error) => Some(error.message.to_string()),
@@ -29085,7 +29079,9 @@ impl SessionRouter {
                 .as_ref()
                 .map(|data| &data["viewer"])
             {
-                Some(sender) if sender["state"] == "ready" => None,
+                Some(sender) if matches!(sender["state"].as_str(), Some("ready" | "starting")) => {
+                    None
+                }
                 Some(sender) => Some(
                     sender["reason"]
                         .as_str()
@@ -29099,23 +29095,12 @@ impl SessionRouter {
         let log = viewer.dir.join("viewer.log");
         let mut shown = viewer_report(&viewer.dir, Some(&mut child), None);
         // A window that already exited names its own reason.
-        if shown["state"] != "unavailable" {
-            shown = match refused {
-                None => wait_for_viewer(&viewer.dir, &mut child).await,
-                Some(reason) => serde_json::json!({
-                    "state": "unavailable",
-                    "reason": format!("{host} sent no frames: {reason}"),
-                    "log": log,
-                }),
-            };
-        }
-        if shown["state"] == "starting" {
+        if shown["state"] != "unavailable"
+            && let Some(reason) = refused
+        {
             shown = serde_json::json!({
                 "state": "unavailable",
-                "reason": format!(
-                    "viewer did not submit a frame within {} seconds",
-                    VIEWER_READY_WAIT.as_secs()
-                ),
+                "reason": format!("{host} sent no frames: {reason}"),
                 "log": log,
             });
         }
@@ -29135,7 +29120,8 @@ impl SessionRouter {
             return Ok(remote_viewer_result(peer, "unavailable", shown, host).await);
         }
         viewer.child = Some(child);
-        let result = remote_viewer_result(peer, "opened", with_path(shown, &viewer.dir), host);
+        let status = opened_status(&shown, false);
+        let result = remote_viewer_result(peer, status, with_path(shown, &viewer.dir), host);
         Ok(with_clipboard(result.await, clipboard_failed))
     }
     /// viewer_close for a session on another machine: closes the window here,
@@ -29766,7 +29752,10 @@ impl SessionRouter {
         let Some(data) = done.structured_content.as_ref() else {
             return;
         };
-        if !matches!(data["status"].as_str(), Some("opened" | "already_open")) {
+        if !matches!(
+            data["status"].as_str(),
+            Some("opened" | "already_open" | "starting")
+        ) {
             return;
         }
         let pid = data["viewer"]["pid"].as_u64().map(u32::try_from);
@@ -29798,6 +29787,15 @@ impl SessionRouter {
         peer: rmcp::Peer<rmcp::RoleServer>,
     ) {
         let router = self.clone();
+        if !open.shown() {
+            let (session, open, peer) = (session.clone(), open.clone(), peer.clone());
+            tokio::spawn(async move {
+                if open.first_picture().await {
+                    let state = viewer_end::State::Open(open);
+                    Self::notify(&peer, &session, state.line(), state.report()).await;
+                }
+            });
+        }
         tokio::spawn(async move {
             let end = match open.owner {
                 Some(owner) => viewer_end_of(owner, &session)
@@ -29983,13 +29981,23 @@ impl SessionRouter {
             if end.reason == viewer_end::Reason::ClosedByAgent {
                 continue;
             }
-            let notice = rmcp::model::LoggingMessageNotificationParam::new(
-                rmcp::model::LoggingLevel::Notice,
-                serde_json::json!({"session_id": session, "text": end.line(), "viewer": end}),
-            )
-            .with_logger("viewer");
-            let _ = peer.notify_logging_message(notice).await;
+            Self::notify(&peer, &session, end.line(), serde_json::json!(end)).await;
         }
+    }
+
+    /// One notification about the viewer of `session` to this server's client.
+    async fn notify(
+        peer: &rmcp::Peer<rmcp::RoleServer>,
+        session: &str,
+        text: String,
+        viewer: serde_json::Value,
+    ) {
+        let notice = rmcp::model::LoggingMessageNotificationParam::new(
+            rmcp::model::LoggingLevel::Notice,
+            serde_json::json!({"session_id": session, "text": text, "viewer": viewer}),
+        )
+        .with_logger("viewer");
+        let _ = peer.notify_logging_message(notice).await;
     }
 
     /// Sessions this server uses without holding their desktop: started on

@@ -1193,6 +1193,81 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
     std::fs::remove_dir_all(home).expect("remove the test HOME");
 }
 
+// #1112: the window on this machine gets no CPU time while it starts. Neither
+// this server nor the session's machine ends it, and the next viewer_open
+// finds the same window.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Konsole, Vulkan, and input devices"]
+fn a_remote_viewer_that_starts_slowly_is_left_to_start() {
+    let home = home_with_secret("slow", "shared-secret-0123456789");
+    let desk = Desk::start(&home, 1600, 1000);
+    let listener = Listener::start(&home, &[]);
+    let host = listener.address.clone();
+    let mut server = Server::start(&home, "server", Some(&desk.display()), None);
+    let (session, workdir) = server.start_session(json!({"host":host, "width":1280, "height":720}));
+    server.tool(
+        "launch_app",
+        json!({"session_id":session, "command":scrolling_text(3600, 1), "window_timeout_seconds":40}),
+    );
+    // Held between its frame socket and its first picture.
+    let holding = std::thread::spawn({
+        let home = home.clone();
+        move || {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while Instant::now() < deadline {
+                for (pid, command) in viewers_under(&home) {
+                    let log = command
+                        .split_once(" --stream ")
+                        .and_then(|(_, rest)| rest.split(' ').nth(1))
+                        .and_then(|dir| {
+                            std::fs::read_to_string(Path::new(dir).join("viewer.log")).ok()
+                        });
+                    if log.is_some_and(|log| log.contains("waiting for a size for its window")) {
+                        signal(pid, "STOP");
+                        return pid;
+                    }
+                }
+            }
+            panic!("no viewer waited for its window");
+        }
+    });
+    let shown = server.open_viewer(json!({"session_id":session}));
+    let held = holding.join().expect("the viewer's process");
+    for shown in [
+        shown,
+        server.tool("viewer_open", json!({"session_id":session})),
+    ] {
+        assert_eq!(shown["status"], "starting", "{shown}");
+        assert_eq!(shown["viewer"]["state"], "starting", "{shown}");
+        assert_eq!(shown["viewer"]["pid"], held, "{shown}");
+        assert_eq!(shown["host"], host, "{shown}");
+    }
+
+    signal(held, "CONT");
+    let mut again = Value::Null;
+    for _ in 0..5 {
+        again = server.tool("viewer_open", json!({"session_id":session}));
+        if again["status"] != "starting" {
+            break;
+        }
+    }
+    let viewer = Viewer::opened(&again, "already_open", &host);
+    assert_eq!(viewer.pid, held, "another window took its place: {again}");
+    let sender = sender_pid(&workdir);
+    wait_for("frames, presented", Duration::from_secs(10), || {
+        (viewer.frames() > 0 && viewer.count("presented") > 0).then_some(())
+    });
+    let closed = server.tool("viewer_close", json!({"session_id":session}));
+    assert_eq!(closed["status"], "closed", "{closed}");
+    stopped("the viewer to exit after viewer_close", viewer.pid);
+    stopped("the sender to stop after viewer_close", sender);
+    server.tool("session_stop", json!({"session_id":session}));
+    desk.stop();
+    drop(server);
+    drop(listener);
+    std::fs::remove_dir_all(home).expect("remove the test HOME");
+}
+
 /// The process that would reap `pid`.
 fn parent(pid: u64) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
