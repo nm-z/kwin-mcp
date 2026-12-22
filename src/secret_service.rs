@@ -6,7 +6,9 @@
 //! `org.freedesktop.secrets` on their session bus. A session's bus had no such
 //! name, so they were signed out and offered to keep a new token in a plain text
 //! file (#870). This module serves the name on the session's private bus, beside
-//! the session wallet, under the wallet's rules:
+//! the session wallet. It starts empty and the host's service is not contacted
+//! (#1071), unless `session_start` is called with `host_secrets`. Then the
+//! wallet's rules hold for the copy:
 //!
 //! - the host is contacted once, at `session_start`, for a read-only copy: only
 //!   `OpenSession("plain")`, property reads, `GetSecrets` and `Session.Close`
@@ -91,7 +93,8 @@ struct Collection {
     items: BTreeMap<u64, Item>,
 }
 
-/// The keyring the session sees: the host copy plus the session's own changes.
+/// The keyring the session sees: the host copy, when one was asked for, plus the
+/// session's own changes.
 /// It has no `Debug`: secrets must not reach a log.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Store {

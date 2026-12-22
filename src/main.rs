@@ -746,6 +746,11 @@ mod wallet_mediator {
     //! every call is answered from memory. Writes land in the session's copy only
     //! and vanish with the session.
     //!
+    //! The snapshot holds the browsers' own storage keys (BROWSER_KEYS) and
+    //! nothing else: the copied profiles' cookies and saved logins are encrypted
+    //! with them. Every other entry is copied only for `session_start`
+    //! `host_secrets` (#1071).
+    //!
     //! The snapshot is taken so that it cannot disturb the host:
     //!
     //! - it never starts a service: `org.kde.ksecretd` must already own its name,
@@ -763,7 +768,7 @@ mod wallet_mediator {
     //!   and Chrome then drops every cookie it cannot decrypt).
 
     use futures::StreamExt;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use zbus::message::Type as MessageType;
@@ -802,6 +807,51 @@ mod wallet_mediator {
     struct Entry {
         kind: i32,
         data: Vec<u8>,
+    }
+
+    /// Folder and entry under which each Chromium-family browser keeps the key
+    /// its profile is encrypted with. Edge uses Chromium's and Vivaldi Chrome's.
+    const BROWSER_KEYS: &[(&str, &str)] = &[
+        ("Chrome Keys", "Chrome Safe Storage"),
+        ("Chromium Keys", "Chromium Safe Storage"),
+        ("Brave Keys", "Brave Safe Storage"),
+    ];
+
+    /// Which entries of the host wallet a session gets.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Scope {
+        /// The entries BROWSER_KEYS names.
+        BrowserKeys,
+        /// Every entry.
+        Everything,
+    }
+
+    impl Scope {
+        /// `session_start`'s reason for a copy of `wallet`, read from `source`.
+        fn describe(self, wallet: &Wallet, source: &str) -> String {
+            let entries = wallet.entry_count();
+            match self {
+                Self::Everything => {
+                    format!("session-local copy of host wallet {source}: {entries} entries")
+                }
+                Self::BrowserKeys if entries == 0 => {
+                    format!(
+                        "host wallet {source} holds no browser storage key; the session wallet starts empty"
+                    )
+                }
+                Self::BrowserKeys => {
+                    let keys: Vec<&str> = wallet
+                        .folders
+                        .values()
+                        .flat_map(|entries| entries.keys().map(String::as_str))
+                        .collect();
+                    format!(
+                        "only the browsers' own storage keys were copied from host wallet {source}: {}",
+                        keys.join(", ")
+                    )
+                }
+            }
+        }
     }
 
     /// The wallet the session sees: the host snapshot plus the session's own writes.
@@ -995,10 +1045,14 @@ mod wallet_mediator {
     }
 
     /// Take the one read-only snapshot of the host wallet, or say why not.
-    pub async fn snapshot(host: &zbus::Connection, runtime: &std::path::Path) -> Snapshot {
+    pub async fn snapshot(
+        host: &zbus::Connection,
+        runtime: &std::path::Path,
+        scope: Scope,
+    ) -> Snapshot {
         let guarded = async {
             let slot = HostSlot::take(runtime).await?;
-            let outcome = snapshot_locked(host, &slot).await;
+            let outcome = snapshot_locked(host, &slot, scope).await;
             drop(slot);
             Ok::<_, String>(outcome)
         };
@@ -1012,7 +1066,7 @@ mod wallet_mediator {
         }
     }
 
-    async fn snapshot_locked(host: &zbus::Connection, slot: &HostSlot) -> Snapshot {
+    async fn snapshot_locked(host: &zbus::Connection, slot: &HostSlot, scope: Scope) -> Snapshot {
         // Diagnostic switch: read from ksecretd even while kwalletd6 answers, to
         // exercise the fallback.
         let why = if std::env::var_os(FROM_SECRET_SERVICE_ENV).is_some() {
@@ -1023,7 +1077,9 @@ mod wallet_mediator {
                 KWALLETD_BACKOFF.as_secs()
             )
         } else {
-            let why = match tokio::time::timeout(SNAPSHOT_TIMEOUT, read_via_kwalletd(host)).await {
+            let why = match tokio::time::timeout(SNAPSHOT_TIMEOUT, read_via_kwalletd(host, scope))
+                .await
+            {
                 Ok(Ok(snapshot)) => {
                     slot.mark_kwalletd(false);
                     return snapshot;
@@ -1035,7 +1091,9 @@ mod wallet_mediator {
             slot.mark_kwalletd(true);
             why
         };
-        match tokio::time::timeout(SNAPSHOT_TIMEOUT, read_via_secret_service(host, &why)).await {
+        match tokio::time::timeout(SNAPSHOT_TIMEOUT, read_via_secret_service(host, &why, scope))
+            .await
+        {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(Failure::Refused(reason) | Failure::Unreachable(reason))) => {
                 refused(format!("{why}; {reason}"))
@@ -1044,7 +1102,7 @@ mod wallet_mediator {
         }
     }
 
-    async fn read_via_kwalletd(host: &zbus::Connection) -> Result<Snapshot, Failure> {
+    async fn read_via_kwalletd(host: &zbus::Connection, scope: Scope) -> Result<Snapshot, Failure> {
         if !name_has_owner(host, SECRET_BACKEND).await {
             return Err(Failure::Refused(format!(
                 "{SECRET_BACKEND} is not running on the host; kwin-mcp does not start it"
@@ -1105,14 +1163,11 @@ mod wallet_mediator {
                 }
                 Err(error) => return Err(Failure::Unreachable(format!("open: {error}"))),
             };
-        let copied = copy_entries(&proxy, handle, &name).await;
+        let copied = copy_entries(&proxy, handle, &name, scope).await;
         // The snapshot's own handle is always released, whatever the copy did.
         let _ = host_call::<_, i32>(&proxy, "close", &(handle, false, SNAPSHOT_APP)).await;
         let wallet = copied.map_err(Failure::Unreachable)?;
-        let reason = format!(
-            "session-local copy of host wallet '{name}': {} entries",
-            wallet.entry_count()
-        );
+        let reason = scope.describe(&wallet, &format!("'{name}'"));
         Ok(Snapshot {
             wallet: Some(wallet),
             reason,
@@ -1171,6 +1226,7 @@ mod wallet_mediator {
     async fn read_via_secret_service(
         host: &zbus::Connection,
         why: &str,
+        scope: Scope,
     ) -> Result<Snapshot, Failure> {
         use std::collections::HashMap;
         use zbus::zvariant::{OwnedObjectPath, Value};
@@ -1206,10 +1262,25 @@ mod wallet_mediator {
         )
         .await
         .map_err(unreachable_error("ksecretd collection proxy"))?;
-        let items: Vec<OwnedObjectPath> = collection
-            .get_property("Items")
-            .await
-            .map_err(unreachable_error("Items"))?;
+        let items: Vec<OwnedObjectPath> = match scope {
+            Scope::Everything => collection
+                .get_property("Items")
+                .await
+                .map_err(unreachable_error("Items"))?,
+            // Asking by name keeps every other secret out of this process too.
+            Scope::BrowserKeys => {
+                let mut items = Vec::new();
+                for (folder, key) in BROWSER_KEYS {
+                    let named = HashMap::from([("server", *folder), ("user", *key)]);
+                    let found: Vec<OwnedObjectPath> =
+                        host_call(&collection, "SearchItems", &(named,))
+                            .await
+                            .map_err(unreachable_error("SearchItems"))?;
+                    items.extend(found);
+                }
+                items
+            }
+        };
         if items.len() > MAX_ENTRIES {
             return Err(Failure::Refused(
                 "host wallet is too large to copy into a session".to_owned(),
@@ -1306,8 +1377,11 @@ mod wallet_mediator {
             conflicts += usize::from(previous.is_some_and(|previous| previous.data != entry.data));
         }
         let reason = format!(
-            "session-local copy of host wallet '{DEFAULT_WALLET}' read from ksecretd because {why}: {} entries{}",
-            wallet.entry_count(),
+            "{}{}",
+            scope.describe(
+                &wallet,
+                &format!("'{DEFAULT_WALLET}' (read from ksecretd because {why})")
+            ),
             if conflicts > 0 {
                 format!(
                     " ({conflicts} duplicate name(s) held different values; the newest was used)"
@@ -1326,6 +1400,7 @@ mod wallet_mediator {
         proxy: &zbus::Proxy<'_>,
         handle: i32,
         name: &str,
+        scope: Scope,
     ) -> Result<Wallet, String> {
         let describe = |what: &str, error: zbus::Error| format!("{what}: {error}");
         let mut wallet = Wallet {
@@ -1333,25 +1408,41 @@ mod wallet_mediator {
             folders: BTreeMap::new(),
         };
         let (mut entries, mut bytes) = (0usize, 0usize);
-        // kwalletd6 over a Secret Service backend lists a folder once per item it
-        // holds (2848 names for 17 folders on the dev machine), so names are
-        // deduplicated before each is read.
-        let folders: std::collections::BTreeSet<String> =
-            host_call::<_, Vec<String>>(proxy, "folderList", &(handle, SNAPSHOT_APP))
-                .await
-                .map_err(|e| describe("folderList", e))?
-                .into_iter()
-                .collect();
-        for folder in folders {
-            let keys: std::collections::BTreeSet<String> = host_call::<_, Vec<String>>(
-                proxy,
-                "entryList",
-                &(handle, folder.as_str(), SNAPSHOT_APP),
-            )
-            .await
-            .map_err(|e| describe("entryList", e))?
-            .into_iter()
-            .collect();
+        let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        match scope {
+            Scope::BrowserKeys => {
+                for (folder, key) in BROWSER_KEYS {
+                    let args = (handle, *folder, *key, SNAPSHOT_APP);
+                    if host_call(proxy, "hasEntry", &args)
+                        .await
+                        .map_err(|e| describe("hasEntry", e))?
+                    {
+                        wanted
+                            .entry((*folder).to_owned())
+                            .or_default()
+                            .insert((*key).to_owned());
+                    }
+                }
+            }
+            Scope::Everything => {
+                // kwalletd6 over a Secret Service backend lists a folder once per
+                // item it holds, so names are deduplicated before each is read.
+                let folders: BTreeSet<String> =
+                    host_call::<_, Vec<String>>(proxy, "folderList", &(handle, SNAPSHOT_APP))
+                        .await
+                        .map_err(|e| describe("folderList", e))?
+                        .into_iter()
+                        .collect();
+                for folder in folders {
+                    let args = (handle, folder.as_str(), SNAPSHOT_APP);
+                    let keys = host_call::<_, Vec<String>>(proxy, "entryList", &args)
+                        .await
+                        .map_err(|e| describe("entryList", e))?;
+                    wanted.insert(folder, keys.into_iter().collect());
+                }
+            }
+        }
+        for (folder, keys) in wanted {
             let mut copy = BTreeMap::new();
             for key in keys {
                 let args = (handle, folder.as_str(), key.as_str(), SNAPSHOT_APP);
@@ -4357,6 +4448,25 @@ const HOST_SECRET_ENTRIES: &[&str] = &["bus", "keyring", "p11-kit"];
 /// is not running, and systemd is not a desktop process.
 const HOST_MEDIA_ENTRIES: &[&str] = &["pipewire-0", "pipewire-0-manager", "pulse"];
 
+/// Directories below the user's data directory in which gnome-keyring and
+/// KWallet keep their files. A session sees them empty (#1071).
+const HOST_SECRET_STORES: &[&str] = &["keyrings", "kwalletd"];
+
+/// The HOST_SECRET_STORES this host has, symlinks resolved.
+fn host_secret_stores(target: &Path) -> Vec<PathBuf> {
+    let named = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty());
+    let mut stores: Vec<PathBuf> = [Some(target.join(".local/share")), named.map(PathBuf::from)]
+        .into_iter()
+        .flatten()
+        .flat_map(|data| HOST_SECRET_STORES.iter().map(move |name| data.join(name)))
+        .filter_map(|store| std::fs::canonicalize(store).ok())
+        .filter(|store| store.is_dir())
+        .collect();
+    stores.sort();
+    stores.dedup();
+    stores
+}
+
 /// Whether `relative`, a path below the host user runtime directory, is one
 /// of the entries a session never reaches.
 fn hidden_host_runtime_entry(relative: &Path) -> bool {
@@ -6164,13 +6274,14 @@ fn validate_host_write_paths(
         std::fs::canonicalize(target).map_err(|error| anyhow::anyhow!("resolve HOME: {error}"))?;
     // These paths are hidden by later tmpfs mounts. Sharing any part of them
     // would report live host writes while silently masking the selected state.
-    let private_dirs = [
+    let mut private_dirs = vec![
         session_disk_root(),
         host_runtime.to_path_buf(),
         kwin_mcp::browser_cookies::state_root()?,
         kwin_mcp::page_storage::state_root()?,
         target.join(BROWSER_CACHE_DIR),
     ];
+    private_dirs.extend(host_secret_stores(target));
     for path in &host_write_paths {
         let relative = path.strip_prefix(target).ok();
         let resolved = std::fs::canonicalize(path).ok();
@@ -6195,7 +6306,7 @@ fn validate_host_write_paths(
                 .any(|private| path.starts_with(private) || private.starts_with(path))
         {
             anyhow::bail!(
-                "host_write_paths requires existing directories strictly under HOME, without symlinks, '.', '..', browser profiles/cache, saved browser cookies, session storage or host runtime (including their ancestors and descendants): {}",
+                "host_write_paths requires existing directories strictly under HOME, without symlinks, '.', '..', browser profiles/cache, saved browser cookies, session storage, wallet or keyring files, or host runtime (including their ancestors and descendants): {}",
                 path.display()
             );
         }
@@ -6301,6 +6412,7 @@ fn prepare_host_view(
     if disk_root.starts_with(target) {
         overlay_plan.empty_dirs.push(disk_root);
     }
+    overlay_plan.empty_dirs.extend(host_secret_stores(target));
     service.host_step("reading host unix sockets (/proc/net/unix)")?;
     overlay_plan
         .expose_sockets(target, host_runtime, host_xdg_dir, &inventory, service)
@@ -16769,9 +16881,17 @@ struct SessionStartParams {
     /// Writes persist on the host, including SQLite databases and WAL sidecars.
     /// For live Codex state, pass the absolute path to ~/.codex. Omit for isolation.
     /// HOME itself and symlinked paths are rejected. Selections cannot overlap
-    /// browser profiles/cache, saved browser cookies, session storage or host runtime.
+    /// browser profiles/cache, saved browser cookies, session storage, wallet or
+    /// keyring files, or host runtime.
     /// Existing host Unix sockets in these directories remain blocked.
     host_write_paths: Option<Vec<PathBuf>>,
+    /// true copies every unlocked item of the user's KWallet and Secret Service,
+    /// secrets included, for all programs of the session. Only for a program that
+    /// needs a sign-in stored there. Default false: the session's keyring starts
+    /// empty and its wallet holds the browsers' own storage keys, which the
+    /// browser profile copy needs.
+    #[serde(default)]
+    host_secrets: bool,
     /// Free space in MiB the disk-backed HOME overlay needs under
     /// ${XDG_CACHE_HOME:-~/.cache}/kwin-mcp before startup. Default 2048. A lower
     /// value starts on a fuller disk, but session HOME writes fail once it fills.
@@ -17745,6 +17865,7 @@ impl rmcp::ServerHandler for KwinMcp {
                 Sessions are independent and can run side by side. Each session_start creates a fresh desktop with a new copy of the host profile. If the user signs in to a site on the host after a session started, start another session to get a profile copy with that login; do not stop the old session for this. \
                 launch_app's Chrome runs on a session copy of the account holder's signed-in profile: sites open signed in, and using those sign-ins is intended. \
                 At browser logins, select saved-credential autofill without reading or typing its value; otherwise show the entry and open the viewer. \
+                Other programs find an empty keyring; session_start host_secrets=true copies the user's. \
                 Clipboards are separate: the viewer copies and pastes with this server's desktop clipboard, which clipboard_write target=host fills; target=session is the agent's. \
                 Chrome file chooser: click the file input, ctrl+l, type the absolute session path, alt+o; for folders click its top-right button, not alt+o. Enter in the location bar cancels. \
                 Mouse/screenshot coordinates are 1:1 pixels from the active window's top-left. For crop region=[x1,y1,x2,y2], image (px,py) maps to mouse (px+x1,py+y1). \
@@ -17762,7 +17883,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session to get a profile copy with that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session to get a profile copy with that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
     )]
     async fn session_start(
         &self,
@@ -18098,6 +18219,7 @@ impl KwinMcp {
             }
         }
         let host_write_paths = params.host_write_paths.unwrap_or_default();
+        let host_secrets = params.host_secrets;
         let disk_min_free = match params.disk_min_free_mib {
             None => SESSION_DISK_MIN_FREE,
             Some(mib) => mib
@@ -18308,8 +18430,8 @@ impl KwinMcp {
             Err(error) => return cleanup_err(format!("system D-Bus proxy: {error:#}"), &mut startup),
         }
         // Session apps reach KWallet through a session-local service on a private
-        // bus (see wallet_mediator): a one-time guarded snapshot of the host
-        // wallet, then answers from memory; the host is never contacted again.
+        // bus (see wallet_mediator): a one-time guarded snapshot of the browsers'
+        // keys, then answers from memory; the host is never contacted again.
         self.set_start_stage("starting the KWallet mediator");
         let wallet_bus_config = host_xdg_dir.join("kwallet-bus.conf");
         if let Err(error) = std::fs::write(
@@ -18360,11 +18482,20 @@ impl KwinMcp {
         };
         // The one and only host contact: a guarded read-only snapshot. The
         // session is then served from memory and never reaches the host wallet.
+        let wallet_scope = if host_secrets {
+            wallet_mediator::Scope::Everything
+        } else {
+            wallet_mediator::Scope::BrowserKeys
+        };
         let (wallet_snapshot, secret_snapshot) = match host_bus {
             Ok(host_bus) => {
-                let wallet = wallet_mediator::snapshot(&host_bus, &host_runtime).await;
+                let wallet =
+                    wallet_mediator::snapshot(&host_bus, &host_runtime, wallet_scope).await;
                 // The same rules for the host's Secret Service (see secret_service).
                 let secrets = match std::env::var(secret_service::HOST_ADDRESS_ENV) {
+                    _ if !host_secrets => secret_service::empty(
+                        "the host's keyring is copied only with session_start host_secrets=true",
+                    ),
                     Ok(address) => match zbus::connection::Builder::address(address.as_str()) {
                         Ok(builder) => match builder.build().await {
                             Ok(bus) => secret_service::snapshot(&bus, &host_runtime).await,
@@ -19297,7 +19428,11 @@ impl KwinMcp {
             "security_key_warning": security_key_warning,
             "browsers": browsers,
             "wallet": {
-                "mode": if wallet_snapshot.wallet.is_some() { "session-local copy" } else { "disabled" },
+                "mode": match (&wallet_snapshot.wallet, wallet_scope) {
+                    (None, _) => "disabled",
+                    (Some(_), wallet_mediator::Scope::BrowserKeys) => "browser keys only",
+                    (Some(_), wallet_mediator::Scope::Everything) => "session-local copy",
+                },
                 "entries": wallet_snapshot.wallet.as_ref().map_or(0, wallet_mediator::Wallet::entry_count),
                 "reason": wallet_snapshot.reason,
             },
@@ -28293,7 +28428,7 @@ impl rmcp::ServerHandler for SessionRouter {
             .enable_logging()
             .build();
         info.instructions = Some(format!(
-            "{} Each session_start creates a new desktop; keep its ID. Use session_attach only for an existing session the user explicitly authorized; it creates no desktop and transfers no lifecycle ownership. Same-user local owners receive forwarded calls after PID/UID checks; session_list is process-local. Dead handles cannot resume: errors report lifecycle/recovery details. Clear dead/stopped/expired/start_blocked handles with session_stop, then start anew and relaunch apps.",
+            "{} Keep each session's ID. Use session_attach only for an existing session the user explicitly authorized; it creates no desktop and transfers no lifecycle ownership. Same-user local owners receive forwarded calls after PID/UID checks; session_list is process-local. Dead handles cannot resume: errors report lifecycle/recovery details. Clear dead/stopped/expired/start_blocked handles with session_stop, then start anew and relaunch apps.",
             info.instructions.unwrap_or_default()
         ));
         info
