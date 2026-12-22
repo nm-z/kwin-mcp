@@ -1,0 +1,10 @@
+[package]
+name = "key_trial"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+p256 = "0.13"
+sha2 = "0.10"

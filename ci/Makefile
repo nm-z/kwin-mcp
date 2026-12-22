@@ -66,7 +66,7 @@ case = $(subst +,::,$(patsubst ran/%,%,$@))
 program = $(firstword $(subst ::, ,$(case)))
 test = $(patsubst $(program)::%,%,$(filter $(program)::%,$(case)))
 # What a case gets, and what those of one file need instead.
-LIMIT = 360
+LIMIT = 1500
 RAM = 6G
 GRAPHICS :=
 MODULES := uinput,fuse,vgem

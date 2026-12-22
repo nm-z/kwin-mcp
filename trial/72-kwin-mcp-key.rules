@@ -1,0 +1,15 @@
+# Lets one user show a desktop of kwin-mcp the security key at home (#1137).
+# @USER@ is the user whose desktops may have it.
+#
+# Install, as root:
+#	sed 's/@USER@/NAME/' 72-kwin-mcp-key.rules > /etc/udev/rules.d/72-kwin-mcp-key.rules
+#	udevadm control --reload && modprobe uhid && udevadm trigger --settle /dev/uhid
+# Back, as root:
+#	rm /etc/udev/rules.d/72-kwin-mcp-key.rules
+#	udevadm control --reload && udevadm trigger --settle /dev/uhid
+#
+# With /dev/uhid a program can make any input device, as with /dev/uinput.
+KERNEL=="uhid", SUBSYSTEM=="misc", OWNER="@USER@", GROUP="root", MODE="0600", OPTIONS+="static_node=uhid"
+# The node of such a key is for that user alone, not for whoever sits at the screen:
+# the number of this file is after 70-uaccess and before 73-seat-late.
+SUBSYSTEM=="hidraw", KERNELS=="0003:1209:000F.*", OWNER="@USER@", GROUP="root", MODE="0600", TAG-="uaccess"
