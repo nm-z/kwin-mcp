@@ -4908,6 +4908,9 @@ impl OverlayPlan {
                 }
             }
         }
+        // The folders below belong to other programs, and one can vanish until
+        // bwrap runs. So bwrap decides: it leaves out a source that is gone then,
+        // and the masks for its entries land in an empty directory.
         for (index, source) in self.sqlite_binds.iter().enumerate() {
             // A hidden ancestor may have been added after alias discovery.
             // Do not recover its descendants through a separate mount.
@@ -4919,7 +4922,7 @@ impl OverlayPlan {
                 continue;
             }
             let destination = PathBuf::from(format!("{HOST_SQLITE_ROOT}/{index}"));
-            command.arg("--ro-bind").arg(source).arg(&destination);
+            command.arg("--ro-bind-try").arg(source).arg(&destination);
             for socket in &self.sqlite_blocked_sockets {
                 if let Ok(relative) = socket.strip_prefix(source)
                     && std::fs::symlink_metadata(socket).is_ok()
@@ -4954,7 +4957,7 @@ impl OverlayPlan {
             command
                 .arg("--dir")
                 .arg(&destination)
-                .arg("--ro-bind")
+                .arg("--ro-bind-try")
                 .arg(source)
                 .arg(&destination);
             for path in self.graphical_socket_paths.iter().chain(&self.empty_dirs) {

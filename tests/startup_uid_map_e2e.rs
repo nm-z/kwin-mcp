@@ -6,11 +6,17 @@
 //! longer causes the refusal (see `no_new_privs_e2e.rs`), so a stand-in `bwrap`
 //! first on PATH prints what the real one prints where nested user namespaces
 //! are forbidden; the server still starts its real pasta and systemd scope.
+//!
+//! #1102 uses a stand-in too: it removes a folder with host sockets or a live
+//! database, as another program may between the server's look at the host and
+//! bwrap's, and then runs the real bwrap. The desktop must start without it.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -89,26 +95,40 @@ impl Drop for Server {
     }
 }
 
-fn refused_uid_map_is_reported(autoclean: bool) {
-    let mode = if autoclean { "autoclean" } else { "retained" };
+/// A server with a private HOME and runtime root, whose sessions find a bwrap of
+/// the test's own first on PATH. The server goes before its files do.
+struct Run {
+    server: Server,
+    home: PathBuf,
+    runtime: PathBuf,
+    bin: PathBuf,
+    _fixture: Fixture,
+}
+
+impl Run {
+    /// Makes `script` the bwrap of the next session.
+    fn stand_in(&self, script: &str) {
+        let bwrap = self.bin.join("bwrap");
+        std::fs::write(&bwrap, script).expect("write stand-in bwrap");
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755))
+            .expect("make stand-in executable");
+    }
+}
+
+fn start_server(case: &str, autoclean: bool, environment: impl FnOnce(&mut Command)) -> Run {
+    // A session has a /tmp of its own, so a HOME there would not be seen in it.
     let root = std::env::var_os("KWIN_MCP_TEST_TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let fixture = Fixture(root.join(format!("k852-{}-{mode}", std::process::id())));
+        .or_else(|| std::env::var_os("TMPDIR"))
+        .map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
+    let fixture = Fixture(root.join(format!("k852-{}-{case}", std::process::id())));
     let home = fixture.0.join("home");
     let runtime = fixture.0.join("run");
     let bin = fixture.0.join("bin");
-    std::fs::create_dir_all(home.join(".cache")).expect("create private HOME");
+    for directory in [".cache", ".config", ".local/share"] {
+        std::fs::create_dir_all(home.join(directory)).expect("create private HOME");
+    }
     std::fs::create_dir_all(&runtime).expect("create private runtime root");
     std::fs::create_dir_all(&bin).expect("create stand-in directory");
-    let bwrap = bin.join("bwrap");
-    std::fs::write(
-        &bwrap,
-        format!("#!/bin/sh\necho '{UID_MAP_REFUSAL}' >&2\nexit 1\n"),
-    )
-    .expect("write stand-in bwrap");
-    std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755))
-        .expect("make stand-in executable");
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -121,24 +141,21 @@ fn refused_uid_map_is_reported(autoclean: bool) {
     if autoclean {
         command.arg("--autoclean");
     }
-    let mut child = command
+    command
         .env("PATH", path)
         .env("HOME", &home)
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_STATE_HOME", home.join(".state"))
         .env("TMPDIR", &runtime)
-        // Match the raw invocation in #852 and exercise validated host fallback.
-        .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("KWIN_MCP_REPO", home.join("no-repository"))
         .env("CARGO", "/usr/bin/false")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(
             std::fs::File::create(fixture.0.join("server.stderr")).expect("create stderr log"),
-        ))
-        .spawn()
-        .expect("spawn kwin-mcp");
+        ));
+    environment(&mut command);
+    let mut child = command.spawn().expect("spawn kwin-mcp");
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("server stdout");
     let (sender, responses) = mpsc::channel();
@@ -166,6 +183,27 @@ fn refused_uid_map_is_reported(autoclean: bool) {
     }));
     assert!(server.reply(1)["result"].is_object());
     server.send(json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
+    Run {
+        server,
+        home,
+        runtime,
+        bin,
+        _fixture: fixture,
+    }
+}
+
+fn refused_uid_map_is_reported(autoclean: bool) {
+    let mode = if autoclean { "autoclean" } else { "retained" };
+    let mut run = start_server(mode, autoclean, |command| {
+        // Match the raw invocation in #852 and exercise validated host fallback.
+        command
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
+    });
+    run.stand_in(&format!(
+        "#!/bin/sh\necho '{UID_MAP_REFUSAL}' >&2\nexit 1\n"
+    ));
+    let (server, home, runtime) = (&mut run.server, &run.home, &run.runtime);
     let response = server.call(
         2,
         "session_start",
@@ -237,4 +275,113 @@ fn a_refused_uid_map_is_reported_without_autoclean() {
 #[ignore = "requires pasta, uinput and systemd user D-Bus"]
 fn a_refused_uid_map_is_reported_with_autoclean() {
     refused_uid_map_is_reported(true);
+}
+
+/// A host socket that a process of its own listens on, as a part of the desktop
+/// or not. The server tells the two apart by that process's environment.
+struct HostSocket(Child);
+
+impl HostSocket {
+    fn listen(path: &Path, desktop: bool) -> Self {
+        let listener = UnixListener::bind(path).expect("bind host socket");
+        let mut holder = Command::new("sleep");
+        holder
+            .arg("300")
+            .stdin(Stdio::from(OwnedFd::from(listener)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"] {
+            holder.env_remove(name);
+        }
+        if desktop {
+            holder.env("WAYLAND_DISPLAY", "wayland-of-the-host");
+        }
+        Self(holder.spawn().expect("hold host socket"))
+    }
+}
+
+impl Drop for HostSocket {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn installed_bwrap() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    std::env::split_paths(&path)
+        .map(|directory| directory.join("bwrap"))
+        .find(|candidate| candidate.is_file())
+        .expect("bwrap is installed")
+}
+
+/// Starts a desktop while `folder` disappears: after the server handed it to
+/// bwrap at `alias` in the session, and before bwrap looks for it. A process of
+/// the desktop holds a socket in it, which the server masks.
+fn starts_without(run: &mut Run, folder: &Fixture, alias: &str) {
+    let desktop = folder.0.join("desktop.sock");
+    let _holder = HostSocket::listen(&desktop, true);
+    let seen = run.bin.join("arguments");
+    run.stand_in(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nrm -r '{}'\nexec '{}' \"$@\"\n",
+        seen.display(),
+        folder.0.display(),
+        installed_bwrap().display()
+    ));
+    let response = run.server.call(
+        2,
+        "session_start",
+        json!({"width":800, "height":600, "startup_timeout_seconds":30}),
+    );
+    eprintln!("{alias}: {response}");
+    let arguments = std::fs::read_to_string(&seen).expect("the stand-in ran");
+    assert!(!folder.0.exists(), "the stand-in did not remove the folder");
+    let arguments: Vec<&str> = arguments.lines().collect();
+    let source = folder.0.display().to_string();
+    assert!(
+        arguments
+            .windows(2)
+            .any(|pair| pair[0] == source && pair[1].starts_with(alias)),
+        "the server did not hand the folder to bwrap: {arguments:?}"
+    );
+    assert!(
+        arguments
+            .iter()
+            .any(|argument| { argument.starts_with(alias) && argument.ends_with("/desktop.sock") }),
+        "the desktop's socket in the folder was not masked: {arguments:?}"
+    );
+    let session = response["result"]["structuredContent"]["session_id"]
+        .as_str()
+        .expect("the desktop must start without the folder");
+    let stopped = run
+        .server
+        .call(3, "session_stop", json!({"session_id":session}));
+    assert_eq!(stopped["result"]["isError"], false, "{stopped}");
+    run.server.close();
+}
+
+#[test]
+#[ignore = "requires KWin, pasta, uinput and systemd user D-Bus"]
+fn a_socket_folder_that_vanishes_before_bwrap_runs_is_left_out() {
+    let mut run = start_server("sockets", true, |_| {});
+    let host_runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("user runtime directory");
+    let folder = Fixture(PathBuf::from(host_runtime).join(format!("k1102-{}", std::process::id())));
+    std::fs::create_dir(&folder.0).expect("create the other program's folder");
+    // A socket that no process of the desktop holds makes the server bind it.
+    let _holder = HostSocket::listen(&folder.0.join("plain.sock"), false);
+    starts_without(&mut run, &folder, "/run/kwin-mcp-host-sockets/");
+}
+
+#[test]
+#[ignore = "requires KWin, pasta, uinput and systemd user D-Bus"]
+fn a_database_folder_that_vanishes_before_bwrap_runs_is_left_out() {
+    let mut run = start_server("database", true, |_| {});
+    let folder = Fixture(run.home.join("program"));
+    std::fs::create_dir(&folder.0).expect("create the other program's folder");
+    // An open database in WAL mode makes the server bind it.
+    let database = rusqlite::Connection::open(folder.0.join("state.sqlite")).expect("database");
+    database
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE state (value TEXT);")
+        .expect("write to the database");
+    starts_without(&mut run, &folder, "/run/kwin-mcp-host-sqlite/");
 }
