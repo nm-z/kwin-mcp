@@ -958,6 +958,16 @@ the result says so at once. With `verify: false` the call
 returns once KWin has acknowledged the shortcut, for a caller that checks the
 field itself ([#1077](https://github.com/nm-z/kwin-mcp/issues/1077)).
 
+A terminal shows its text on screen only, so a paste into one is `unverified`.
+`delivery.method` says what is known ([#1111](https://github.com/nm-z/kwin-mcp/issues/1111)):
+`terminal` (it took the clipboard and opened no dialog), `paste_dialog` (it asks
+first; Konsole does so for control characters and for more than 8,000 characters),
+`paste_not_taken` (no application asked for the clipboard within 10 seconds),
+`terminal_unanswered`, or `terminal_unobserved` when it does not tell its windows or
+another program owns the clipboard. kwin-mcp asks the terminal after it took the clipboard, so
+a slow one gives the same answer later. A terminal without accessibility, such as
+xterm, is `paste_target_unobservable`.
+
 For a terminal command, paste without a trailing newline, inspect the terminal,
 and use `keyboard_key({"key":"Return"})` when you intend to execute it. Pasted
 newlines are clipboard content, but applications can interpret them as

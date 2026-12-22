@@ -552,6 +552,14 @@ impl Clipboard {
         })
     }
 
+    /// Whether an application has asked for a selection written here since then.
+    pub fn read_since(&self, since: Instant) -> bool {
+        self.shared
+            .watch
+            .lock()
+            .is_ok_and(|watch| watch.served.is_some_and(|served| served >= since))
+    }
+
     // Read every MIME type of the current selection.
 
     pub fn read(&self) -> anyhow::Result<ClipContents> {
