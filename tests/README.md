@@ -261,8 +261,6 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   exited owner;
 - the owner re-executes while another server forwards calls to it: the running
   call finishes first and the next one is retried;
-- the desktop whose clipboard a server filled ends: an update still reaches that
-  server (#1127);
 - a call is forwarded while the owner refuses it for longer than 8 seconds of a
   re-execution, and arrives; an owner stopped by SIGSTOP takes the connection and
   answers nothing, and the caller is told so within 10 seconds;
@@ -272,6 +270,8 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   another server forwards while the new image still waits; the other is listed
   as `unreachable` with nothing of it removed, also after a second re-execution,
   comes back when its compositor goes on, and can be stopped when it does not;
+- the desktop whose clipboard a server filled ends: an update still reaches that
+  server (#1127);
 - `session_stop` with a stopped compositor, with processes that ignore
   SIGTERM, and with a browser that does not exit (needs Google Chrome) answers
   within its bounds, lists its stages, and leaves nothing of the session
