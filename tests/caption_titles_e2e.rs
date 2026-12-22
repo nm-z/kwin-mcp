@@ -59,7 +59,8 @@ fn pdf(units: &str) -> String {
     file
 }
 
-/// Serves `/pdf?UNITS` and `/html?UNITS` until the test process ends.
+/// Serves `/pdf?UNITS` and `/html?UNITS` until the test process ends, `/late?UNITS` as
+/// `/html` after four seconds, and `/never` not at all.
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
     let address = listener.local_addr().expect("fixture address");
@@ -83,9 +84,14 @@ fn respond(mut stream: TcpStream) {
     }
     let target = request.split_whitespace().nth(1).unwrap_or("/");
     let (path, title) = target.split_once('?').unwrap_or((target, ""));
+    match path {
+        "/late" => std::thread::sleep(Duration::from_secs(4)),
+        "/never" => std::thread::sleep(Duration::from_secs(600)),
+        _ => {}
+    }
     let (status, kind, body) = match path {
         "/pdf" => ("200 OK", "application/pdf", pdf(title)),
-        "/html" => {
+        "/html" | "/late" => {
             let characters: String = title
                 .as_bytes()
                 .chunks(4)
@@ -122,6 +128,11 @@ struct Desk {
 impl Desk {
     /// Chrome runs with `flags` and shows an unrelated page.
     fn start(label: &str, flags: &str) -> Self {
+        Self::start_as(label, &format!("google-chrome-stable {flags}"))
+    }
+
+    /// `browser` is the start of the command that launches it.
+    fn start_as(label: &str, browser: &str) -> Self {
         let root = std::env::var_os("KWIN_MCP_TEST_TMPDIR")
             .map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
         let home = root.join(format!("kwin-mcp-caption-{label}-{}", std::process::id()));
@@ -147,7 +158,7 @@ impl Desk {
             child,
             next_id: 0,
             browser: format!(
-                "google-chrome-stable {flags} --no-first-run --user-data-dir={}",
+                "{browser} --no-first-run --user-data-dir={}",
                 home.join("profile").display()
             ),
             home,
@@ -271,6 +282,31 @@ impl Desk {
 
     fn eval(&mut self, expression: &str) -> Value {
         self.tool("browser_eval", json!({"expression":expression}))
+    }
+
+    /// The address of the page at `path` titled `title`.
+    fn address(&self, path: &str, title: &str) -> String {
+        format!("{}{path}?{}", self.site, units(title))
+    }
+
+    /// `browser_eval` runs in the page at `address`, not in the empty document before it.
+    fn evaluates_in(&mut self, address: &str) {
+        let reply = self.eval("location.href");
+        assert_eq!(
+            reply["result"]["structuredContent"]["content"],
+            json!(address),
+            "{reply}"
+        );
+    }
+
+    /// `browser_eval` finds no tab for the active window.
+    fn finds_no_tab(&mut self) {
+        let reply = self.eval("location.href");
+        assert_eq!(
+            reply["error"]["data"]["reason"],
+            json!("tab_not_found"),
+            "{reply}"
+        );
     }
 
     /// `browser_eval` and `browser_read` both reach the PDF titled `title`.
@@ -402,4 +438,99 @@ fn the_address_bar_is_found_under_a_title_that_starts_with_a_byte_order_mark() {
     );
     assert!(reply["error"].is_null(), "{reply}");
     desk.wait_for_caption("Landed - Google Chrome");
+}
+
+/// What Chrome 152 calls a window whose tab has no page yet.
+const WAITING: &str = "Untitled - Google Chrome";
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome, and input devices"]
+fn the_tab_of_a_page_that_has_not_arrived_is_found() {
+    // The tab has no title until then, and no tab was found by the caption.
+    let mut desk = Desk::start("waiting", "");
+    // A tab in the background waits as well, for the whole test.
+    desk.open("/never", "", WAITING);
+
+    // Each call comes at once, and gets the page and not the empty document before it.
+    desk.open("/html", "First", "First - Google Chrome");
+    desk.open("/late", "Late report", WAITING);
+    desk.evaluates_in(&desk.address("/late", "Late report"));
+
+    desk.open("/html", "Second", "Second - Google Chrome");
+    desk.open("/late", "Late text", WAITING);
+    let read = desk.data("browser_read", json!({}));
+    let address = desk.address("/late", "Late text");
+    assert_eq!(read["url"], json!(address), "{read}");
+
+    desk.open("/html", "Third", "Third - Google Chrome");
+    desk.open("/late", "Late tree", WAITING);
+    let tree = desk.tool("accessibility_tree", json!({"source":"page"}));
+    assert!(tree["error"].is_null(), "{tree}");
+
+    // Neither needs the page: the recording begins before it, the address replaces it.
+    desk.open("/html", "Fourth", "Fourth - Google Chrome");
+    desk.open("/late", "Late recording", WAITING);
+    let recording = desk.tool("network_start", json!({}));
+    assert!(recording["error"].is_null(), "{recording}");
+
+    desk.open("/html", "Fifth", "Fifth - Google Chrome");
+    desk.open("/never", "", WAITING);
+    let target = desk.address("/html", "Elsewhere");
+    let landed = desk.data("browser_navigate", json!({"url":target}));
+    assert_eq!(landed["method"], json!("cdp"), "{landed}");
+    assert_eq!(landed["url"], json!(target), "{landed}");
+
+    // A page that does not arrive is not reported as an empty one.
+    desk.open("/never", "", WAITING);
+    let pending = desk.tool("browser_read", json!({}));
+    assert_eq!(
+        pending["error"]["data"]["reason"],
+        json!("pending"),
+        "{pending}"
+    );
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome, and input devices"]
+fn a_waiting_window_has_another_name_as_an_app_and_in_another_language() {
+    // An app window has its host and path for a title, and Chrome translates
+    // the word for a tab without one.
+    let mut desk = Desk::start("waiting-names", "");
+    let address = desk.address("/late", "Late app");
+    let command = format!("{} --app={address}", desk.browser);
+    let app = desk.data(
+        "launch_app",
+        json!({"command":command, "window_timeout_seconds":60}),
+    );
+    assert_eq!(app["window_title"], json!("127.0.0.1_/late"), "{app}");
+    desk.evaluates_in(&address);
+    drop(desk);
+
+    let german = "env LANGUAGE=de LANG=de_DE.UTF-8 google-chrome-stable";
+    let mut desk = Desk::start_as("waiting-german", german);
+    desk.open("/late", "Bericht", "Unbenannt - Google Chrome");
+    desk.evaluates_in(&desk.address("/late", "Bericht"));
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome, and input devices"]
+fn a_waiting_tab_is_not_taken_for_another_window() {
+    // A window that shows no page, and one of two that wait at the same time.
+    let mut desk = Desk::start("waiting-windows", "");
+    desk.open("/never", "", WAITING);
+    desk.data("keyboard_key", json!({"key":"shift+Escape"}));
+    desk.wait_for_caption("Task Manager - Google Chrome");
+    desk.finds_no_tab();
+    desk.data("keyboard_key", json!({"key":"ctrl+w"}));
+    desk.wait_for_caption(WAITING);
+
+    desk.data("keyboard_key", json!({"key":"ctrl+o"}));
+    desk.wait_for_caption("Open File");
+    desk.finds_no_tab();
+    desk.data("keyboard_key", json!({"key":"Escape"}));
+    desk.wait_for_caption(WAITING);
+
+    desk.launch("--new-window", "/never", "");
+    assert_eq!(desk.caption(), WAITING);
+    desk.finds_no_tab();
 }

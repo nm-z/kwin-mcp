@@ -249,6 +249,27 @@ pub fn caption_names_tab(caption: &str, title: &str) -> bool {
             && uncut_caption(&caption) == uncut_caption(&caption_text(cut)))
 }
 
+/// What Chrome calls a tab without a title in the caption of its window, in each of
+/// its languages, one to a line: the text of Chrome 152's language files that is
+/// "Untitled" in English.
+const UNTITLED_TAB: &str = include_str!("untitled_tab.txt");
+
+/// Whether a KWin caption is that of a window whose active tab has no title, because
+/// the page at `url` has not arrived: Chrome's word for such a tab stands in for the
+/// title, and in an app window the host and path the app was started with.
+pub fn caption_names_untitled_tab(caption: &str, url: &str) -> bool {
+    UNTITLED_TAB
+        .lines()
+        .any(|untitled| caption_names_tab(caption, untitled))
+        || app_name(url).is_some_and(|name| caption_names_tab(caption, &name))
+}
+
+/// The name Chrome gives an app window started with `--app=url`.
+fn app_name(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    Some(format!("{}_{}", url.host_str()?, url.path()))
+}
+
 /// The page a browser window shows.
 #[derive(Clone, Debug)]
 pub struct ShownPage {
@@ -860,6 +881,35 @@ mod tests {
             "Alpha report - Google Chrome",
             "\0Alpha"
         ));
+    }
+
+    #[test]
+    fn a_caption_names_a_tab_whose_page_has_not_arrived() {
+        let slow = "http://127.0.0.1:8080/slow?page";
+        // The captions KWin reports for Chrome 152 while that page loads.
+        for caption in [
+            "Untitled - Google Chrome",
+            "Unbenannt - Google Chrome",
+            "\u{7121}\u{984c} - Google Chrome",
+            // Chrome marks the direction of a language written from right to left.
+            "\u{200f}\u{202b}\u{200f}\u{5dc}\u{5dc}\u{5d0} \u{5e9}\u{5dd} - Google Chrome\u{202c}\u{200f}",
+            // An app window.
+            "127.0.0.1_/slow",
+        ] {
+            assert!(caption_names_untitled_tab(caption, slow), "{caption}");
+        }
+        for caption in [
+            "Task Manager - Google Chrome",
+            "Open File",
+            "Google Chrome",
+            "Untitled report - Google Chrome",
+            "127.0.0.1_/other",
+            "",
+        ] {
+            assert!(!caption_names_untitled_tab(caption, slow), "{caption}");
+        }
+        // Chrome does not say what a window opened by a script waits for.
+        assert!(caption_names_untitled_tab("Untitled - Google Chrome", ""));
     }
 
     #[test]

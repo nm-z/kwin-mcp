@@ -49,6 +49,8 @@ libc = "0.2"
 tempfile = "3"
 # General categories of characters; the url crate already brings it in.
 icu_properties = "2"
+# chromiumoxide already brings it in.
+url = "2"
 
 [[bin]]
 name = "kwin-mcp"

@@ -1806,6 +1806,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tower",
+ "url",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-plasma",
