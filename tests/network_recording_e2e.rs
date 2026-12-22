@@ -674,7 +674,7 @@ impl DevTools {
 /// the first one with ours.
 fn differ(place: &str, theirs: &Value, ours: &Value, found: &mut BTreeMap<String, (u32, String)>) {
     // Milliseconds, and each connection to Chrome has its own reading of the clock.
-    let tolerance = if place.starts_with(".time") {
+    let tolerance = if place == ".time" || place.starts_with(".timings") {
         1.0
     } else {
         0.001
@@ -733,6 +733,13 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
         };
         (await settings()).moduleSetting('network-log.preserve-log').set(true);
         const logs = await import('./models/logs/logs.js');
+        const sdk = await import('./core/sdk/sdk.js');
+        const page = () => sdk.TargetManager.TargetManager.instance().primaryPageTarget();
+        while (!page()?.model(sdk.NetworkManager.NetworkManager)) {
+            await new Promise(done => setTimeout(done, 100));
+        }
+        // Answered after all it has asked before, so that it hears the network now.
+        await page().runtimeAgent().invoke_evaluate({expression: '1'});
         logs.NetworkLog.NetworkLog.instance().reset(true);",
     );
     armed.store(true, Ordering::SeqCst);
@@ -789,6 +796,8 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
     found.retain(|place, (_, example)| {
         !place.starts_with("._initiator.stack")
             && place != ".pageref"
+            // A body Chrome counted and did not give is empty there, and named here.
+            && !(place == ".response.content.text" && example == "null for \"\"")
             // DevTools gets no binary body, and says 0.
             && !(place == ".request.bodySize" && example.ends_with(" for 0"))
     });
@@ -797,7 +806,10 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
         theirs.len(),
         ours.len()
     );
-    assert!(!theirs.is_empty(), "DevTools recorded nothing");
+    assert!(
+        theirs.iter().any(|entry| entry["request"]["url"] == url),
+        "DevTools did not record the page load from its start"
+    );
     assert!(
         absent.is_empty(),
         "only DevTools has\n{}",

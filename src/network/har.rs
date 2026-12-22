@@ -1101,8 +1101,9 @@ fn handshake(events: &mut Events, hop: &Hop, model: &mut Model) -> anyhow::Resul
     for offset in &hop.messages {
         let event: Any<Value> = events.line(*offset)?;
         match event.method.as_str() {
+            // Both are read from their line again: a `Value` sorts the headers.
             "Network.webSocketWillSendHandshakeRequest" => {
-                let sent: Sent = serde_json::from_value(event.params)?;
+                let sent: Sent = events.at(*offset)?;
                 model.wall = sent.wall_time;
                 model.issued = sent.timestamp;
                 model.started = sent.timestamp;
@@ -1110,7 +1111,7 @@ fn handshake(events: &mut Events, hop: &Hop, model: &mut Model) -> anyhow::Resul
                 model.request_headers = sent.request.headers;
             }
             "Network.webSocketHandshakeResponseReceived" => {
-                let arrived: Arrived = serde_json::from_value(event.params)?;
+                let arrived: Arrived = events.at(*offset)?;
                 let response = arrived.response;
                 model.received = arrived.timestamp;
                 model.status = response.status;
