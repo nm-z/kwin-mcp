@@ -49,6 +49,7 @@ use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_unstable_v
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::PhysicalKey;
+use winit::platform::wayland::WindowAttributesExtWayland;
 
 // Bindings ceilings — the wayland-protocols-plasma 0.3.12 XMLs cap here even
 // though the container's KWin advertises higher. Binding above a binding's
@@ -100,6 +101,8 @@ fn draws_unshown(ready: bool, waiting: bool, since_last_draw: Duration) -> bool 
     ready && waiting && since_last_draw >= UNSHOWN_DRAW_AFTER
 }
 const VIEWER_STATUS_HEARTBEAT: Duration = Duration::from_secs(1);
+// The window's application ID: how a desktop, and keyboard_type in one, knows it.
+const APPLICATION_ID: &str = "kwin-viewer";
 const INITIAL_VIEWER_WIDTH: f64 = 1920.0;
 const INITIAL_VIEWER_HEIGHT: f64 = 1080.0;
 
@@ -1678,7 +1681,8 @@ fn window_loop(
     let surface = Arc::new(Mutex::new(None::<vk::SurfaceFormatKHR>));
     let window = WindowBuilder::default()
         .window(|wa| {
-            wa.with_title(&initial_title)
+            wa.with_name(APPLICATION_ID, APPLICATION_ID)
+                .with_title(&initial_title)
                 .with_inner_size(initial_size)
                 .with_decorations(!frameless)
         })
