@@ -10,6 +10,12 @@
 //!       with its shortcut, and a role filter that leaves out the named element
 //!   two_windows_with_one_caption_are_refused_with_the_reason   (#907)
 //!   a_match_in_another_window_is_clicked_after_activating_it   (#907)
+//!   chromes_sign_in_prompt_is_clicked_by_name   (#1110) a prompt that Chrome draws into
+//!       its window and KWin lists no window for
+//!   a_sign_in_prompt_is_clicked_only_where_it_is_shown   (#1110) refused behind another
+//!       tab, clicked in the window behind another one
+//!   prompts_at_one_place_are_told_apart_by_the_page_or_all_named   (#1110)
+//!   chromes_permission_prompt_is_clicked_by_name   (#1110)
 //!
 //! Run an ignored case with `systemd-run --user --wait --pipe --collect env
 //! KWIN_MCP_E2E_SERVER=<binary> <test exe> --ignored --test-threads=1 NAME`; without
@@ -17,7 +23,8 @@
 //! keeps a screenshot before and after each click; tests/evidence/907 holds one run's.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -490,4 +497,318 @@ fn a_match_in_another_window_is_clicked_after_activating_it() {
         clicked_window.is_some(),
         "the back window's button was not clicked: {reply}"
     );
+}
+
+/// A page that asks for a sign-in and the provider it asks (FedCM), on one port of the
+/// host, so Chrome shows its own prompt for a made-up account. Opening `/login` tells
+/// Chrome that the provider knows the account and leads to the page, whose title says
+/// what came of the prompt. `/where` asks for the location in the same way.
+fn sign_in_site() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the sign-in site");
+    let port = listener.local_addr().expect("sign-in address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || answer(stream, port));
+        }
+    });
+    port
+}
+
+fn answer(stream: TcpStream, port: u16) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+    let mut origin = String::new();
+    let mut length = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap_or_default();
+        match name.to_ascii_lowercase().as_str() {
+            "origin" => origin = value.trim().to_owned(),
+            "content-length" => length = value.trim().parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let _ = std::io::copy(&mut reader.by_ref().take(length), &mut std::io::sink());
+
+    let provider = format!("http://localhost:{port}");
+    let mut kind = "application/json";
+    let mut login = "";
+    let body = match path.split('?').next().unwrap_or_default() {
+        "/.well-known/web-identity" => {
+            json!({"provider_urls":[format!("{provider}/config.json")]}).to_string()
+        }
+        "/config.json" => json!({
+            "accounts_endpoint":"/accounts", "client_metadata_endpoint":"/client",
+            "id_assertion_endpoint":"/token", "login_url":"/login",
+        })
+        .to_string(),
+        "/accounts" => json!({"accounts":[{
+            "id":"1", "name":"Sam Example", "given_name":"Sam", "email":"sam@example.test",
+        }]})
+        .to_string(),
+        "/token" => json!({"token":"signed-in"}).to_string(),
+        "/login" => {
+            kind = "text/html";
+            login = "Set-Login: logged-in\r\n";
+            format!(
+                "<!doctype html><title>provider</title><script>\
+                 setTimeout(() => location.href = 'http://127.0.0.1:{port}/page', 1500)</script>"
+            )
+        }
+        "/page" => {
+            kind = "text/html";
+            format!(
+                "<!doctype html><title>asking</title><p>A page that asks for a sign-in.</p><script>\
+                 navigator.credentials.get({{identity:{{providers:[{{\
+                 configURL:'{provider}/config.json', clientId:'page', nonce:'1'}}]}}, mediation:'required'}})\
+                 .then(got => document.title = 'token ' + got.token,\
+                 error => document.title = 'failed ' + error.name)</script>"
+            )
+        }
+        "/where" => {
+            kind = "text/html";
+            "<!doctype html><title>where</title><p>A page that asks for the location.</p><script>\
+             navigator.geolocation.getCurrentPosition(() => document.title = 'allowed',\
+             error => document.title = error.code === 1 ? 'refused' : 'allowed')</script>"
+                .to_owned()
+        }
+        _ => json!({}).to_string(),
+    };
+    let allowed = if origin.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\n"
+        )
+    };
+    let _ = write!(
+        reader.into_inner(),
+        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{login}{allowed}\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// The call of the report in #1110, with the account's name left open.
+fn continue_as(desk: &mut Desk) -> Value {
+    desk.tool(
+        "mouse_click_element",
+        json!({"query":"Continue as", "role":"button", "exact":false, "timeout_seconds":20}),
+    )
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn chromes_sign_in_prompt_is_clicked_by_name() {
+    let port = sign_in_site();
+    let mut desk = Desk::start("sign-in", |_| {});
+    desk.launch(&format!(
+        "google-chrome-stable http://localhost:{port}/login"
+    ));
+    desk.shown("Continue as Sam", 40);
+    // Chrome ignores a click in the first half second of a prompt.
+    std::thread::sleep(Duration::from_secs(1));
+    desk.evidence("sign-in-before");
+    let listed = desk.shown("Continue as Sam", 5);
+    let windows = desk.windows();
+    let reply = continue_as(&mut desk);
+    let signed_in = desk.window_titled("token signed-in", 10);
+    desk.evidence("sign-in-after");
+
+    // KWin lists the browser alone: the prompt is no window of its own.
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!(
+        listed["result"]["structuredContent"]["elements"][0]["window_association"],
+        "seen_in_window_picture",
+        "{listed}"
+    );
+    assert!(reply["error"].is_null(), "{reply}");
+    // The caller reads which site the sign-in was for.
+    assert_eq!(
+        clicked(&reply)["prompt"],
+        "Sign in to 127.0.0.1 with localhost",
+        "{reply}"
+    );
+    assert!(signed_in.is_some(), "the click did not sign in: {reply}");
+}
+
+/// Accessibility reports the prompt with the same states and bounds while another tab or
+/// another window is in front, so a click at its bounds would land on what is there.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn a_sign_in_prompt_is_clicked_only_where_it_is_shown() {
+    let port = sign_in_site();
+    let mut desk = Desk::start("sign-in-hidden", |_| {});
+    let cover = desk.page(
+        "cover.html",
+        "<html><head><title>cover-start</title></head>\
+         <body onclick=\"document.title='cover-clicked'\" style=\"height:100vh\">A cover.</body></html>",
+    );
+    desk.launch(&format!(
+        "google-chrome-stable http://localhost:{port}/login"
+    ));
+    desk.shown("Continue as Sam", 40);
+    let asking = desk.window_titled("asking", 10).unwrap_or_default();
+
+    desk.launch(&format!("google-chrome-stable {cover}"));
+    let tab = desk.window_titled("cover-start", 20).unwrap_or_default();
+    std::thread::sleep(Duration::from_secs(1));
+    desk.evidence("sign-in-behind-tab");
+    let behind_tab = continue_as(&mut desk);
+    std::thread::sleep(Duration::from_millis(700));
+    let after_refusal = desk.title();
+    desk.tool("keyboard_key", json!({"key":"ctrl+w"}));
+    let back = desk.window_titled("asking", 10);
+
+    desk.launch(&format!("google-chrome-stable --new-window {cover}"));
+    desk.shown("A cover.", 20);
+    let front = desk.title();
+    desk.evidence("sign-in-behind-window");
+    let behind_window = continue_as(&mut desk);
+    let signed_in = desk.window_titled("token signed-in", 10);
+    let cover_after = desk.window_titled("cover-", 5).unwrap_or_default();
+    desk.evidence("sign-in-behind-window-after");
+
+    assert_eq!(tab["id"], asking["id"], "the cover opened as a tab");
+    assert_eq!(
+        behind_tab["error"]["data"]["cause"], "frame_not_paired_with_window",
+        "{behind_tab}"
+    );
+    assert!(
+        behind_tab["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("tab it belongs to")),
+        "the refusal says what to do: {behind_tab}"
+    );
+    assert!(
+        after_refusal.contains("cover-start"),
+        "a refused click reached the page: {after_refusal}"
+    );
+    assert!(back.is_some(), "closing the cover's tab shows the page");
+    assert!(front.contains("cover-start"), "{front}");
+    assert!(behind_window["error"].is_null(), "{behind_window}");
+    assert_eq!(
+        behind_window["result"]["structuredContent"]["activated_window"]["id"], asking["id"],
+        "{behind_window}"
+    );
+    assert!(signed_in.is_some(), "no sign-in after {behind_window}");
+    assert!(
+        cover_after["title"]
+            .as_str()
+            .is_some_and(|title| title.contains("cover-start")),
+        "the window in front was clicked: {cover_after}"
+    );
+}
+
+/// Three tabs ask for a sign-in to three sites. Chrome gives all titles the same bounds,
+/// and once each tab was in front, the prompts have one place, so the picture does not
+/// tell them apart. The page in front does when one title alone names its site. The host
+/// of the third page is the provider's too and stands in every title: nothing is clicked.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn prompts_at_one_place_are_told_apart_by_the_page_or_all_named() {
+    let port = sign_in_site();
+    let mut desk = Desk::start("sites", |_| {});
+    desk.launch(&format!(
+        "google-chrome-stable http://localhost:{port}/login"
+    ));
+    desk.shown("Continue as Sam", 40);
+    for (tab, host) in [(2, "shop.localhost"), (3, "localhost")] {
+        desk.launch(&format!("google-chrome-stable http://{host}:{port}/page"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while prompt_buttons(&mut desk).len() < tab && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    // Two tabs back and to the last one again.
+    for key in ["ctrl+shift+tab", "ctrl+shift+tab", "ctrl+tab", "ctrl+tab"] {
+        desk.tool("keyboard_key", json!({"key":key}));
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let three = prompt_buttons(&mut desk);
+    desk.evidence("sites-provider-in-front");
+    let any = continue_as(&mut desk);
+    std::thread::sleep(Duration::from_secs(2));
+    let after_refusal = desk.title();
+    // The provider's tab goes, and the one beside it comes to the front.
+    desk.tool("keyboard_key", json!({"key":"ctrl+w"}));
+    std::thread::sleep(Duration::from_secs(1));
+    let two = prompt_buttons(&mut desk);
+    desk.evidence("sites-shop-in-front");
+    let shop = continue_as(&mut desk);
+    let signed_in = desk.window_titled("token signed-in", 10);
+    desk.evidence("sites-after");
+
+    let one_place = |buttons: &[Value]| {
+        let places: Vec<Option<f64>> = buttons
+            .iter()
+            .map(|button| button["bounds"]["y"].as_f64())
+            .collect();
+        places.windows(2).all(|pair| pair[0] == pair[1])
+    };
+    assert!(three.len() == 3 && one_place(&three), "{three:?}");
+    assert_eq!(
+        any["error"]["data"]["cause"], "frame_not_paired_with_window",
+        "{any}"
+    );
+    let refusal = any["error"]["message"].as_str().unwrap_or_default();
+    for site in ["127.0.0.1", "shop.localhost", "localhost"] {
+        assert!(
+            refusal.contains(&format!("'Sign in to {site} with localhost'")),
+            "the refusal names the prompt for {site}: {refusal}"
+        );
+    }
+    assert!(
+        after_refusal.contains("asking"),
+        "a refused click signed in: {after_refusal}"
+    );
+    assert!(two.len() == 2 && one_place(&two), "{two:?}");
+    assert!(shop["error"].is_null(), "{shop}");
+    assert_eq!(
+        clicked(&shop)["prompt"],
+        "Sign in to shop.localhost with localhost",
+        "{shop}"
+    );
+    assert!(signed_in.is_some(), "no sign-in after {shop}");
+}
+
+/// The button of every sign-in prompt that accessibility lists, hidden ones included.
+fn prompt_buttons(desk: &mut Desk) -> Vec<Value> {
+    let found = desk.tool(
+        "find_ui_elements",
+        json!({"query":"Continue as Sam", "role":"button", "timeout_seconds":20}),
+    );
+    found["result"]["structuredContent"]["elements"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn chromes_permission_prompt_is_clicked_by_name() {
+    let port = sign_in_site();
+    let mut desk = Desk::start("permission", |_| {});
+    desk.launch(&format!(
+        "google-chrome-stable http://127.0.0.1:{port}/where"
+    ));
+    desk.shown("Never allow", 40);
+    std::thread::sleep(Duration::from_secs(1));
+    desk.evidence("permission-before");
+    let reply = desk.tool(
+        "mouse_click_element",
+        json!({"query":"Never allow", "role":"button", "exact":true, "timeout_seconds":20}),
+    );
+    let refused = desk.window_titled("refused", 10);
+    desk.evidence("permission-after");
+
+    assert!(reply["error"].is_null(), "{reply}");
+    assert!(refused.is_some(), "the click did not refuse: {reply}");
 }

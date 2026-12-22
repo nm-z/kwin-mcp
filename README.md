@@ -1683,7 +1683,16 @@ window captioned "Google Chrome") is paired with the window of the same process 
 size that no other unpaired frame could be; `window_association` then says
 `process_and_frame_size`. Frames whose caption several windows share
 (`caption_shared_by_windows`: two browser windows on one page), other frames that
-stay ambiguous, and unmatched dimensions do not produce usable mouse coordinates. The active window's elements are searched
+stay ambiguous, and unmatched dimensions do not produce usable mouse coordinates.
+Chrome draws its own sign-in and permission prompts into the browser window, so KWin
+lists no window for them, and accessibility reports them unchanged while another tab
+hides them. Such a frame belongs to the window of its application whose picture shows
+its elements at their places (`seen_in_window_picture`); one that no picture shows is
+`not_seen_in_window_pictures`. `prompt` is its title. The prompts of two tabs can have
+one place: the elements that only one of them has there tell which one is shown, and
+where they differ in their words alone, the title that names the site of the page in
+front does. When neither tells, they are `prompts_look_alike` and `other_prompts` has
+the titles of the others. The active window's elements are searched
 and listed first, so a time limit cuts off other windows. `role: "text"` includes
 static text, labels, paragraphs and headings. With a `role` and `exact` or
 `whole_word`, a control of that role is also returned for a label inside it
@@ -1701,7 +1710,10 @@ and positive clickability unknown. Inspect the screenshot for those cases.
 `mouse_click_element` clicks a match shown in the active window, a control before
 plain text that mentions the same words. When the only shown matches are in another
 window of the session it activates that window first and reports it as
-`activated_window`. A refusal carries `reason: "no_clickable_element"`, a `cause`
+`activated_window`. For an element of a prompt that the browser draws into its window,
+`clicked.prompt` is the title of the prompt, such as "Sign in to shop.example with
+id.example". Where it is not known which of several prompts is shown, nothing is
+clicked and the refusal names them all. A refusal carries `reason: "no_clickable_element"`, a `cause`
 (`role_excluded`, `exact_excluded`, `role_and_exact_excluded`, `not_shown`,
 `other_window`, `covered`, `page_dom_only`, `frame_not_paired_with_window`,
 `index_out_of_range`, `search_unfinished`, `no_match`), up to five elements it saw
