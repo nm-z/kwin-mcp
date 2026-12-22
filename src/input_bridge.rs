@@ -1406,9 +1406,47 @@ impl std::fmt::Display for FocusNotEditable {
 
 impl std::error::Error for FocusNotEditable {}
 
-/// Keyboard focus is on a terminal. AT-SPI exposes no readable text for it.
-#[derive(Debug)]
-pub struct TerminalFocus;
+/// The windows of the application a focused terminal belongs to.
+#[derive(Clone, Debug)]
+pub struct TerminalApplication {
+    bus: zbus::Connection,
+    application: atspi::ObjectRefOwned,
+}
+
+impl TerminalApplication {
+    async fn of(
+        bus: &zbus::Connection,
+        terminal: &atspi::proxy::accessible::AccessibleProxy<'_>,
+    ) -> Option<Self> {
+        Some(Self {
+            bus: bus.clone(),
+            application: terminal.get_application().await.ok()?,
+        })
+    }
+
+    /// How many dialogs the application has open. It answers when it is done
+    /// with the input it is handling.
+    pub async fn dialogs(&self) -> anyhow::Result<usize> {
+        use atspi::proxy::accessible::ObjectRefExt;
+        let application = self.application.as_accessible_proxy(&self.bus).await?;
+        let mut dialogs = 0;
+        for window in application.get_children().await? {
+            let role = window
+                .as_accessible_proxy(&self.bus)
+                .await?
+                .get_role()
+                .await?;
+            dialogs += usize::from(matches!(role, atspi::Role::Dialog | atspi::Role::Alert));
+        }
+        Ok(dialogs)
+    }
+}
+
+/// Keyboard focus is on a terminal. What it shows is no proof of input: it may
+/// not echo, it can print by itself, and Konsole's accessible text can end before
+/// the last line does (#1111).
+#[derive(Debug, Default)]
+pub struct TerminalFocus(pub Option<TerminalApplication>);
 
 impl std::fmt::Display for TerminalFocus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1970,7 +2008,9 @@ impl TextReceipt {
                         && states.contains(atspi::State::Showing)
                         && node.get_role().await? == atspi::Role::Terminal
                     {
-                        return Err(TerminalFocus.into());
+                        return Err(
+                            TerminalFocus(TerminalApplication::of(&bus, &node).await).into()
+                        );
                     }
                     if focus.is_none()
                         && states.contains(atspi::State::Focused)
@@ -2004,7 +2044,9 @@ impl TextReceipt {
                             return Err(ProtectedFocus.into());
                         }
                         if role == atspi::Role::Terminal {
-                            return Err(TerminalFocus.into());
+                            return Err(
+                                TerminalFocus(TerminalApplication::of(&bus, &node).await).into()
+                            );
                         }
                         // Focus is on an editable control from here on. A field
                         // that cannot be read (no Text interface, more text than a
@@ -2591,8 +2633,8 @@ mod text_receipt_tests {
         for submitted in [0, 1, 120] {
             let delivery = TextDelivery::unreadable_field_delivery(
                 submitted,
-                &anyhow::Error::from(TerminalFocus),
-                &anyhow::Error::from(TerminalFocus),
+                &anyhow::Error::from(TerminalFocus::default()),
+                &anyhow::Error::from(TerminalFocus::default()),
             );
             assert_eq!(delivery.status, "unverified");
             assert_eq!(delivery.method, "terminal");
@@ -2609,7 +2651,7 @@ mod text_receipt_tests {
         let delivery = TextDelivery::unreadable_field_delivery(
             120,
             &non_editable_focus(),
-            &anyhow::Error::from(TerminalFocus),
+            &anyhow::Error::from(TerminalFocus::default()),
         );
         assert_eq!(delivery.method, "terminal");
         assert_eq!(delivery.status, "unverified");

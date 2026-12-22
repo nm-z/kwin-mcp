@@ -362,7 +362,11 @@ and temp root. Chrome and the ordinary desktop dependencies are required.
 
 ## Typing and paste targets
 
-`tests/typing_targets_e2e.rs` has four ignored cases. One types into an `--app`
+`tests/typing_targets_e2e.rs` has six ignored cases.
+`a_paste_into_konsole_reports_what_it_did_however_late` stops Konsole alone for 1.5
+seconds in the middle of a paste (#1111): plain text, a control character and 9,000
+characters each give the same result as without the stop.
+`a_paste_into_xterm_arrives_and_stays_unverified` pastes into an X11 window. One types into an `--app`
 window, which is refused without a focused field like any browser window (#1088);
 one gives an Electron app that calls itself Chrome the CDP port, and checks that the
 page tools refuse it and that it takes keys like any application (#1089). The Chrome case types into
