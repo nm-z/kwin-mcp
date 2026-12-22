@@ -3414,10 +3414,14 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         0o600
     );
     let persisted = rusqlite::Connection::open(&saved).expect("saved cookies");
-    let count: i64 = persisted
-        .query_row("SELECT count(*) FROM cookies", [], |row| row.get(0))
+    let (count, renewed): (i64, i64) = persisted
+        .query_row(
+            "SELECT count(*), max(CASE WHEN name='session' THEN last_update_utc END) FROM cookies",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .expect("persisted cookie count");
-    assert_eq!(count, 3);
+    assert_eq!((count, renewed), (3, 20));
     drop(persisted);
     let original: i64 = host
         .query_row(
@@ -3479,12 +3483,14 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         .expect("merged rows")
         .collect::<rusqlite::Result<Vec<_>>>()
         .expect("merged values");
+    // The host still has `session`, so its row wins although the session renewed the
+    // cookie later: that can have been a failed sign-in (#1011).
     assert_eq!(
         rows,
         vec![
             ("host".to_owned(), 30, "0030".to_owned()),
             ("new".to_owned(), 40, "0040".to_owned()),
-            ("session".to_owned(), 20, "0020".to_owned())
+            ("session".to_owned(), 10, "0010".to_owned())
         ]
     );
     let new_export = client.home.join("new-profile-cookies.sqlite");
