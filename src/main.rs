@@ -4968,10 +4968,12 @@ impl OverlayPlan {
         stage: &Path,
     ) {
         let held = |root: &str, index: usize| stage.join(host_folders::place(root, index));
-        command.args(["--ro-bind", "/", "/", "--tmpfs", "/run"]);
-        // The stage holds the host's folders with nothing before them. The
-        // session gets only what is bound from it below.
-        command.arg("--tmpfs").arg(stage);
+        // The host's root as it is without the stage, whose folders the session
+        // gets only where they are bound below.
+        command
+            .arg("--ro-bind")
+            .arg(stage.join(host_folders::ROOT))
+            .args(["/", "--tmpfs", "/run"]);
         // Some bridge sources live beneath HOME, whose overlays below hide the
         // host cache tree. Bind them while the original host paths are visible.
         for (source, destination) in pre_overlay_binds {
@@ -7838,6 +7840,37 @@ fn stage_server_image(exe: &Path) -> Result<StagedImage, String> {
         path: Some(exe.to_owned()),
         how,
     })
+}
+
+/// The file from which a session runs this server's image: `exe` in its disk
+/// twin, and the guard of that file (see `stage_server_image`). No program runs
+/// from a file system mounted noexec, as a cache folder in /dev/shm can be. The
+/// session then runs the file this server was started from, for as long as that
+/// is still its image.
+fn session_server_image(exe: &Path) -> Result<(PathBuf, Option<StagedImage>), String> {
+    use nix::sys::statvfs::{FsFlags, statvfs};
+    use std::os::unix::fs::MetadataExt;
+    let folder = exe.parent().unwrap_or(exe);
+    let mount = statvfs(folder)
+        .map_err(|error| format!("read the mount flags of {}: {error}", folder.display()))?;
+    if !mount.flags().contains(FsFlags::ST_NOEXEC) {
+        return stage_server_image(exe).map(|image| (exe.to_owned(), Some(image)));
+    }
+    let running = Path::new("/proc/self/exe");
+    let started_from = std::fs::read_link(running)
+        .map_err(|error| format!("read this server's image: {error}"))?;
+    let identity = |path: &Path| {
+        let file = std::fs::metadata(path).ok()?;
+        Some((file.dev(), file.ino()))
+    };
+    if identity(&started_from).is_none() || identity(&started_from) != identity(running) {
+        return Err(format!(
+            "a session cannot run this server's image: {} is on a file system mounted noexec, and {} was replaced since this server started. Set XDG_CACHE_HOME to a folder from which programs can run, or restart kwin-mcp",
+            folder.display(),
+            started_from.display()
+        ));
+    }
+    Ok((started_from, None))
 }
 
 /// Debug-only pause used by the production-stdio cancellation regression. It
@@ -19062,16 +19095,15 @@ impl KwinMcp {
         // Keep this file on the disk-backed session twin. A copy in
         // host_xdg_dir is charged to /tmp's per-user tmpfs quota and can
         // leave later session operations unable to write there.
-        let server_image = session_disk_path(&host_xdg_dir).join("kwin-mcp-exe");
-        let target = server_image.clone();
-        let image = self
+        let twin_image = session_disk_path(&host_xdg_dir).join("kwin-mcp-exe");
+        let (server_image, staged) = self
             .host_blocking(
                 &host_work,
                 format!(
                     "linking or copying this server's image to {}",
-                    server_image.display()
+                    twin_image.display()
                 ),
-                move || stage_server_image(&target),
+                move || session_server_image(&twin_image),
             )
             .await
             .map_err(|error| ver_err(format!("server image thread: {error}")))?
@@ -19079,9 +19111,12 @@ impl KwinMcp {
         eprintln!(
             "session_start: server image {} {}",
             server_image.display(),
-            image.how
+            staged.as_ref().map_or(
+                "itself, since the disk overlay is mounted noexec",
+                |image| { image.how.as_str() }
+            )
         );
-        startup.staged_image = image.keep();
+        startup.staged_image = staged.and_then(StagedImage::keep);
         let pasta_ready_file = session_disk_path(&host_xdg_dir).join("pasta.pid");
         let holder_image = hold_netns.then(|| server_image.clone());
         if holder_image.is_some() {
@@ -19363,10 +19398,11 @@ impl KwinMcp {
         // the helper only, and fusermount shims over the real binaries.
         let sandbox_command = match &fuse {
             Some(binaries) => {
-                // Bind a copy of the running image, never the path it was
-                // started from: once the binary is rebuilt that path names a
-                // different or missing file ("<path> (deleted)"), bwrap cannot
-                // bind it, and the sandbox died before D-Bus came up.
+                // Bind a copy of the running image and not the path it was started
+                // from (session_server_image has the one exception): once the
+                // binary is rebuilt that path names a different or missing file
+                // ("<path> (deleted)"), bwrap cannot bind it, and the sandbox
+                // died before D-Bus came up.
                 // /proc/self/exe stays readable after deletion; bwrap will not
                 // bind it directly, so it is copied into the disk-backed twin
                 // and bound before HOME overlays hide that host path.
@@ -34476,7 +34512,7 @@ mod session_memory_warning_tests {
 
 #[cfg(test)]
 mod session_start_host_tests {
-    use super::{Pressure, read_pressure, stage_server_image};
+    use super::{Pressure, read_pressure, session_server_image, stage_server_image};
 
     #[test]
     fn start_pressure_reads_host_and_cgroup_files() -> Result<(), String> {
@@ -34540,6 +34576,19 @@ mod session_start_host_tests {
         assert!(!directory.join("first").exists());
         assert!(kept.is_some_and(|path| path.is_file()));
         std::fs::remove_dir_all(&directory).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_session_runs_the_servers_own_file_where_no_program_can_run() -> Result<(), String> {
+        // /proc is mounted noexec, as a cache folder in /dev/shm can be.
+        let (image, staged) = session_server_image(std::path::Path::new("/proc/kwin-mcp-exe"))?;
+        assert_eq!(
+            image,
+            std::env::current_exe().map_err(|error| error.to_string())?
+        );
+        // Nothing was staged, so no cleanup removes that file.
+        assert!(staged.is_none());
+        Ok(())
     }
 }
 
