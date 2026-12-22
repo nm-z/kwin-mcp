@@ -244,6 +244,27 @@ impl Server {
         self.tool("viewer_open", arguments)
     }
 
+    /// How the viewer of `session` ended, as the next result or error says it
+    /// (#1081).
+    fn viewer_end(&mut self, session: &str) -> String {
+        wait_for(
+            "the viewer's end in a result",
+            Duration::from_secs(10),
+            || {
+                let reply = self.request(
+                    "tools/call",
+                    json!({"name":"window_list", "arguments":{"session_id":session}}),
+                );
+                let told = if reply["error"].is_null() {
+                    &reply["result"]["structuredContent"]["_viewer"]
+                } else {
+                    &reply["error"]["data"]["_viewer"]
+                };
+                told["reason"].as_str().map(str::to_owned)
+            },
+        )
+    }
+
     /// Starts a session and returns its ID and work directory.
     fn start_session(&mut self, arguments: Value) -> (String, PathBuf) {
         let started = self.tool("session_start", arguments);
@@ -1069,18 +1090,21 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
     let (viewer, sender) = open(&mut server, &mut desk);
     signal(sender, "KILL");
     stopped("the window to close when its sender is killed", viewer.pid);
+    assert_eq!(server.viewer_end(&session), "connection_lost");
     assert!(alive(sandbox), "the session ended with its sender");
 
     // The viewer is killed outright: the sender stops.
     let (viewer, sender) = open(&mut server, &mut desk);
     signal(viewer.pid, "KILL");
     stopped("the sender to stop when its viewer is killed", sender);
+    assert_eq!(server.viewer_end(&session), "crashed");
     assert!(alive(sandbox), "the session ended with its viewer");
 
     // The user closes the window.
     let (viewer, sender) = open(&mut server, &mut desk);
     desk.tool("keyboard_key", json!({"key":"alt+F4"}));
     stopped("the viewer to exit when its window is closed", viewer.pid);
+    assert_eq!(server.viewer_end(&session), "closed_by_user");
     stopped("the sender to stop when the window is closed", sender);
     assert!(alive(sandbox), "the session ended with its window");
 
@@ -1138,6 +1162,7 @@ fn every_way_a_stream_ends_leaves_nothing_running() {
     listener.child.wait().expect("reap the listener");
     stopped("the sender to end with its listener", sender);
     stopped("the window to close when the listener is gone", viewer.pid);
+    assert_eq!(server.viewer_end(&session), "connection_lost");
     wait_for(
         "the session to end with its listener",
         Duration::from_secs(30),
@@ -1339,7 +1364,10 @@ fn a_remote_session_and_its_viewer_survive_the_callers_reexecution() {
             Duration::from_secs(10),
             || (viewer.frames() > frames && viewer.count("presented") > presented).then_some(()),
         );
-        // And the server still knows it as this session's viewer.
+        // And the server still knows it as this session's viewer, and tells
+        // its state with every result (#1081).
+        let listed = server.tool("window_list", json!({"session_id":session}));
+        assert_eq!(listed["_viewer"]["state"], "open", "{listed}");
         let again = server.tool("viewer_open", json!({"session_id":session}));
         assert_eq!(
             Viewer::opened(&again, "already_open", &host).pid,
