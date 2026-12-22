@@ -24,6 +24,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const NAMES: [&str; 7] = ["ssh", "gpg", "gh", "aws", "gcloud", "docker", "netrc"];
+/// Names the sockets for `listens_at_sockets`.
+const SOCKETS: &str = "KWIN_MCP_E2E_SOCKETS";
 /// In every key file, so a search of the session finds any that leaked.
 const MARKER: &str = "kwin-mcp-1147-marker";
 /// A pattern for it that does not find itself.
@@ -72,6 +74,64 @@ fn server() -> PathBuf {
     )
 }
 
+/// Sockets that a program outside the desktop listens at. This test can have a
+/// display, and a session gets no socket of a program that has one.
+struct Sockets {
+    holder: Child,
+    paths: Vec<PathBuf>,
+}
+
+impl Sockets {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("create a folder");
+        }
+        let holder = Command::new(std::env::current_exe().expect("this program"))
+            .args(["--exact", "listens_at_sockets", "--ignored"])
+            .env(
+                SOCKETS,
+                std::env::join_paths(&paths).expect("paths without a colon"),
+            )
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start the program with the sockets");
+        let sockets = Self { holder, paths };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !sockets.paths.iter().all(|path| path.exists()) {
+            assert!(Instant::now() < deadline, "the sockets never came");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        sockets
+    }
+}
+
+impl Drop for Sockets {
+    fn drop(&mut self) {
+        let _ = self.holder.kill();
+        let _ = self.holder.wait();
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The program that `Sockets` starts. It listens until it is ended or its standard
+/// input closes.
+#[test]
+#[ignore = "helper that holds the sockets of the other cases"]
+fn listens_at_sockets() {
+    let paths = std::env::var_os(SOCKETS).expect("the paths");
+    let listeners: Vec<UnixListener> = std::env::split_paths(&paths)
+        .map(|path| UnixListener::bind(path).expect("listen at a socket"))
+        .collect();
+    let _ = std::io::stdin().read_line(&mut String::new());
+    drop(listeners);
+}
+
 /// The user's made-up keys, with the programs that use them.
 struct Keys {
     home: PathBuf,
@@ -79,7 +139,7 @@ struct Keys {
     agent_folder: PathBuf,
     programs: Vec<Child>,
     /// A socket at the top of HOME: a session reaches it through a bind of HOME.
-    _socket: UnixListener,
+    _socket: Sockets,
     /// Open while the test runs, which gives a session a bind of HOME as well.
     _database: rusqlite::Connection,
 }
@@ -186,7 +246,7 @@ impl Keys {
                 .arg(&key)
                 .env("SSH_AUTH_SOCK", &agent),
         );
-        let socket = UnixListener::bind(home.join("plain.sock")).expect("a socket in HOME");
+        let socket = Sockets::new(vec![home.join("plain.sock")]);
         let database =
             rusqlite::Connection::open(home.join("live.sqlite")).expect("a database in HOME");
         database
@@ -543,28 +603,6 @@ fn a_home_in_parts_hides_the_keys_too() {
     has_no_key(&mut desk, &keys);
 }
 
-/// Sockets of the host's desktop, which end with the test.
-struct Sockets(Vec<(PathBuf, UnixListener)>);
-
-impl Sockets {
-    fn new(paths: &[PathBuf]) -> Self {
-        let listen = |path: &PathBuf| {
-            std::fs::create_dir_all(path.parent().expect("a folder")).expect("create a folder");
-            let socket = UnixListener::bind(path).expect("listen at a socket");
-            (path.clone(), socket)
-        };
-        Self(paths.iter().map(listen).collect())
-    }
-}
-
-impl Drop for Sockets {
-    fn drop(&mut self) {
-        for (path, _) in &self.0 {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, sshd, a systemd user manager, and input devices"]
 fn no_session_reaches_the_user_manager_or_a_container_engine() {
@@ -575,7 +613,7 @@ fn no_session_reaches_the_user_manager_or_a_container_engine() {
         "the test needs a user manager"
     );
     let name = format!("kwin-mcp-1147-{}.sock", std::process::id());
-    let _sockets = Sockets::new(&[
+    let _sockets = Sockets::new(vec![
         // This one gives the session a bind of the whole runtime directory.
         runtime.join(&name),
         runtime.join("podman").join(&name),
