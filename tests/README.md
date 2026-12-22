@@ -59,7 +59,10 @@ and three kinds of second launch that all reach the one running browser),
 `--profile-directory`, the profile picker, the host shape the issue came from
 (`CHROME_CONFIG_HOME` already set and a launcher flags file that names the data
 directory), `cdp: false`, and a stand-in for a Chrome that resolves the linked
-default, which the session answers by unlinking it. Two cases open a page as an
+default, which the session answers by unlinking it. Two cases navigate a Chrome
+without a port through accessibility (#1109): one whose session has 15 % of a
+processor, set as `CPUQuota` on its scope, has to land; one that is stopped with
+SIGSTOP is given up after 10 s, and at once when it is killed. Two cases open a page as an
 `--app` window (#1069): one reads and navigates it through CDP, also after the
 time in which an old Chrome opens its update notice (#1079); the other opens
 the same page as an `--app` window of a second browser that has no port, and
