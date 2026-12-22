@@ -36,7 +36,9 @@ RUN cd /tmp && bsdtar -xf chrome.deb data.tar.xz && tar -xf data.tar.xz -C / ./o
 ADD https://packages.microsoft.com/repos/edge/pool/main/m/microsoft-edge-stable/microsoft-edge-stable_159.0.4402.72-1_amd64.deb /tmp/edge.deb
 RUN mkdir /opt/edge && cd /tmp && bsdtar -xf edge.deb data.tar.xz && tar -xf data.tar.xz -C /opt/edge ./opt && rm edge.deb data.tar.xz
 ADD --checksum=sha256:2079cc1d492b6e83e04def4d9376e34fcb36a4e3bdc637c8c2ee6fa547ce90ff https://github.com/jinliu/kdotool/releases/download/v0.3.0/kdotool-0.3.0-x86_64-unknown-linux-gnu.tar.gz /tmp/kdotool.tar.gz
-RUN tar -xf /tmp/kdotool.tar.gz -C /usr/local/bin kdotool && rm /tmp/kdotool.tar.gz && kdotool --version
+# kdotool works only where this variable names the version of Plasma.
+RUN tar -xf /tmp/kdotool.tar.gz -C /usr/local/lib kdotool && rm /tmp/kdotool.tar.gz \
+	&& printf '#!/bin/sh\nKDE_SESSION_VERSION=6 exec /usr/local/lib/kdotool "$@"\n' > /usr/local/bin/kdotool && chmod 755 /usr/local/bin/kdotool
 COPY guest/fstab guest/locale.conf /etc/
 COPY guest/uinput.rules /etc/udev/rules.d/60-uinput.rules
 COPY guest/any.network /etc/systemd/network/
