@@ -257,7 +257,17 @@ The result has `placement`: the machine, its numbers, and `why`. A session stays
 
 **A lost graphics card.** A card that dropped off the PCI bus keeps its device nodes, and KWin hangs in the driver when it opens them. `session_start` hides such a card from the session. When KWin stays in one wait of the graphics driver for 15 seconds, or runs but does not draw, the start ends and names the card. If another render device is left (a second card, or the software device `vgem` when it is loaded), the start is made once more on it, within the caller's `startup_timeout_seconds`: the result then has `graphics_retry` with the cause, `graphics_warning` names the hidden card, and later sessions of this server skip it too. If none is left, the error says so. From 6.8 on KWin's virtual desktop needs a render device: without one KWin runs and answers, but crashes when the first program opens a window, so `session_start` does not report such a desktop as started.
 
-**Lifetime.** The listener keeps no session alive by itself. A session it starts belongs to the connection that asked for it: `session_stop` and `--ttl` end it as they do locally, and when that WebSocket drops — the local server's MCP client closed, the local server exited or was killed, or the machine vanished (TCP keepalive notices within about 25 seconds) — the listener stops every session that connection started, as a stdio server does when its client exits. The local server closes its remote connections when its own client closes, even with `--keep-sessions`. An in-place reload of the local server (it re-executes itself when its binary changes, which every install causes) keeps them: once no request to the listener is under way and the control socket stands between two WebSocket messages, the new process image inherits the socket's descriptor and continues on the same TCP connection without a new handshake, so the listener sees no disconnect, the session IDs keep working, `session_list` still shows the sessions with their `host`, and an open viewer window, with its own frame socket, runs on. The listener has no part in this and no grace period. The connections close with the old image as before, and the local server's log says why, when a connection is not between two messages within 2 seconds, when a request to a listener has not returned after 30 seconds, or when the new binary is a build without this handover (an older one installed over a newer one). The descriptor becomes inheritable only in the exec call itself, so no process the server starts ever holds the connection, and a server that exits or is killed hands nothing over. After a drop, calls with the old ID report `remote_connection_lost`, `session_list` shows `connection_lost`, and `session_stop` clears the handle. The next `session_start` with that `host` dials the listener again, also when the drop was the listener's own restart, and a start whose connection ends before the listener answers goes once more on a new connection; the sessions of the ended connection stay `connection_lost` (#960). A peer reaches only the sessions its own connection started; `session_attach` and forwarding to other processes are unavailable over the socket.
+**Lifetime.** A session belongs to the server that asked for it. `session_stop` and `--ttl` end it as they do locally. A server whose MCP client closes, or that is asked to end, says goodbye, and the listener stops its sessions at once, also with `--keep-sessions`.
+
+A connection that ends without a goodbye was lost ([#1082](https://github.com/nm-z/kwin-mcp/issues/1082)). The listener keeps the sessions for 10 minutes. The server opens the connection again by itself, tries every 2 seconds, and takes up its sessions under the same IDs, with their applications. It proves that it is the same server with a random token it made for this listener; another server gets none of them, although it has the shared secret. Meanwhile `session_list` shows `reconnecting` with `lost_seconds`. A call for such a session waits up to 20 seconds and then answers `remote_connection_reconnecting`: it was not sent and can be repeated. A call that was running when the connection was lost answers `remote_connection_failed`, since nobody knows whether it was carried out. A `session_start` whose connection was lost is made once more on a new one, and a desktop that the first one still started is stopped. An open viewer window does not outlive the loss of its own connection.
+
+The listener cannot tell a broken network from a server that was killed, so the sessions of a killed server also stay for 10 minutes, and so do those of one that ends while the listener cannot be reached. TCP keepalive notices a vanished machine after about 25 seconds.
+
+When the listener no longer has a session, or could not be reached for 10 minutes, calls with the ID report `remote_connection_lost`, `session_list` shows `connection_lost`, and `session_stop` clears the handle. It also tells the listener to stop what may be left of the session (`listener_told`). The next `session_start` with that `host` works as before (#960).
+
+An in-place reload of the local server (it re-executes itself when its binary changes, which every install causes) keeps the connections: once no request to the listener is under way and the control socket stands between two WebSocket messages, the new process image inherits the socket's descriptor and continues on the same TCP connection without a new handshake, and an open viewer window runs on. A connection that is not between two messages within 2 seconds, or a request that has not returned after 30 seconds, closes the connection with the old image, and the new one opens it again. A build that does not know the token (an older one) could not come back for the sessions, so for it they end with their connection. When a reload fails, the listeners are told that the server goes on, and nothing is stopped. A file that is no program, such as an empty one, is not executed. The descriptor becomes inheritable only in the exec call itself, so no process the server starts ever holds the connection.
+
+An older listener ignores the token and stops the sessions when the connection ends. An older server sends neither token nor goodbye, and a listener stops its sessions when its connection ends. A peer reaches only its own sessions; `session_attach` and forwarding to other processes are unavailable over the socket.
 
 **Paths.** A remote session's files are on the remote machine: `host_shared_dir`, screenshot `path`s, `export_file` destinations and `import_file` sources all name that machine's filesystem. Use `screenshot` with `inline=true` to receive the image itself.
 
@@ -674,6 +684,51 @@ stopped), not that the desktop finished. `scope_properties` holds only
 `LoadState` once systemd has forgotten the scope: its other properties would be
 defaults, and `Result=success` among them says nothing.
 
+### When the host runs short of RAM
+
+A desktop far below its own limits still ends when the whole machine runs out of
+RAM: tasks wait while the kernel swaps, and a memory watchdog or the kernel's OOM
+killer then ends whole sessions, idle ones included. Each server therefore looks at
+the host once a second and makes room with its own idle desktops first (#1066):
+
+| Host | What happens |
+|------|--------------|
+| any, for a desktop idle ten times as long as needed (10 minutes by default) | It is paged out to swap once, so that a sudden job finds the RAM free. It runs on afterwards. |
+| under 25% of RAM available | Every idle desktop is paged out once, the longest idle first and one at a time, until enough is available. It runs on afterwards. |
+| under 10%, or under 25% with tasks waiting on memory for 10% of the last 10 s | Idle desktops are also frozen, so their timers do not bring the pages back. |
+| under 5%, and under 5% of swap free, for 10 s | One idle desktop is stopped; at most one on the machine in 30 s. It is the longest idle of those whose RAM and swap end the shortage, or the largest when none is enough. |
+
+A desktop is idle when it has had no tool call for `--idle-reclaim SECONDS` (default
+60; 0 turns all of this off), has no open viewer, and used less than a tenth of a CPU
+core over the last 5 s. The next tool call for a frozen desktop resumes it before
+anything else happens; so does 35% of the RAM being available again. A download or a
+connection in a frozen desktop stands still until then, and the other side can close it.
+A desktop is also frozen for the time it is being paged out, seconds to a minute
+depending on the swap device; a tool call ends that at once.
+
+Paging out needs swap: with less than 10% of it free, or none, desktops are only
+frozen. Swap that is compressed RAM (zram) frees less than the desktop's size. The work
+goes through `memory.reclaim`, which the kernel does not count as memory pressure
+(`/proc/pressure/memory`), unlike the same work done while an allocation waits.
+
+A desktop that is stopped for its RAM is killed without closing its browser, which would
+first need its memory back. What was not saved in it is lost, and so is a cookie that a
+page changed in the last 30 s before the desktop was frozen; Chrome has written older ones.
+
+This makes a stall less likely; it does not stop a watchdog that ends every session
+when one happens. A job that takes all the RAM within seconds still causes one while the
+desktops are in use, or have only just become idle and are still being written to swap:
+that took 34 to 38 s for 1.3 to 1.9 GB on a virtual disk that wrote 43 MB/s in a test of
+its own. A server that was itself killed takes its sessions with it.
+
+`session_list` shows for each running desktop, under `memory`, its anonymous, file,
+shared and unreclaimable bytes and, in `parts`, the anonymous and swapped bytes of
+the browser, the compositor and everything else; `viewer_memory` for an open viewer;
+and `memory_saver` with whether it is frozen and what was last paged out.
+`server_memory` is this server's own, screen captures included. A desktop that was
+stopped for its RAM is listed as `dead` with the reason `host_memory_exhausted` and
+what the host looked like. The server's stderr has a line for each of these actions.
+
 `session_stop` answers within 30 seconds. It normally takes a fraction of a
 second; a stop that took over 2 seconds returns `stages`, the time of each
 teardown stage, and names the slowest in its text. The graceful part (KWin
@@ -690,7 +745,9 @@ is stopped, and a dead, expired, or blocked-start handle is cleared with its
 lifecycle record. A `session_start` whose host call stays blocked past its budget
 is listed as `start_blocked`; `session_stop` answers `cleanup_pending` until that
 call returns, then clears the handle. A stop of an ID whose record is already
-cleared is a confirmed no-op.
+cleared is a confirmed no-op. An `unreachable` desktop
+([below](#compositor-does-not-answer)) is ended as far as that works without its
+compositor: browsers are not asked to close first.
 
 Configure MCP clients to launch the current `kwin-mcp` executable directly.
 The historical `kwin-mcp-shim` has its own session listing and hides these
@@ -1252,7 +1309,21 @@ exited, what ended it, and to call `session_start` again. A server that is
 killed outright records nothing; the later call still names the exited owner.
 A server that re-executes itself for a new binary finishes the calls other
 servers forwarded to it first, and a forwarding server retries for up to
-5 seconds while the owner is running, so such a call is slower, not lost.
+87 seconds while the owner is running, so such a call is slower, not lost. That is
+longer than a re-execution takes when everything it waits for uses its whole time. An
+owner that takes the connection and answers nothing for 5 seconds hangs, and the caller
+is told that it could not be reached.
+
+<a id="compositor-does-not-answer"></a>
+Before it re-executes itself, a server resumes the desktops it froze to save RAM and
+freezes none any more; the new image resumes what it still finds frozen. The new image
+then connects to all compositors at once and serves after at most 10 seconds. A desktop
+whose compositor has not answered by then is listed as `unreachable` with the reason in
+`diagnostic.exit_summary`, and calls to it return that reason. Nothing of it is stopped or
+removed, because its programs may still run. The server goes on trying: the session is
+`running` again, under the same ID, once its compositor answers. `session_stop` ends it,
+and so does the end of the server; `--ttl` does not
+([#1150](https://github.com/nm-z/kwin-mcp/issues/1150)).
 
 Completed server-shutdown records are also mirrored to the legacy
 `session-lifecycle.jsonl` format for older servers. Explicit stops and expiry

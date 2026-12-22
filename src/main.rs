@@ -307,6 +307,7 @@ mod host_folders;
 mod input_bridge;
 mod kwin_discovery;
 mod loopback_forward;
+mod memory_pressure;
 mod mount_calls;
 mod netns_holder;
 mod network;
@@ -1952,6 +1953,7 @@ use serde_aux::field_attributes::deserialize_number_from_string;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 type McpError = rmcp::ErrorData;
 
@@ -7058,6 +7060,7 @@ fn stop_session_scope(unit: &str) {
         eprintln!("cleanup: invalid session scope name; retaining process-group fallback");
         return;
     }
+    memory_pressure::thaw_unit(unit);
     let environment = (|| -> anyhow::Result<_> {
         let runtime = host_environment::runtime_dir()?;
         let bus = host_environment::session_bus_address(&runtime)?;
@@ -7259,17 +7262,17 @@ impl SessionScope {
             .trim()
             .parse()
             .ok()?;
-        let high = read_cgroup_limit(&directory, "memory.high");
+        let high = read_cgroup_number(&directory, "memory.high");
         let swap_current = std::fs::read_to_string(directory.join("memory.swap.current"))
             .ok()
             .and_then(|value| value.trim().parse().ok());
-        let swap_max = read_cgroup_limit(&directory, "memory.swap.max");
+        let swap_max = read_cgroup_number(&directory, "memory.swap.max");
         let pressure_full_avg10 = std::fs::read_to_string(directory.join("memory.pressure"))
             .ok()
             .and_then(|pressure| parse_pressure_avg10(&pressure, "full"));
         let high_events = std::fs::read_to_string(directory.join("memory.events"))
             .ok()
-            .and_then(|events| parse_memory_event(&events, "high"));
+            .and_then(|events| parse_keyed_value(&events, "high"));
         Some(SessionMemorySnapshot {
             current,
             high,
@@ -7416,6 +7419,36 @@ fn death_summary_note(death: &serde_json::Value) -> String {
     death["exit_summary"]
         .as_str()
         .map_or_else(String::new, |summary| format!(": {summary}"))
+}
+
+/// Why the sandbox of a desktop ended. Read before the teardown removes the sandbox log
+/// and the workdir's files, which say part of it.
+async fn sandbox_exit_diagnostic(
+    status: std::process::ExitStatus,
+    scope: SessionScope,
+    workdir: PathBuf,
+) -> serde_json::Value {
+    tokio::task::spawn_blocking(move || {
+        let mut diagnostic = scope.diagnose(status);
+        let top_process = if no_new_privs() {
+            SANDBOX_TOP_HOLDER
+        } else {
+            SANDBOX_TOP_PASTA
+        };
+        let evidence = sandbox_exit_evidence(
+            status,
+            &workdir,
+            &session_disk_path(&workdir).join("sandbox.log"),
+            top_process,
+            std::time::SystemTime::now(),
+        );
+        if let Some(fields) = diagnostic.as_object_mut() {
+            fields.extend(evidence);
+        }
+        diagnostic
+    })
+    .await
+    .unwrap_or_else(|error| serde_json::json!({"status":"dead", "reason":"sandbox_exited", "diagnostic_error":error.to_string()}))
 }
 
 /// The one-line detail a dead session's lifecycle record keeps: the exit
@@ -7687,7 +7720,7 @@ fn session_scope_cgroup_directory(pid: u32, unit: &str) -> Option<PathBuf> {
     None
 }
 
-fn read_cgroup_limit(directory: &Path, name: &str) -> Option<u64> {
+fn read_cgroup_number(directory: &Path, name: &str) -> Option<u64> {
     let value = std::fs::read_to_string(directory.join(name)).ok()?;
     value.trim().parse().ok()
 }
@@ -7710,7 +7743,7 @@ fn parse_pressure_average(pressure: &str, kind: &str, window: &str) -> Option<f6
     (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
 }
 
-fn parse_memory_event(events: &str, name: &str) -> Option<u64> {
+fn parse_keyed_value(events: &str, name: &str) -> Option<u64> {
     events.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         let event = fields.next()?;
@@ -7800,6 +7833,9 @@ struct DisplayConfig {
     memory_high: Option<u64>,
     memory_max: u64,
     memory_swap_max: u64,
+    /// How long a desktop goes without a tool call before it may be paged out, and
+    /// frozen, while the host is short of RAM; None leaves idle desktops alone.
+    idle_reclaim: Option<Duration>,
     /// Open viewers without a window frame or title bar by default.
     viewer_frameless: bool,
 }
@@ -8175,6 +8211,11 @@ struct KwinMcp {
     /// The cleanup of a stop that answered before it had ended. The next
     /// session_stop, or shutdown, waits for it here.
     pending_stop: Arc<tokio::sync::Mutex<Option<PendingStop>>>,
+    /// Set while the compositor of a desktop from before a re-execution has not
+    /// answered this image.
+    unreached: Arc<std::sync::Mutex<Option<Unreached>>>,
+    /// Tool calls under way, and what a shortage of RAM on the host did to the desktop.
+    saver: Arc<memory_pressure::Saver>,
     display: DisplayConfig,
     /// Set for a session a `--listen` peer started: its viewer window is on
     /// the peer's machine, and viewer_open takes the peer's frame socket here.
@@ -8502,6 +8543,12 @@ impl KwinMcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+    fn unreached(&self) -> std::sync::MutexGuard<'_, Option<Unreached>> {
+        self.unreached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn set_death(&self, diagnostic: serde_json::Value) {
         *self
             .death
@@ -8509,15 +8556,30 @@ impl KwinMcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(diagnostic);
     }
 
-    /// The handle's registry phase. The desktop is read before the terminal
-    /// status: a stop, expiry, or death records its status before it releases the
-    /// desktop, so a missing desktop always comes with its status.
+    fn clear_death(&self) {
+        *self
+            .death
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// The handle's registry phase. A stop, expiry, or death records its status before it
+    /// releases the desktop, so a missing desktop always comes with its status. The desktop
+    /// stays locked until the status is read: one that comes back after a re-execution is
+    /// published and loses its status under the same lock.
     async fn registry_phase(&self) -> session_registry::Phase {
-        let has_desktop = self.session.read().await.is_some();
+        let desktop = self.session.read().await;
         session_registry::phase(
-            has_desktop,
+            desktop.is_some(),
             self.death_record().as_ref().and_then(terminal_status),
         )
+    }
+
+    /// What was copied in a desktop is dropped with it, and not kept or handed on.
+    fn forget_clipboard(&self, workdir: &Path) {
+        if let Ok(mut clipboards) = self.clipboards.lock() {
+            clipboards.entries.remove(&workdir.join("wayland-0"));
+        }
     }
 
     /// Records how a failed session_start left its handle, after the start's own
@@ -8606,33 +8668,59 @@ impl KwinMcp {
             return;
         }
         let expired_at = unix_now();
-        // The expired status is recorded before the desktop is released.
-        self.set_death(serde_json::json!({
+        let expired = serde_json::json!({
             "status": "expired",
             "session_status": "expired",
             "reason": SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
             "session_expired_at_unix_seconds": expired_at,
             "session_ended_at_unix_seconds": expired_at,
             "session_available_here": false,
-        }));
-        let stopped = guard.take();
-        drop(guard);
-        if let Some(session) = stopped {
-            teardown_blocking(session).await;
+        });
+        self.end_desktop(
+            guard,
+            expired,
+            false,
+            SESSION_LIFECYCLE_STATE_SESSION_EXPIRED,
+            SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
+        )
+        .await;
+    }
+
+    /// Ends a desktop that nobody asked to end: records why, releases it and cleans
+    /// up after it. `death` is recorded first, so a reader sees the desktop or its
+    /// status, never neither. Its applications are closed first unless they were
+    /// `killed` already.
+    async fn end_desktop(
+        &self,
+        mut desktop: tokio::sync::RwLockWriteGuard<'_, Option<Session>>,
+        death: serde_json::Value,
+        killed: bool,
+        state: &str,
+        reason: &str,
+    ) {
+        self.set_death(death);
+        let ended = desktop.take();
+        drop(desktop);
+        if let Some(session) = ended {
+            self.forget_clipboard(&session.host_xdg_dir);
+            if killed {
+                let _ = tokio::task::spawn_blocking(move || {
+                    teardown(session, &StopProgress::default())
+                })
+                .await;
+            } else {
+                teardown_blocking(session).await;
+            }
         }
         let workdir_cleanup = match self.workdir.remove() {
             WorkdirCleanup::Retained { dir, error } => {
-                eprintln!("ttl: retained {}: {error}", dir.display());
+                eprintln!("{reason}: retained {}: {error}", dir.display());
                 "retained"
             }
             WorkdirCleanup::NothingOwned => "not_owned",
             WorkdirCleanup::Removed(_) => "removed",
         };
-        self.record_lifecycle(
-            SESSION_LIFECYCLE_STATE_SESSION_EXPIRED,
-            SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT,
-            workdir_cleanup,
-        );
+        self.record_lifecycle(state, reason, workdir_cleanup);
     }
 
     fn record_lifecycle(&self, state: &str, reason: &str, workdir_cleanup: &str) {
@@ -8681,7 +8769,11 @@ impl KwinMcp {
             ),
             Some(session_registry::STATUS_DEAD) => (
                 SESSION_LIFECYCLE_STATE_SESSION_DIED,
-                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED,
+                if terminal["reason"] == SESSION_LIFECYCLE_REASON_HOST_MEMORY {
+                    SESSION_LIFECYCLE_REASON_HOST_MEMORY
+                } else {
+                    SESSION_LIFECYCLE_REASON_SANDBOX_EXITED
+                },
             ),
             Some(session_registry::STATUS_START_FAILED) => (
                 SESSION_LIFECYCLE_STATE_START_FAILED,
@@ -8697,6 +8789,33 @@ impl KwinMcp {
     }
 
     async fn check_liveness(&self) -> Option<serde_json::Value> {
+        let ended = self
+            .unreached()
+            .as_mut()
+            .and_then(|desktop| Some((desktop.ended()?, desktop.saved.remains())));
+        if let Some((
+            status,
+            DesktopRemains {
+                scope,
+                host_xdg_dir,
+                ..
+            },
+        )) = ended
+        {
+            let diagnostic = sandbox_exit_diagnostic(status, scope, host_xdg_dir).await;
+            let Some(desktop) = self.unreached().take() else {
+                return self.death_record();
+            };
+            self.set_death(diagnostic.clone());
+            let remains = desktop.give_up();
+            self.forget_clipboard(&remains.host_xdg_dir);
+            let _ = tokio::task::spawn_blocking(move || {
+                clear_remains(remains, &StopProgress::default())
+            })
+            .await;
+            eprintln!("session died: {}: {diagnostic}", self.session_id);
+            return Some(diagnostic);
+        }
         if let Some(death) = self.death_record() {
             return Some(death);
         }
@@ -8712,35 +8831,14 @@ impl KwinMcp {
                 return None;
             }
         };
-        let scope = session.scope.clone();
-        let workdir = session.host_xdg_dir.clone();
-        // Teardown below removes the sandbox log and the workdir's files, so
-        // what they say about the exit is read into the death record first.
-        let diagnostic = tokio::task::spawn_blocking(move || {
-            let mut diagnostic = scope.diagnose(status);
-            let top_process = if no_new_privs() {
-                SANDBOX_TOP_HOLDER
-            } else {
-                SANDBOX_TOP_PASTA
-            };
-            let evidence = sandbox_exit_evidence(
-                status,
-                &workdir,
-                &session_disk_path(&workdir).join("sandbox.log"),
-                top_process,
-                std::time::SystemTime::now(),
-            );
-            if let Some(fields) = diagnostic.as_object_mut() {
-                fields.extend(evidence);
-            }
-            diagnostic
-        })
-        .await
-        .unwrap_or_else(|error| serde_json::json!({"status":"dead", "reason":"sandbox_exited", "diagnostic_error":error.to_string()}));
+        let diagnostic =
+            sandbox_exit_diagnostic(status, session.scope.clone(), session.host_xdg_dir.clone())
+                .await;
         self.set_death(diagnostic.clone());
         let stopped = guard.take();
         drop(guard);
         if let Some(session) = stopped {
+            self.forget_clipboard(&session.host_xdg_dir);
             // The sandbox is already gone. No browser can flush to the
             // mediator, and this cleanup must survive cancellation of a tool
             // or of the reaper itself during transport shutdown.
@@ -8869,6 +8967,8 @@ impl KwinMcp {
             pending_cleanup: Arc::new(std::sync::Mutex::new(None)),
             launches: Arc::default(),
             pending_stop: Arc::default(),
+            unreached: Arc::default(),
+            saver: Arc::default(),
             display,
             frame_sockets: None,
         }
@@ -9072,6 +9172,97 @@ impl KwinMcp {
             )),
         }
     }
+    /// Resume the desktop if the host's shortage of RAM had frozen it.
+    async fn wake(&self, purpose: &str) {
+        let Some(directory) = self.session.read().await.as_ref().and_then(|session| {
+            session_scope_cgroup_directory(session.sandbox_child.id(), &session.scope.unit)
+        }) else {
+            return;
+        };
+        if self.saver.wake(&directory) {
+            eprintln!("memory: resumed {} for {purpose}", self.session_id);
+        }
+    }
+    /// Whether the host may take this desktop's RAM: nobody uses it, and nobody has
+    /// for `idle`.
+    fn unused(&self, session: &Session, idle: Duration) -> bool {
+        let viewer = session
+            .viewer_child
+            .as_ref()
+            .is_some_and(|viewer| viewer.status.is_none());
+        self.saver
+            .eligible(session.last_activity.elapsed(), idle, viewer)
+    }
+    fn unused_for(&self, idle: Duration) -> bool {
+        self.session.try_read().is_ok_and(|session| {
+            session
+                .as_ref()
+                .is_some_and(|session| self.unused(session, idle))
+        })
+    }
+    /// Stop this idle desktop because the host has neither RAM nor swap left.
+    /// False when it came into use since it was chosen.
+    async fn stop_for_memory(
+        &self,
+        host: memory_pressure::HostMemory,
+        threshold: Duration,
+    ) -> bool {
+        let Ok(_gate) = self.start_gate.try_lock() else {
+            return false;
+        };
+        let Ok(guard) = tokio::time::timeout(REAPER_LOCK_WAIT, self.session.write()).await else {
+            return false;
+        };
+        let Some(session) = guard.as_ref() else {
+            return false;
+        };
+        if !self.unused(session, threshold) {
+            return false;
+        }
+        let (ram, swap) = session
+            .scope
+            .memory_snapshot(session.sandbox_child.id())
+            .map_or((0, 0), |memory| {
+                (memory.current, memory.swap_current.unwrap_or(0))
+            });
+        let summary = format!(
+            "this server stopped the desktop, idle for {} s, for the {} MiB of RAM and {} MiB of swap it held, because the host has been out of both for {} s and no idle desktop could be paged out any further: the {}",
+            session.last_activity.elapsed().as_secs(),
+            ram >> 20,
+            swap >> 20,
+            memory_pressure::EXHAUSTED_BEFORE_STOP.as_secs(),
+            host.describe()
+        );
+        eprintln!("memory: {}: {summary}", self.session_id);
+        let mut death = serde_json::json!({
+            "status": session_registry::STATUS_DEAD,
+            "reason": SESSION_LIFECYCLE_REASON_HOST_MEMORY,
+            "exit_summary": summary,
+            "session_ended_at_unix_seconds": unix_now(),
+            "session_available_here": false,
+            "resume_guidance": "Call session_stop for this handle. Before a new session_start, free RAM or add swap on this host, or start the desktop on another one.",
+        });
+        if session.scope.memory_max != 0 {
+            death["memory_max_bytes"] = serde_json::json!(session.scope.memory_max);
+        }
+        // Closing the browser first would need its pages back in RAM, of which there is
+        // none. Chrome writes a cookie to disk within 30 s, so what a page changed by
+        // itself right before the desktop was frozen is all that can be lost.
+        if let Some(directory) =
+            session_scope_cgroup_directory(session.sandbox_child.id(), &session.scope.unit)
+        {
+            kill_scope(&directory);
+        }
+        self.end_desktop(
+            guard,
+            death,
+            true,
+            SESSION_LIFECYCLE_STATE_SESSION_DIED,
+            SESSION_LIFECYCLE_REASON_HOST_MEMORY,
+        )
+        .await;
+        true
+    }
     async fn session_memory_snapshot(&self) -> Option<SessionMemorySnapshot> {
         let guard = self.session.read().await;
         let session = guard.as_ref()?;
@@ -9226,14 +9417,19 @@ impl KwinMcp {
             eprintln!("shutdown: autoclean owns {}", dir.display());
         }
         let stopped = self.session.write().await.take();
-        let session_was_live = stopped.is_some();
+        let unreached = self.unreached().take();
+        let session_was_live = stopped.is_some() || unreached.is_some();
         if let Some(sess) = stopped {
-            if let Ok(mut clipboards) = self.clipboards.lock() {
-                clipboards
-                    .entries
-                    .remove(&sess.host_xdg_dir.join("wayland-0"));
-            }
+            self.forget_clipboard(&sess.host_xdg_dir);
             teardown_blocking(sess).await;
+        }
+        if let Some(desktop) = unreached {
+            let remains = desktop.give_up();
+            self.forget_clipboard(&remains.host_xdg_dir);
+            let _ = tokio::task::spawn_blocking(move || {
+                clear_remains(remains, &StopProgress::default())
+            })
+            .await;
         }
         let cleanup = self.workdir.remove();
         let cleanup_changed = !matches!(&cleanup, WorkdirCleanup::NothingOwned);
@@ -10211,6 +10407,12 @@ fn stop_pending_report(
 /// time to flush their cookies while the compositor, the network and the
 /// wallet still run. Each stage is bounded; nothing on the host is touched.
 async fn close_session_apps(sess: &mut Session, progress: &StopProgress) -> Vec<String> {
+    // A desktop that a shortage of RAM froze answers none of the requests below.
+    if let Some(directory) =
+        session_scope_cgroup_directory(sess.sandbox_child.id(), &sess.scope.unit)
+    {
+        memory_pressure::thaw(&directory);
+    }
     progress.begin(STAGE_KWIN_CLOSE);
     let kwin_windows_closed =
         match tokio::time::timeout(STOP_KWIN_CLOSE_LIMIT, request_kwin_browser_close(sess)).await {
@@ -10685,6 +10887,14 @@ fn scope_processes_by_cgroup(directory: &Path) -> Vec<i32> {
         .collect()
 }
 
+/// The kernel's own kill of a whole scope. It reaches members that left the process
+/// group, and frozen ones without running them.
+fn kill_scope(directory: &Path) {
+    if let Err(error) = std::fs::write(directory.join("cgroup.kill"), "1") {
+        eprintln!("cleanup: could not kill {}: {error}", directory.display());
+    }
+}
+
 /// Wait up to `wait` for a stopped session's scope to empty. Returns what is
 /// still in it afterwards, or None once it is empty or gone.
 fn wait_for_scope_exit(unit: &str, directory: &Path, wait: Duration) -> Option<serde_json::Value> {
@@ -10698,12 +10908,11 @@ fn wait_for_scope_exit(unit: &str, directory: &Path, wait: Duration) -> Option<s
         if started.elapsed() >= wait {
             break members;
         }
-        // The scope was stopped and its group killed. Whatever is left gets
-        // the kernel's own kill of the whole cgroup once more, which reaches
-        // members that left the process group.
+        // The scope was stopped and its group killed. Whatever is left is killed
+        // with the scope once more.
         if !killed && started.elapsed() >= wait / 4 {
             killed = true;
-            let _ = std::fs::write(directory.join("cgroup.kill"), "1");
+            kill_scope(directory);
         }
         std::thread::sleep(SCOPE_EXIT_POLL);
     };
@@ -10761,12 +10970,41 @@ fn test_slow_storage() {
 /// The forced part of a teardown: the session's processes are ended and its
 /// files deleted. It blocks, so it runs on a blocking thread; `progress`
 /// names the stage it is in for whoever waits.
-fn teardown(mut sess: Session, progress: &StopProgress) -> TeardownReport {
-    let mut cookie_errors = std::mem::take(&mut sess.cookie_errors);
+fn teardown(sess: Session, progress: &StopProgress) -> TeardownReport {
     drop(sess.cdp.set(None));
+    let remains = DesktopRemains {
+        scope: sess.scope,
+        sandbox_child: sess.sandbox_child,
+        sandbox_stdin: Some(sess.sandbox_stdin),
+        service_proxy_children: sess.service_proxy_children,
+        viewer_child: sess.viewer_child,
+        cookie_roots: sess.cookie_roots,
+        cookie_errors: sess.cookie_errors,
+        overlay_work_paths: sess.overlay_work_paths,
+        host_xdg_dir: sess.host_xdg_dir,
+    };
+    clear_remains(remains, progress)
+}
+
+/// What there is to end and to clear away of a desktop, also of one that this server
+/// has no connection to.
+struct DesktopRemains {
+    scope: SessionScope,
+    sandbox_child: SessionProcess,
+    sandbox_stdin: Option<std::os::fd::OwnedFd>,
+    service_proxy_children: Vec<SessionProcess>,
+    viewer_child: Option<SessionProcess>,
+    cookie_roots: Vec<kwin_mcp::browser_cookies::CookieRoot>,
+    cookie_errors: Vec<String>,
+    overlay_work_paths: Vec<PathBuf>,
+    host_xdg_dir: PathBuf,
+}
+
+fn clear_remains(remains: DesktopRemains, progress: &StopProgress) -> TeardownReport {
+    let mut cookie_errors = remains.cookie_errors;
     // Kill the viewer first so it can flush any pending wayland requests
     // before the container's compositor disappears.
-    if let Some(viewer) = sess.viewer_child.take() {
+    if let Some(viewer) = remains.viewer_child {
         progress.begin(STAGE_VIEWER);
         end_viewer(
             viewer,
@@ -10774,28 +11012,29 @@ fn teardown(mut sess: Session, progress: &StopProgress) -> TeardownReport {
             "viewer",
         );
     }
-    drop(sess.sandbox_stdin);
-    let scope_directory = session_scope_cgroup_directory(sess.sandbox_child.id(), &sess.scope.unit);
+    drop(remains.sandbox_stdin);
+    let scope = remains.scope;
+    let scope_directory = session_scope_cgroup_directory(remains.sandbox_child.id(), &scope.unit);
     progress.begin(STAGE_SCOPE);
-    sess.scope.stop();
+    scope.stop();
     // Kill the pasta and bwrap process group (negative PID = entire group).
     progress.begin(STAGE_SANDBOX);
-    terminate_child(sess.sandbox_child, true, "sandbox");
+    terminate_child(remains.sandbox_child, true, "sandbox");
     progress.begin(STAGE_SCOPE_EXIT);
     let exiting = scope_directory
-        .and_then(|directory| wait_for_scope_exit(&sess.scope.unit, &directory, SCOPE_EXIT_WAIT));
+        .and_then(|directory| wait_for_scope_exit(&scope.unit, &directory, SCOPE_EXIT_WAIT));
     progress.begin(STAGE_PROXIES);
-    for proxy in std::mem::take(&mut sess.service_proxy_children) {
+    for proxy in remains.service_proxy_children {
         terminate_child(proxy, false, "session D-Bus proxy");
     }
     progress.begin(STAGE_COOKIES);
-    if let Err(error) = kwin_mcp::browser_cookies::persist(&sess.cookie_roots) {
+    if let Err(error) = kwin_mcp::browser_cookies::persist(&remains.cookie_roots) {
         let message = format!("{error:#}");
         eprintln!("teardown: browser cookies were not saved: {error:#}");
         cookie_errors.push(message);
     }
     progress.begin(STAGE_PAGE_STORAGE);
-    let page_storage = session_disk_path(&sess.host_xdg_dir).join(PAGE_STORAGE_DIR);
+    let page_storage = session_disk_path(&remains.host_xdg_dir).join(PAGE_STORAGE_DIR);
     if let Err(error) = kwin_mcp::page_storage::persist(&page_storage) {
         eprintln!("teardown: browser page storage was not saved: {error:#}");
         cookie_errors.push(format!("page storage: {error:#}"));
@@ -10803,19 +11042,19 @@ fn teardown(mut sess: Session, progress: &StopProgress) -> TeardownReport {
     progress.begin(STAGE_STORAGE);
     test_slow_storage();
     use std::os::unix::fs::PermissionsExt;
-    for path in &sess.overlay_work_paths {
+    for path in &remains.overlay_work_paths {
         if let Ok(metadata) = std::fs::metadata(path) {
             let mut permissions = metadata.permissions();
             permissions.set_mode(0o700);
             let _ = std::fs::set_permissions(path, permissions);
         }
     }
-    let _ = std::fs::remove_dir_all(sess.host_xdg_dir.join("tmp"));
-    let disk = session_disk_path(&sess.host_xdg_dir);
+    let _ = std::fs::remove_dir_all(remains.host_xdg_dir.join("tmp"));
+    let disk = session_disk_path(&remains.host_xdg_dir);
     if let Err(error) = remove_verified_workdir(&disk) {
         eprintln!("teardown: retained {}: {error}", disk.display());
     }
-    cleanup_stale_session_files(&sess.host_xdg_dir);
+    cleanup_stale_session_files(&remains.host_xdg_dir);
     progress.end();
     (cookie_errors, exiting)
 }
@@ -17929,6 +18168,7 @@ const SESSION_LIFECYCLE_STATE_SESSION_EXPIRED: &str = "session_expired";
 const SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT: &str = "idle_timeout";
 const SESSION_LIFECYCLE_STATE_SESSION_DIED: &str = "session_dead";
 const SESSION_LIFECYCLE_REASON_SANDBOX_EXITED: &str = "sandbox_exited";
+const SESSION_LIFECYCLE_REASON_HOST_MEMORY: &str = "host_memory_exhausted";
 const SESSION_LIFECYCLE_STATE_START_FAILED: &str = "session_start_failed";
 const SESSION_LIFECYCLE_REASON_START_FAILED: &str = "start_failed";
 const SESSION_LIFECYCLE_STATE_START_ABANDONED: &str = "session_start_abandoned";
@@ -17997,7 +18237,7 @@ impl SessionLifecycleRecord {
                 SESSION_LIFECYCLE_REASON_IDLE_TIMEOUT
             ) | (
                 SESSION_LIFECYCLE_STATE_SESSION_DIED,
-                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED
+                SESSION_LIFECYCLE_REASON_SANDBOX_EXITED | SESSION_LIFECYCLE_REASON_HOST_MEMORY
             ) | (
                 SESSION_LIFECYCLE_STATE_START_FAILED,
                 SESSION_LIFECYCLE_REASON_START_FAILED
@@ -21039,6 +21279,7 @@ impl KwinMcp {
         let progress = Arc::new(StopProgress::default());
         let mut cookie_errors = Vec::new();
         let mut session = None;
+        let mut remains = None;
         match plan {
             session_registry::StopPlan::Teardown => {
                 // The stopped status is recorded before the desktop is released,
@@ -21057,11 +21298,7 @@ impl KwinMcp {
                 let stopped = guard.take();
                 drop(guard);
                 if let Some(mut sess) = stopped {
-                    if let Ok(mut clipboards) = self.clipboards.lock() {
-                        clipboards
-                            .entries
-                            .remove(&sess.host_xdg_dir.join("wayland-0"));
-                    }
+                    self.forget_clipboard(&sess.host_xdg_dir);
                     let graceful_until = deadline
                         .checked_sub(STOP_FORCED_RESERVE)
                         .unwrap_or(deadline);
@@ -21081,20 +21318,33 @@ impl KwinMcp {
                     session = Some(sess);
                 }
             }
-            session_registry::StopPlan::Clear => {}
+            session_registry::StopPlan::Clear => {
+                if let Some(desktop) = self.unreached().take() {
+                    self.set_death(terminal_record(
+                        session_registry::STATUS_STOPPED,
+                        SESSION_LIFECYCLE_REASON_SESSION_STOP,
+                    ));
+                    let left = desktop.give_up();
+                    self.forget_clipboard(&left.host_xdg_dir);
+                    remains = Some(left);
+                }
+            }
             session_registry::StopPlan::Abandon => self.set_death(terminal_record(
                 session_registry::STATUS_START_FAILED,
                 SESSION_LIFECYCLE_REASON_START_FAILED,
             )),
         }
-        let desktop_stopped = matches!(plan, session_registry::StopPlan::Teardown);
+        let desktop_stopped =
+            matches!(plan, session_registry::StopPlan::Teardown) || remains.is_some();
         let abandon = matches!(plan, session_registry::StopPlan::Abandon);
         let workdir = Arc::clone(&self.workdir);
         let job_progress = Arc::clone(&progress);
         let job = tokio::task::spawn_blocking(move || {
-            let report: TeardownReport = session
-                .map(|sess| teardown(sess, &job_progress))
-                .unwrap_or_default();
+            let report: TeardownReport = match (session, remains) {
+                (Some(session), _) => teardown(session, &job_progress),
+                (None, Some(remains)) => clear_remains(remains, &job_progress),
+                (None, None) => TeardownReport::default(),
+            };
             job_progress.begin(STAGE_WORKDIR);
             let cleanup = workdir.remove();
             job_progress.end();
@@ -26216,7 +26466,8 @@ Options:\n\
   --listen ADDRESS[:PORT]  Serve other machines' kwin-mcp servers over WebSocket instead of\n\
                          stdio (default port: {}); peers must present the shared secret in\n\
                          ~/.config/kwin-mcp/remote-secret (mode 0600). A peer's sessions\n\
-                         stop when its connection drops. A network such as 192.168.1.0/24\n\
+                         stop when it ends, and 10 minutes after its connection\n\
+                         was lost. A network such as 192.168.1.0/24\n\
                          in place of ADDRESS means the address this machine has in it\n\
   --link-mbps N          With --listen: speed in Mb/s of the link to remote viewers, in\n\
                          place of the routing interface's own (loopback: unlimited). Frames\n\
@@ -26226,6 +26477,9 @@ Options:\n\
   --memory-high GIB      Session memory pressure threshold (default: {}; 0 disables)\n\
   --memory-max GIB       Session memory limit (default: {}; must be positive)\n\
   --memory-swap-max GIB  Session swap limit (default: {}; 0 disables)\n\
+  --idle-reclaim SECONDS  Take RAM from desktops without a tool call for SECONDS while the\n\
+                         host is short of it, by paging them out and freezing them, and\n\
+                         page out those idle ten times as long (default: {}; 0 disables)\n\
   --stats [SECONDS]      Print recent session_start statistics (default: {DEFAULT_STATS_SECONDS}s)\n\n\
 With no mode flag, serve MCP requests on stdin/stdout. Display dimensions must\n\
 be {MIN_SCREEN_DIM}..={MAX_SCREEN_DIM}; --memory-high must not exceed --memory-max.",
@@ -26233,6 +26487,7 @@ be {MIN_SCREEN_DIM}..={MAX_SCREEN_DIM}; --memory-high must not exceed --memory-m
         DEFAULT_MEMORY_HIGH / GIB_BYTES,
         DEFAULT_MEMORY_MAX / GIB_BYTES,
         DEFAULT_MEMORY_SWAP_MAX / GIB_BYTES,
+        memory_pressure::DEFAULT_IDLE_SECONDS,
     ))
 }
 
@@ -26258,6 +26513,7 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
         memory_high: Some(DEFAULT_MEMORY_HIGH),
         memory_max: DEFAULT_MEMORY_MAX,
         memory_swap_max: DEFAULT_MEMORY_SWAP_MAX,
+        idle_reclaim: Some(Duration::from_secs(memory_pressure::DEFAULT_IDLE_SECONDS)),
         viewer_frameless: false,
     };
     while let Some(arg) = args.next() {
@@ -26302,6 +26558,18 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
             "--memory-max" => cfg.memory_max = parse_memory_arg(&mut args, "--memory-max")?,
             "--memory-swap-max" => {
                 cfg.memory_swap_max = parse_memory_arg(&mut args, "--memory-swap-max")?
+            }
+            "--idle-reclaim" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--idle-reclaim requires seconds".to_owned())?;
+                cfg.idle_reclaim = match value
+                    .parse::<u64>()
+                    .map_err(|error| format!("--idle-reclaim '{value}': {error}"))?
+                {
+                    0 => None,
+                    seconds => Some(Duration::from_secs(seconds)),
+                };
             }
             other => {
                 return Err(format!(
@@ -27356,17 +27624,33 @@ impl LastCalls {
 }
 
 const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other agents' sessions. Use IDs from your own session_start calls, or explicitly attach to a specific existing session authorized by the user with session_attach. Attachment transfers no lifecycle ownership.";
-const SESSION_RESUME_GUIDANCE: &str = "Call session_list to inspect sessions owned by this kwin-mcp process. Use session_stop with an ID listed as dead, stopped, expired, or start_blocked to clear it. If the original process is no longer running and the saved ID is absent, call session_start without session_id to create a new desktop, relaunch the applications, and restore your task. The old desktop cannot be resumed here.";
+const SESSION_RESUME_GUIDANCE: &str = "Call session_list to inspect sessions owned by this kwin-mcp process. Use session_stop with an ID listed as dead, stopped, expired, or start_blocked to clear it; one listed as unreachable can still come back by itself. If the original process is no longer running and the saved ID is absent, call session_start without session_id to create a new desktop, relaunch the applications, and restore your task. The old desktop cannot be resumed here.";
 const SESSION_CONTROL_SOCKET_PREFIX: &str = "kwin-mcp-control-";
 const SESSION_CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The longest a server that re-executes itself refuses forwarded calls: the old image
+/// waits for those under way, for the requests to other machines, for the listeners it
+/// dials again and tells that it ends, and for the connections to stand still; the new one
+/// waits for its compositors. A wait that is added between the two control sockets counts
+/// here.
+const REEXECUTION_SILENCE: Duration = Duration::from_secs(
+    2 * REMOTE_HOLD_WAIT.as_secs()
+        + 2 * GOODBYE_WAIT.as_secs()
+        + remote::HANDOVER_WAIT.as_secs()
+        + REATTACH_LIMIT.as_secs(),
+);
 /// How long a forwarded call keeps trying to reach an owner that is running
-/// but not answering on its control socket, and how often it tries.
-const SESSION_CONTROL_RETRY_WAIT: Duration = Duration::from_secs(5);
+/// but refuses it, and how often it tries: longer than a re-execution takes, with
+/// some seconds for the start of the new image.
+const SESSION_CONTROL_RETRY_WAIT: Duration = Duration::from_secs(REEXECUTION_SILENCE.as_secs() + 5);
 const SESSION_CONTROL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// How long an owner may take the connection of a forwarded call and answer nothing. One
+/// that re-executes itself refuses it, so this one hangs, and the caller is told.
+const SESSION_CONTROL_SILENCE: Duration = Duration::from_secs(5);
 const LISTEN_ACCEPT_RETRY: Duration = Duration::from_millis(200);
 const SESSION_CONTROL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a re-execution waits for requests to other machines to return
-/// before it goes on without their connections.
+/// How long a re-execution waits for forwarded calls to end before it goes on without
+/// their answers, and then for requests to other machines to return before it goes on
+/// without their connections.
 const REMOTE_HOLD_WAIT: Duration = Duration::from_secs(30);
 
 fn session_owner_pid(id: &str) -> Option<u32> {
@@ -27852,17 +28136,26 @@ async fn forward_session_call_checked(
     // An owner that is re-executing itself for a new binary refuses forwarded
     // calls until its new image listens again, which takes a moment. While
     // the owner is running the connection is tried again, so the caller sees
-    // a slower call and not a session that seems to be gone (#867).
+    // a slower call and not a session that seems to be gone (#867). An owner that
+    // takes the connection and says nothing hangs, and is not waited for that long.
     let began = std::time::Instant::now();
-    let mut connected = connect().await;
-    while !matches!(connected, Ok(Some(_)))
-        && began.elapsed() < SESSION_CONTROL_RETRY_WAIT
-        && kwin_mcp_server_running(server_pid)
-    {
+    let mut silence = Duration::ZERO;
+    let connected = loop {
+        let attempt = std::time::Instant::now();
+        match connect().await {
+            Ok(Some(service)) => break Some(service),
+            Ok(None) => silence = Duration::ZERO,
+            Err(_) => silence += attempt.elapsed(),
+        }
+        if silence >= SESSION_CONTROL_SILENCE
+            || began.elapsed() >= SESSION_CONTROL_RETRY_WAIT
+            || !kwin_mcp_server_running(server_pid)
+        {
+            break None;
+        }
         tokio::time::sleep(SESSION_CONTROL_RETRY_INTERVAL).await;
-        connected = connect().await;
-    }
-    let Ok(Some(mut service)) = connected else {
+    };
+    let Some(mut service) = connected else {
         return if expected_owner.is_some() {
             Err(session_attach_error(
                 "attached_session_owner_unavailable",
@@ -28225,6 +28518,16 @@ async fn viewer_closed_with_session(
     .await
 }
 
+/// A running desktop as [`SessionRouter::relieve_host`] sees it.
+struct MemoryDesktop {
+    id: String,
+    service: KwinMcp,
+    directory: PathBuf,
+    idle: Duration,
+    /// RAM and swap, in bytes.
+    held: u64,
+}
+
 #[derive(Clone)]
 struct SessionRouter {
     attached: Arc<tokio::sync::RwLock<std::collections::BTreeMap<String, AttachedSession>>>,
@@ -28256,6 +28559,16 @@ struct SessionRouter {
     viewers: Arc<viewer_end::Viewers>,
     /// Graphics cards a KWin of this server could not use, for later sessions.
     unusable_cards: graphics_cards::Unusable,
+    /// What the caller of a `--listen` server said on the connection this router
+    /// serves.
+    goodbye: Arc<tokio::sync::watch::Sender<Goodbye>>,
+}
+
+/// The latest [`remote::GOODBYE`] of a connection.
+#[derive(Clone, Copy, Default)]
+struct Goodbye {
+    number: u64,
+    ends: bool,
 }
 
 /// The least time left of a start's budget that is worth a second attempt.
@@ -28306,6 +28619,39 @@ impl RemoteHost {
     }
 }
 
+const GOODBYE_WAIT: Duration = Duration::from_secs(5);
+/// How often a caller tries to come back to a listener, and how long a call for
+/// a session there waits for that.
+const REMOTE_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+const REMOTE_RECONNECT_WAIT: Duration = Duration::from_secs(20);
+
+/// A lost connection that one loop opens again ([`RemoteSessions::reconnect`]).
+#[derive(Clone, Copy)]
+struct Loss {
+    /// Since when there is none. A listener counts the time it keeps the sessions
+    /// from its latest connection, also from one that failed right after it.
+    since: std::time::Instant,
+    /// Which loss it is: the loop of an earlier one has nothing to do with it.
+    number: u64,
+}
+
+/// What a call for a session on another machine finds.
+enum Carrier {
+    Open(rmcp::Peer<rmcp::RoleClient>),
+    /// The connection was lost this long ago and is not back yet.
+    Reconnecting(Duration),
+    /// The session has ended.
+    Lost,
+}
+
+fn tool_request(
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<rmcp::model::CallToolRequestParams, McpError> {
+    serde_json::from_value(serde_json::json!({"name": name, "arguments": arguments}))
+        .map_err(|error| McpError::internal_error(error.to_string(), None))
+}
+
 /// The session_list record of a session whose connection to `host` ended.
 fn connection_lost_record(id: &str, host: &str) -> serde_json::Value {
     serde_json::json!({"session_id": id, "host": host, "status": "connection_lost"})
@@ -28321,24 +28667,41 @@ fn connection_ended(error: &rmcp::service::ServiceError) -> bool {
     )
 }
 
-/// Sessions on other machines. A listener stops a peer's sessions when the
-/// peer's connection ends, so each host's connection lives as long as this
-/// server's client does and is closed with it. A re-execution keeps the
-/// connections (see [`RemoteSessions::hold`]); nothing else does.
+/// Sessions on other machines. Each host's connection lives as long as this
+/// server's client does and is closed with it, which ends the sessions there. A
+/// re-execution keeps the connections (see [`RemoteSessions::hold`]). One that is
+/// lost is opened again, and the listener keeps the sessions for that (#1082).
 #[derive(Default)]
 struct RemoteSessions {
     /// One connection per listener, keyed by `name:port`.
     hosts: tokio::sync::Mutex<std::collections::BTreeMap<String, RemoteHost>>,
     /// session_id → the listener that owns it.
     sessions: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-    /// Sessions whose connection ended. Their listener stopped them, and a new
-    /// connection to the same host does not know them.
+    /// Sessions that ended with their connection: their listener no longer has
+    /// them, or it could not be reached in time.
     lost: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// `name:port` → this server's token there, which gives it its sessions back.
+    callers: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// `name:port` → its lost connection, which is being opened again. Entries
+    /// come and go under the lock on `hosts`: a host is in one of the two.
+    reconnecting: std::sync::Mutex<std::collections::BTreeMap<String, Loss>>,
+    /// Listeners that were asked for a session on a connection that was lost
+    /// before the answer: one may be there that nobody has the ID of.
+    unanswered: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Held per host while it is dialed, so that a host has one connection and a
+    /// host that does not answer holds up no other.
+    dialing: std::sync::Mutex<std::collections::BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// This server ends with its connections: a listener is told so as soon as
+    /// it is reached.
+    leaving: std::sync::atomic::AtomicBool,
+    /// This server is ending: a connection that closes now is not opened again.
+    closing: std::sync::atomic::AtomicBool,
     /// session_id → the port on this machine's loopback that carries CDP
     /// connections to the session's CDP port on its machine (#961).
     cdp_forwards: std::sync::Mutex<std::collections::BTreeMap<String, CdpForward>>,
-    /// The serial of the next connection.
-    next_serial: std::sync::atomic::AtomicU64,
+    /// The latest serial of a connection, a loss or a goodbye. It goes on in the
+    /// next process image, for the listeners compare the numbers of the goodbyes.
+    last_serial: std::sync::atomic::AtomicU64,
     /// session_id → the viewer window on this machine. Held across a whole
     /// viewer_open or viewer_close, so they run one at a time.
     viewers: tokio::sync::Mutex<std::collections::BTreeMap<String, RemoteViewer>>,
@@ -28369,9 +28732,17 @@ struct RemoteRestore {
     /// session_id → the process of its open viewer window.
     #[serde(default)]
     viewers: std::collections::BTreeMap<String, u32>,
-    /// Sessions whose connection had ended.
+    /// Sessions that had ended with their connection.
     #[serde(default)]
     lost: std::collections::BTreeSet<String>,
+    /// `name:port` → this server's token there.
+    #[serde(default)]
+    callers: std::collections::BTreeMap<String, String>,
+    /// Listeners that may have a session nobody has the ID of.
+    #[serde(default)]
+    unanswered: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    last_serial: u64,
     /// session_id → the CDP forward to keep, on the same local port.
     #[serde(default)]
     cdp_forwards: std::collections::BTreeMap<String, CdpForwardRestore>,
@@ -28404,21 +28775,34 @@ impl Drop for CdpForward {
 /// Everything about the sessions on other machines stands still while this
 /// lives: no request to a listener is under way or can start, and the kept
 /// control sockets move no bytes. An exec ends that by replacing the process;
-/// dropping this (the exec failed) lets everything run again.
+/// dropping this (there was no exec) lets everything run again.
 struct RemoteHold<'a> {
+    remote: Arc<RemoteSessions>,
     wires: Vec<remote::Handover>,
+    /// The listeners were told that this server ends with its connections.
+    leaving: bool,
     /// The descriptors the next image inherits, named in the reload state.
     /// They are closed on exec until the exec itself (see `reexecute`).
     _sockets: Vec<std::os::fd::OwnedFd>,
-    _calls: tokio::sync::RwLockWriteGuard<'a, ()>,
-    _hosts: tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteHost>>,
-    _viewers: tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteViewer>>,
+    /// None when a request did not return in time.
+    _still: Option<RemoteStandstill<'a>>,
 }
+
+/// The locks on `viewers`, `hosts` and `calls`.
+type RemoteStandstill<'a> = (
+    tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteViewer>>,
+    tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteHost>>,
+    tokio::sync::RwLockWriteGuard<'a, ()>,
+);
 
 impl Drop for RemoteHold<'_> {
     fn drop(&mut self) {
         for wire in &self.wires {
             wire.release();
+        }
+        if self.leaving {
+            let remote = Arc::clone(&self.remote);
+            tokio::spawn(async move { remote.stay().await });
         }
     }
 }
@@ -28544,7 +28928,52 @@ impl RemoteSessions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Whether session `id` ran on a connection that has ended.
+    fn callers(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+        self.callers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn reconnecting(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Loss>> {
+        self.reconnecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// How long the connection to `host` has been lost.
+    fn lost_for(&self, host: &str) -> Duration {
+        let loss = self.reconnecting().get(host).copied();
+        loss.map(|loss| loss.since.elapsed()).unwrap_or_default()
+    }
+    /// Held while `host` is dialed.
+    fn dial_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.dialing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(host.to_owned())
+            .or_default()
+            .clone()
+    }
+    /// The sessions on `host` that have not ended.
+    fn held(&self, host: &str) -> Vec<String> {
+        let lost = self.lost().clone();
+        self.sessions()
+            .iter()
+            .filter(|(id, owner)| *owner == host && !lost.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    /// Marks sessions as ended with their connection.
+    fn lose(&self, ids: Vec<String>) {
+        for id in &ids {
+            self.cdp_forwards().remove(id);
+        }
+        self.lost().extend(ids);
+    }
+    /// Whether session `id` ended with its connection.
     fn is_lost(&self, id: &str) -> bool {
         self.lost().contains(id)
     }
@@ -28625,44 +29054,163 @@ impl RemoteSessions {
             .filter(|link| link.open())
             .map(|link| link.service.peer().clone())
     }
-    /// Removes the connection to `host` once it has ended: connection
-    /// `serial`, or with none given whichever is not open (or none at all, as
-    /// after a re-execution that could not keep it). Its listener stopped the
-    /// sessions it carried, which are lost from then on; the next request to
-    /// `host` dials it again.
-    fn retire(
-        &self,
-        hosts: &mut std::collections::BTreeMap<String, RemoteHost>,
+    /// What carries session `id` of `host` now. While a lost connection is being
+    /// opened again, this waits for it for a while.
+    async fn carrier(&self, id: &str, host: &str) -> Carrier {
+        let deadline = tokio::time::Instant::now() + REMOTE_RECONNECT_WAIT;
+        loop {
+            if self.is_lost(id) {
+                return Carrier::Lost;
+            }
+            if let Some(peer) = self.connected(host).await {
+                return Carrier::Open(peer);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Carrier::Reconnecting(self.lost_for(host));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    /// Opens the lost connection to `host` again and takes up the sessions there,
+    /// for as long as a listener keeps them. `serial` was the connection. One
+    /// loop does that for a loss, and it ends with the loss, whoever opened the
+    /// connection.
+    async fn reconnect(
+        self: &Arc<Self>,
         host: &str,
         serial: Option<u64>,
+        client: Option<rmcp::model::ClientInfo>,
     ) {
-        let keep = match hosts.get(host) {
-            Some(link) => serial.map_or(link.open(), |serial| link.serial != serial),
-            // Connection `serial` was retired already, with its sessions.
-            None => serial.is_some(),
+        use std::collections::btree_map::Entry;
+        use std::sync::atomic::Ordering;
+        let number = self.serial();
+        let held = {
+            let mut hosts = self.hosts.lock().await;
+            if hosts
+                .get(host)
+                .is_some_and(|link| Some(link.serial) != serial)
+            {
+                return;
+            }
+            hosts.remove(host);
+            let held = self.held(host).len();
+            if self.closing.load(Ordering::Relaxed)
+                || (held == 0 && !self.unanswered().contains(host))
+            {
+                return;
+            }
+            match self.reconnecting().entry(host.to_owned()) {
+                Entry::Occupied(_) => return,
+                Entry::Vacant(entry) => {
+                    let since = std::time::Instant::now();
+                    entry.insert(Loss { since, number });
+                }
+            }
+            held
         };
-        if keep {
-            return;
+        eprintln!(
+            "remote: the connection to {host} was lost; opening it again for its {held} sessions"
+        );
+        while let Err(error) = self.connect(host, client.clone()).await {
+            if self.closing.load(Ordering::Relaxed) || self.loss_ended(host, number, &error).await {
+                return;
+            }
+            tokio::time::sleep(remote_reconnect_interval()).await;
         }
-        hosts.remove(host);
-        let mut lost = self.lost();
-        let carried: Vec<String> = self
-            .sessions()
-            .iter()
-            .filter(|(id, owner)| *owner == host && !lost.contains(*id))
-            .map(|(id, _)| id.clone())
+    }
+    /// Whether loss `number` of `host` is over: the connection is open again, or
+    /// was in between, or `error` was the last try the listener's time allows, and
+    /// the sessions are given up here.
+    async fn loss_ended(&self, host: &str, number: u64, error: &McpError) -> bool {
+        // Nobody is half way through opening the connection meanwhile.
+        let dialing = self.dial_lock(host);
+        let _dialing = dialing.lock().await;
+        let _hosts = self.hosts.lock().await;
+        let loss = self.reconnecting().get(host).copied();
+        let Some(loss) = loss.filter(|loss| loss.number == number) else {
+            return true;
+        };
+        if loss.since.elapsed() < remote_keep() {
+            return false;
+        }
+        let held = self.held(host);
+        eprintln!(
+            "remote: {host} could not be reached in time; its {} sessions are given up: {}",
+            held.len(),
+            error.message
+        );
+        self.lose(held);
+        self.unanswered().remove(host);
+        self.reconnecting().remove(host);
+        true
+    }
+    /// After a session_start on connection `serial` was lost before its answer:
+    /// has the connection opened again, on which such a session is stopped.
+    fn clear_unanswered(
+        self: &Arc<Self>,
+        host: &str,
+        serial: u64,
+        client: Option<rmcp::model::ClientInfo>,
+    ) {
+        let (remote, host) = (Arc::clone(self), host.to_owned());
+        tokio::spawn(async move { remote.reconnect(&host, Some(serial), client).await });
+    }
+    /// Has a connection opened again when it is lost.
+    fn watch(
+        self: &Arc<Self>,
+        host: &str,
+        serial: u64,
+        wire: remote::Handover,
+        client: Option<rmcp::model::ClientInfo>,
+    ) {
+        let (remote, host) = (Arc::clone(self), host.to_owned());
+        tokio::spawn(async move {
+            wire.closed().await;
+            remote.reconnect(&host, Some(serial), client).await;
+        });
+    }
+    /// Compares this server's sessions on `host` with those the listener has
+    /// after a new connection. One it no longer has ended. One not held here is
+    /// from a start whose answer was lost with the connection, or was given up
+    /// already, and is stopped.
+    async fn take_up(
+        self: &Arc<Self>,
+        host: &str,
+        listener: &rmcp::Peer<rmcp::RoleClient>,
+    ) -> Result<(), McpError> {
+        let list = tool_request("session_list", serde_json::json!({}))?;
+        let listed = self.call(listener, host, list).await?;
+        let there: std::collections::BTreeSet<String> = listed
+            .structured_content
+            .as_ref()
+            .and_then(|data| data["sessions"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|record| record["session_id"].as_str().map(str::to_owned))
             .collect();
-        if !carried.is_empty() {
+        let ended: Vec<String> = self
+            .held(host)
+            .into_iter()
+            .filter(|id| !there.contains(id))
+            .collect();
+        if !ended.is_empty() {
             eprintln!(
-                "remote: the connection to {host} has ended; its {} sessions there stopped with it",
-                carried.len()
+                "remote: {host} no longer has {} of this server's sessions",
+                ended.len()
             );
+            self.lose(ended);
         }
-        let mut forwards = self.cdp_forwards();
-        for id in &carried {
-            forwards.remove(id);
+        self.unanswered().remove(host);
+        let held = self.held(host);
+        for id in there.into_iter().filter(|id| !held.contains(id)) {
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}))?;
+            let (remote, listener, host) = (Arc::clone(self), listener.clone(), host.to_owned());
+            tokio::spawn(async move {
+                eprintln!("remote: stopping {id} on {host}, which this server does not hold");
+                let _ = remote.call(&listener, &host, stop).await;
+            });
         }
-        lost.extend(carried);
+        Ok(())
     }
     /// A request to a listener. A re-execution waits for it to return.
     async fn call(
@@ -28762,19 +29310,19 @@ impl RemoteSessions {
         }
     }
     /// The connection to `host`, opened now unless one is open. The listener
-    /// sees `client`, so it shapes results for the client that reads them.
-    /// A connection that has ended is dialed again; the serial tells which
-    /// connection the peer belongs to.
+    /// sees `client`, so it shapes results for the client that reads them. The
+    /// serial tells which connection the peer belongs to.
     async fn connect(
-        &self,
+        self: &Arc<Self>,
         host: &str,
         client: Option<rmcp::model::ClientInfo>,
     ) -> Result<(rmcp::Peer<rmcp::RoleClient>, u64), McpError> {
-        let mut hosts = self.hosts.lock().await;
-        if let Some(link) = hosts.get(host).filter(|link| link.open()) {
+        use std::sync::atomic::Ordering;
+        let dialing = self.dial_lock(host);
+        let _dialing = dialing.lock().await;
+        if let Some(link) = self.hosts.lock().await.get(host).filter(|link| link.open()) {
             return Ok((link.service.peer().clone(), link.serial));
         }
-        self.retire(&mut hosts, host, None);
         let unreachable = |error: String| {
             remote_error(
                 "remote_host_unreachable",
@@ -28785,126 +29333,233 @@ impl RemoteSessions {
             )
         };
         let secret = remote::read_secret().map_err(unreachable)?;
-        let (transport, wire) = remote::connect(host, &secret).await.map_err(unreachable)?;
-        let service = rmcp::service::serve_client(client.unwrap_or_default(), transport)
+        let token = self
+            .callers()
+            .entry(host.to_owned())
+            .or_insert_with(remote::new_ticket)
+            .clone();
+        let (transport, wire) = remote::connect(host, &secret, &token)
+            .await
+            .map_err(unreachable)?;
+        // From now on the listener counts from the end of this connection.
+        if let Some(loss) = self.reconnecting().get_mut(host) {
+            loss.since = std::time::Instant::now();
+        }
+        let service = rmcp::service::serve_client(client.clone().unwrap_or_default(), transport)
             .await
             .map_err(|error| unreachable(format!("MCP handshake failed: {error}")))?;
         let peer = service.peer().clone();
+        self.take_up(host, &peer)
+            .await
+            .map_err(|error| unreachable(error.message.to_string()))?;
         let serial = self.serial();
         let link = RemoteHost {
             service,
-            wire,
+            wire: wire.clone(),
             serial,
         };
+        let mut hosts = self.hosts.lock().await;
+        // Not before it is entered: one that breaks off until then was lost, and
+        // `stay` takes the goodbye back on those that are entered.
+        let closing = self.closing.load(Ordering::Relaxed);
+        if closing || self.leaving.load(Ordering::Relaxed) {
+            self.say_goodbye(&peer, true).await;
+        }
+        // `close` does not see this connection any more. It ends here.
+        if closing {
+            return Err(unreachable("this server is ending".to_owned()));
+        }
         hosts.insert(host.to_owned(), link);
+        self.reconnecting().remove(host);
+        drop(hosts);
+        self.watch(host, serial, wire, client);
         Ok((peer, serial))
     }
     fn serial(&self) -> u64 {
         use std::sync::atomic::Ordering;
-        self.next_serial.fetch_add(1, Ordering::Relaxed)
+        self.last_serial.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    /// Tells a listener whether this server ends with its connection to it
+    /// ([`remote::GOODBYE`]).
+    async fn say_goodbye(&self, listener: &rmcp::Peer<rmcp::RoleClient>, ends: bool) {
+        let goodbye = rmcp::model::CustomNotification::new(
+            remote::GOODBYE,
+            Some(serde_json::json!({"ends": ends, "number": self.serial()})),
+        );
+        let goodbye = rmcp::model::ClientNotification::CustomNotification(goodbye);
+        // A broken network does not hold it up: the socket takes it all the same.
+        if tokio::time::timeout(GOODBYE_WAIT, listener.send_notification(goodbye))
+            .await
+            .is_err()
+        {
+            eprintln!("remote: a listener could not be told whether this server ends");
+        }
     }
     /// After a request on connection `serial` to `host` found it ended.
     async fn retire_connection(&self, host: &str, serial: u64) {
         let mut hosts = self.hosts.lock().await;
-        self.retire(&mut hosts, host, Some(serial));
+        if hosts.get(host).is_some_and(|link| link.serial == serial) {
+            hosts.remove(host);
+        }
+    }
+    /// Whether a listener has anything of this server's.
+    fn in_use(&self) -> bool {
+        !self.sessions().is_empty() || !self.unanswered().is_empty()
+    }
+    /// Dials the listeners whose connection is lost once more, for the goodbye,
+    /// and waits for them so long. A dial that takes longer goes on.
+    async fn reach_lost(self: &Arc<Self>, wait: Duration) {
+        let lost: Vec<String> = self.reconnecting().keys().cloned().collect();
+        let dials = lost.into_iter().map(|host| {
+            let remote = Arc::clone(self);
+            tokio::spawn(async move { remote.connect(&host, None).await.is_ok() })
+        });
+        let _ = tokio::time::timeout(wait, futures::future::join_all(dials)).await;
+    }
+    /// Tells every listener that this server ends with its connections. `hosts`
+    /// has the open ones, and [`Self::connect`] tells those that are dialed yet.
+    async fn leave(&self, hosts: &std::collections::BTreeMap<String, RemoteHost>) {
+        self.leaving
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // All at once: however many there are, it takes at most `GOODBYE_WAIT`.
+        futures::future::join_all(
+            hosts
+                .values()
+                .map(|link| self.say_goodbye(link.service.peer(), true)),
+        )
+        .await;
+    }
+    /// Takes [`Self::leave`] back: this server goes on, unless it has begun to end.
+    async fn stay(&self) {
+        use std::sync::atomic::Ordering;
+        self.leaving.store(false, Ordering::Relaxed);
+        for link in self.hosts.lock().await.values() {
+            if self.closing.load(Ordering::Relaxed) {
+                return;
+            }
+            self.say_goodbye(link.service.peer(), false).await;
+        }
     }
     /// Before this server re-executes itself into `executable`: brings every
     /// connection that owns a session to rest between two messages and
     /// returns what the next image needs to continue on the same sockets.
     /// The listeners see no disconnect, so they keep the sessions, and a
     /// viewer window, a child of this process with a frame socket of its own,
-    /// runs on. A connection that cannot be kept closes with this image, as
-    /// every connection did before, and its listener stops its sessions; the
-    /// state then still names them, so they are reported as lost.
-    async fn hold(&self, executable: &Path) -> (RemoteRestore, Option<RemoteHold<'_>>) {
-        let lost = |reason: String| {
-            let sessions = self.sessions().clone();
-            if !sessions.is_empty() {
-                eprintln!(
-                    "reload: {reason}; the connections to other machines close with this process image and the {} sessions there stop",
-                    sessions.len()
-                );
+    /// runs on. A connection that cannot be kept closes with this image, and the
+    /// next one opens it again with the token in the state. For an image that
+    /// knows nothing of the token the sessions end with their connections, as
+    /// they did in its time: the listeners are told so, and told otherwise when
+    /// the exec fails and the [`RemoteHold`] is dropped.
+    async fn hold(self: &Arc<Self>, executable: &Path) -> (RemoteRestore, RemoteHold<'_>) {
+        // The client's requests have their answers by now, and a start is one.
+        let heir = if self.in_use() {
+            let path = executable.to_owned();
+            tokio::task::spawn_blocking(move || remote::Heir::at(&path))
+                .await
+                .unwrap_or_default()
+        } else {
+            remote::Heir {
+                adopts_control: true,
+                comes_back: true,
             }
-            let state = RemoteRestore {
-                sessions,
-                lost: self.lost().clone(),
-                ..Default::default()
-            };
-            (state, None)
         };
-        let forwards = |sessions: &std::collections::BTreeMap<String, String>| {
-            self.cdp_forwards()
-                .iter()
-                .filter(|(id, _)| sessions.contains_key(*id))
-                .map(|(id, forward)| {
-                    let kept = CdpForwardRestore {
-                        host: forward.host.clone(),
-                        remote_port: forward.remote_port,
-                        local_port: forward.local_port,
-                    };
-                    (id.clone(), kept)
-                })
-                .collect()
-        };
-        let locked = tokio::time::timeout(REMOTE_HOLD_WAIT, async {
+        if !heir.comes_back {
+            self.leaving
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.reach_lost(GOODBYE_WAIT).await;
+        }
+        let still = tokio::time::timeout(REMOTE_HOLD_WAIT, async {
             let viewers = self.viewers.lock().await;
             let hosts = self.hosts.lock().await;
             let calls = self.calls.write().await;
             (viewers, hosts, calls)
         })
-        .await;
-        let Ok((mut viewers, hosts, calls)) = locked else {
-            return lost(format!(
-                "a request to another machine is still under way after {} seconds",
-                REMOTE_HOLD_WAIT.as_secs()
-            ));
+        .await
+        .ok();
+        let mut hold = RemoteHold {
+            remote: Arc::clone(self),
+            wires: Vec::new(),
+            leaving: !heir.comes_back,
+            _sockets: Vec::new(),
+            _still: None,
         };
-        // No request can change it any more.
-        let sessions = self.sessions().clone();
-        if !sessions.is_empty() {
-            let executable = executable.to_owned();
-            let adopts = tokio::task::spawn_blocking(move || remote::adopts_control(&executable))
-                .await
-                .unwrap_or(false);
-            if !adopts {
-                return lost(
-                    "the new binary does not continue on inherited control sockets".to_owned(),
-                );
+        if hold.leaving {
+            match &still {
+                Some((_, hosts, _)) => self.leave(hosts).await,
+                None => self.leave(&*self.hosts.lock().await).await,
             }
         }
-        let mut wires = Vec::new();
-        let mut sockets = Vec::new();
-        let mut kept = Vec::new();
-        for (host, link) in hosts.iter() {
-            use std::os::fd::AsRawFd;
-            let owned = sessions.values().filter(|owner| *owner == host).count();
-            if owned == 0 || !link.open() {
-                continue;
-            }
-            // No request is under way, so the socket is at rest unless the
-            // listener sent something on its own.
-            if !link.wire.hold().await {
+        let sessions = self.sessions().clone();
+        let mut state = RemoteRestore {
+            sessions: sessions.clone(),
+            lost: self.lost().clone(),
+            callers: self.callers().clone(),
+            unanswered: self.unanswered().clone(),
+            last_serial: self.last_serial.load(std::sync::atomic::Ordering::Relaxed),
+            ..Default::default()
+        };
+        let then = if heir.comes_back {
+            "wait for the next one"
+        } else {
+            "stop"
+        };
+        let Some((mut viewers, hosts, calls)) = still else {
+            eprintln!(
+                "reload: a request to another machine is still under way after {} seconds; the connections to other machines close with this process image and the {} sessions there {then}",
+                REMOTE_HOLD_WAIT.as_secs(),
+                sessions.len()
+            );
+            return (state, hold);
+        };
+        if !heir.adopts_control {
+            if !sessions.is_empty() {
                 eprintln!(
-                    "reload: the connection to {host} is in the middle of a message and closes with this process image; {host} stops its {owned} sessions"
+                    "reload: the new binary does not continue on inherited control sockets; the connections to other machines close with this process image and the {} sessions there {then}",
+                    sessions.len()
+                );
+            }
+            hold._still = Some((viewers, hosts, calls));
+            return (state, hold);
+        }
+        let kept: Vec<_> = hosts
+            .iter()
+            .filter_map(|(host, link)| {
+                let owned = sessions.values().filter(|owner| *owner == host).count();
+                (owned > 0 && link.open()).then_some((host, link, owned))
+            })
+            .collect();
+        // Entered before any of them stands still, so that a re-execution that is given
+        // up meanwhile lets them all run again.
+        hold.wires
+            .extend(kept.iter().map(|(_, link, _)| link.wire.clone()));
+        // No request is under way, so a socket is at rest unless the listener sent
+        // something on its own. All at once: however many there are, it takes at most
+        // `remote::HANDOVER_WAIT`.
+        let at_rest =
+            futures::future::join_all(kept.iter().map(|(_, link, _)| link.wire.hold())).await;
+        for ((host, link, owned), at_rest) in kept.into_iter().zip(at_rest) {
+            use std::os::fd::AsRawFd;
+            if !at_rest {
+                eprintln!(
+                    "reload: the connection to {host} is in the middle of a message and closes with this process image, and its {owned} sessions {then}"
                 );
                 continue;
             }
-            wires.push(link.wire.clone());
             match link.wire.socket() {
                 Ok(socket) => {
-                    kept.push(RemoteHostRestore {
+                    state.hosts.push(RemoteHostRestore {
                         host: host.clone(),
                         fd: socket.as_raw_fd(),
                         info: link.service.peer().peer_info().cloned(),
                     });
-                    sockets.push(socket);
+                    hold._sockets.push(socket);
                 }
                 Err(error) => eprintln!(
-                    "reload: the connection to {host} cannot be inherited ({error}) and closes with this process image; {host} stops its {owned} sessions"
+                    "reload: the connection to {host} cannot be inherited ({error}) and closes with this process image, and its {owned} sessions {then}"
                 ),
             }
         }
-        let open_viewers = viewers
+        state.viewers = viewers
             .iter_mut()
             .filter(|(id, _)| sessions.contains_key(*id))
             .filter_map(|(id, viewer)| {
@@ -28912,30 +29567,33 @@ impl RemoteSessions {
                 matches!(child.try_wait(), Ok(None)).then(|| (id.clone(), child.id()))
             })
             .collect();
-        let state = RemoteRestore {
-            cdp_forwards: forwards(&sessions),
-            hosts: kept,
-            sessions,
-            viewers: open_viewers,
-            lost: self.lost().clone(),
-        };
-        let hold = RemoteHold {
-            wires,
-            _sockets: sockets,
-            _calls: calls,
-            _hosts: hosts,
-            _viewers: viewers,
-        };
-        (state, Some(hold))
+        state.cdp_forwards = self
+            .cdp_forwards()
+            .iter()
+            .filter(|(id, _)| sessions.contains_key(*id))
+            .map(|(id, forward)| {
+                let kept = CdpForwardRestore {
+                    host: forward.host.clone(),
+                    remote_port: forward.remote_port,
+                    local_port: forward.local_port,
+                };
+                (id.clone(), kept)
+            })
+            .collect();
+        hold._still = Some((viewers, hosts, calls));
+        (state, hold)
     }
     /// In the image a server re-executed into: continues on the inherited
-    /// control sockets. A session whose connection did not come along is
-    /// reported as `connection_lost`, as after any dropped connection.
+    /// control sockets, and opens again those that did not come along.
     async fn restore(
         self: &Arc<Self>,
         state: RemoteRestore,
         client: Option<rmcp::model::ClientInfo>,
     ) {
+        self.last_serial
+            .store(state.last_serial, std::sync::atomic::Ordering::Relaxed);
+        *self.callers() = state.callers;
+        *self.unanswered() = state.unanswered.clone();
         let mut hosts = self.hosts.lock().await;
         for saved in state.hosts {
             let owned = state
@@ -28959,10 +29617,12 @@ impl RemoteSessions {
                         "reload: kept the connection to {} and its {owned} sessions",
                         saved.host
                     );
+                    let serial = self.serial();
+                    self.watch(&saved.host, serial, wire.clone(), client.clone());
                     let link = RemoteHost {
                         service,
                         wire,
-                        serial: self.serial(),
+                        serial,
                     };
                     hosts.insert(saved.host, link);
                 }
@@ -28972,10 +29632,21 @@ impl RemoteSessions {
                 ),
             }
         }
+        let without: std::collections::BTreeSet<String> = state
+            .sessions
+            .values()
+            .chain(&state.unanswered)
+            .filter(|host| !hosts.contains_key(*host))
+            .cloned()
+            .collect();
         *self.sessions() = state.sessions;
         *self.lost() = state.lost;
-        // The old image's listening sockets closed with it: bind the same ports.
         drop(hosts);
+        for host in without {
+            let (remote, client) = (Arc::clone(self), client.clone());
+            tokio::spawn(async move { remote.reconnect(&host, None, client).await });
+        }
+        // The old image's listening sockets closed with it: bind the same ports.
         for (id, kept) in state.cdp_forwards {
             let forwarded = self
                 .forward_cdp(&id, &kept.host, kept.remote_port, Some(kept.local_port))
@@ -29004,16 +29675,22 @@ impl RemoteSessions {
             viewer.discard().await;
         }
     }
-    /// Ends every connection, which makes each listener stop this server's sessions.
-    async fn close(&self) {
+    /// Ends every connection with a goodbye, so that each listener stops this
+    /// server's sessions. One whose connection is lost gets it if it is back by now.
+    async fn close(self: &Arc<Self>) {
+        // From here on every connection that opens yet gets its goodbye and ends.
+        self.closing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let viewers = std::mem::take(&mut *self.viewers.lock().await);
         for viewer in viewers.into_values() {
             viewer.discard().await;
         }
         drop(std::mem::take(&mut *self.cdp_forwards()));
+        self.reach_lost(SESSION_CONTROL_CLOSE_TIMEOUT).await;
         let hosts = std::mem::take(&mut *self.hosts.lock().await);
         for (host, link) in hosts {
             eprintln!("remote: closing the connection to {host}; its sessions stop with it");
+            self.say_goodbye(link.service.peer(), true).await;
             let _ =
                 tokio::time::timeout(SESSION_CONTROL_CLOSE_TIMEOUT, link.service.cancel()).await;
         }
@@ -29040,7 +29717,7 @@ fn remote_result(
             "remote_connection_failed",
             host,
             format!(
-                "the connection to kwin-mcp listener {host} failed while handling the request ({error}); the listener stops this server's sessions when the connection drops"
+                "the connection to kwin-mcp listener {host} was lost during the request ({error}), so it is not known whether it was carried out. The session is kept while the connection is opened again; look at the session before repeating the request"
             ),
         )),
     }
@@ -29201,6 +29878,7 @@ impl SessionRouter {
     fn new(display: DisplayConfig) -> Self {
         Self {
             remote: Arc::default(),
+            goodbye: Arc::default(),
             listener_peer: false,
             frame_sockets: Arc::default(),
             implicit_start: Arc::default(),
@@ -29230,6 +29908,7 @@ impl SessionRouter {
             clipboards: Arc::default(),
             sessions: Arc::default(),
             remote: Arc::default(),
+            goodbye: Arc::default(),
             listener_peer: true,
             ..self.clone()
         }
@@ -29254,10 +29933,22 @@ impl SessionRouter {
         };
         // A listener's peer has already chosen this machine.
         if self.listener_peer {
-            return match named {
-                Some(host) => self.start_remote(request, &host, &context.peer).await,
-                None => self.start_here(request, context).await,
-            };
+            if let Some(host) = named {
+                return self.start_remote(request, &host, &context.peer).await;
+            }
+            let started = self.start_here(request, context.clone()).await;
+            // The peer's connection ended meanwhile, so nobody gets the ID.
+            if context.ct.is_cancelled()
+                && let Ok(result) = &started
+                && let Some(id) = result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|data| data["session_id"].as_str())
+            {
+                eprintln!("session_start: nobody waits for {id} any more; stopping it");
+                self.stop_unknown(id, context).await;
+            }
+            return started;
         }
         let host_or_here = named.as_deref().unwrap_or(placement::LOCAL);
         let config = match placement::Config::load() {
@@ -29450,18 +30141,12 @@ impl SessionRouter {
             .map_or(serde_json::Value::Null, |data| data["cause"].clone());
         eprintln!("session_start: starting again without the graphics card: {cause}");
         let second = self.route_tool(again, context.clone()).await;
-        // Nobody else knows the first attempt's handle, so it is cleared here.
-        let first = hang.data.as_ref().and_then(|data| data.get("session_id"));
-        if let Some(id) = first
-            && let Ok(stop) = serde_json::from_value(serde_json::json!({
-                "name": "session_stop", "arguments": {"session_id": id},
-            }))
-            && let Err(error) = self.route_tool(stop, context).await
-        {
-            eprintln!(
-                "session_start: clearing the first attempt {id}: {}",
-                error.message
-            );
+        let first = hang
+            .data
+            .as_ref()
+            .and_then(|data| data["session_id"].as_str());
+        if let Some(id) = first {
+            self.stop_unknown(id, context).await;
         }
         let mut result = second.map_err(|mut error| {
             error.message = format!(
@@ -29482,6 +30167,25 @@ impl SessionRouter {
             );
         }
         Ok(result)
+    }
+
+    /// Stops session `id`, which no caller got the ID of and nobody else stops.
+    /// Boxed as [`Self::start_here`] is.
+    fn stop_unknown<'a>(
+        &'a self,
+        id: &'a str,
+        context: ToolContext,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}));
+            let stopped = match stop {
+                Ok(stop) => self.route_tool(stop, context).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = stopped {
+                eprintln!("session_start: stopping {id}: {}", error.message);
+            }
+        })
     }
 
     /// session_start with `host`: starts the desktop on that machine's listener
@@ -29510,20 +30214,36 @@ impl SessionRouter {
         // between would not know the session.
         let (result, _calling) = loop {
             let calling = self.remote.calls.read().await;
-            match listener.call_tool(request.clone()).await {
-                // The connection ended, the listener's restart for one (#960).
-                // A start the listener took ended with the connection too: a
-                // listener stops a peer's sessions when its connection ends.
-                // So the start goes once more on a new connection.
-                Err(error) if connection_ended(&error) && !redialed => {
-                    drop(calling);
-                    eprintln!("remote: the connection to {host} ended ({error}); dialing it again");
-                    self.remote.retire_connection(&host, serial).await;
-                    (listener, serial) = self.remote.connect(&host, client.clone()).await?;
-                    redialed = true;
-                }
+            let error = match listener.call_tool(request.clone()).await {
+                Err(error) if connection_ended(&error) => error,
                 outcome => break (remote_result(outcome, &host), calling),
+            };
+            // The connection ended, the listener's restart for one (#960). The
+            // start goes once more on a new connection. A session the first one
+            // still made is stopped there (`take_up`).
+            self.remote.unanswered().insert(host.clone());
+            drop(calling);
+            let again = if redialed {
+                Err(remote_error(
+                    "remote_connection_failed",
+                    &host,
+                    format!(
+                        "the connection to kwin-mcp listener {host} was lost twice during session_start ({error}). A desktop that was still started is stopped when the connection is back. Call session_start again."
+                    ),
+                ))
+            } else {
+                eprintln!("remote: the connection to {host} ended ({error}); dialing it again");
+                self.remote.retire_connection(&host, serial).await;
+                self.remote.connect(&host, client.clone()).await
+            };
+            match again {
+                Ok(connection) => (listener, serial) = connection,
+                Err(error) => {
+                    self.remote.clear_unanswered(&host, serial, client);
+                    return Err(error);
+                }
             }
+            redialed = true;
         };
         // A failed start can leave a handle too; its error names the ID.
         let id = match &result {
@@ -29538,10 +30258,7 @@ impl SessionRouter {
         let taken = self.entries()?.contains_key(&id)
             || self.remote.host_of(&id).is_some_and(|owner| owner != host);
         if taken {
-            let stop = serde_json::from_value(serde_json::json!({
-                "name": "session_stop", "arguments": {"session_id": id},
-            }))
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}))?;
             let _ = remote_call(&listener, &host, stop).await;
             return Err(remote_error(
                 "remote_session_id_collision",
@@ -29551,7 +30268,7 @@ impl SessionRouter {
                 ),
             ));
         }
-        // A session of an ended connection that had this ID is gone.
+        // An ended session that had this ID is gone.
         self.remote.lost().remove(&id);
         self.remote.sessions().insert(id, host);
         result
@@ -29565,24 +30282,52 @@ impl SessionRouter {
         peer: &rmcp::Peer<rmcp::RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let stop = request.name == "session_stop";
-        // A session of an ended connection is not the business of a newer one.
-        let listener = if self.remote.is_lost(id) {
-            None
-        } else {
-            self.remote.connected(host).await
+        let listener = match self.remote.carrier(id, host).await {
+            Carrier::Open(listener) => Some(listener),
+            Carrier::Lost => None,
+            Carrier::Reconnecting(since) => {
+                return Err(McpError::internal_error(
+                    format!(
+                        "The connection to {host}, where session {id} runs, was lost {} s ago and is being opened again. This request was not sent. The session is kept for {} minutes; call again.",
+                        since.as_secs(),
+                        remote_keep().as_secs() / 60
+                    ),
+                    Some(serde_json::json!({
+                        "reason": "remote_connection_reconnecting", "host": host,
+                        "lost_seconds": since.as_secs(), "retry_safe": true,
+                    })),
+                ));
+            }
         };
         let Some(listener) = listener else {
-            // The listener stopped the session when the connection ended.
             if stop {
+                // The listener can still have it: this server gave it up when
+                // it could not reach the listener in time.
+                let client = peer.peer_info().cloned();
+                let told = match self.remote.connect(host, client).await {
+                    Ok((listener, _)) => {
+                        // An answer that it knows no such session is as good.
+                        let _ = self.remote.call(&listener, host, request).await;
+                        true
+                    }
+                    Err(_) => false,
+                };
                 self.remote.forget(id);
                 self.remote.discard_viewer(id).await;
+                let left = if told {
+                    "its listener was told to stop what may be left of it".to_owned()
+                } else {
+                    format!(
+                        "its listener cannot be reached, and stops the session itself {} minutes after its last connection",
+                        remote_keep().as_secs() / 60
+                    )
+                };
                 return Ok(structured_result(
                     peer,
-                    format!(
-                        "session {id} already ended: the connection to {host} dropped, and its listener stops a peer's sessions when that happens"
-                    ),
+                    format!("session {id} ended with the connection to {host}; {left}"),
                     serde_json::json!({
-                        "status": "already_cleared", "session_status": "connection_lost", "host": host,
+                        "status": "already_cleared", "session_status": "connection_lost",
+                        "host": host, "listener_told": told,
                     }),
                 )
                 .await);
@@ -29591,7 +30336,7 @@ impl SessionRouter {
                 "remote_connection_lost",
                 host,
                 format!(
-                    "session {id} ran on {host}, and the connection to its listener dropped, which stops the session there. Call session_stop to clear the handle, then session_start with host again and relaunch your applications."
+                    "session {id} ran on {host}. The connection to its listener was lost, and the session with it. Call session_stop to clear the handle, then session_start with host again and relaunch your applications."
                 ),
             ));
         };
@@ -30004,14 +30749,26 @@ impl SessionRouter {
                         }
                         record
                     }));
-                    // Those of an earlier connection, which this one does not list.
+                    // Those that ended with their connection.
                     records.extend(
                         of_host
                             .filter(|(id, _)| lost.contains(*id))
                             .map(|(id, _)| connection_lost_record(id, host)),
                     );
                 }
-                None => records.extend(of_host.map(|(id, _)| connection_lost_record(id, host))),
+                None => {
+                    let since = self.remote.lost_for(host).as_secs();
+                    records.extend(of_host.map(|(id, _)| {
+                        if lost.contains(id) {
+                            connection_lost_record(id, host)
+                        } else {
+                            serde_json::json!({
+                                "session_id": id, "host": host,
+                                "status": "reconnecting", "lost_seconds": since,
+                            })
+                        }
+                    }));
+                }
             }
         }
         records
@@ -30299,6 +31056,28 @@ impl SessionRouter {
                             "memory": session.scope.memory_snapshot(session.sandbox_child.id()).map(SessionMemorySnapshot::as_json),
                         });
                         drop_empty_fields(&mut record, &["host_write_paths"]);
+                        if let Some(directory) = session_scope_cgroup_directory(
+                            session.sandbox_child.id(),
+                            &session.scope.unit,
+                        ) {
+                            if let Some(memory) = record["memory"].as_object_mut()
+                                && let Some(serde_json::Value::Object(kinds)) =
+                                    memory_pressure::breakdown(&directory)
+                            {
+                                memory.extend(kinds);
+                            }
+                            if let Some(saver) = service.saver.report(&directory) {
+                                record["memory_saver"] = saver;
+                            }
+                        }
+                        if let Some(viewer) = session
+                            .viewer_child
+                            .as_ref()
+                            .filter(|viewer| viewer.status.is_none())
+                            .and_then(|viewer| memory_pressure::process_memory(viewer.id()))
+                        {
+                            record["viewer_memory"] = viewer;
+                        }
                         records.push(record);
                     }
                 }
@@ -30312,6 +31091,7 @@ impl SessionRouter {
             serde_json::json!({
                 "sessions": records,
                 "server_pid": std::process::id(),
+                "server_memory": memory_pressure::process_memory(std::process::id()),
                 "scope": "current_process",
             }),
         )
@@ -30351,6 +31131,174 @@ impl SessionRouter {
             .await;
         }
     }
+    /// Stops every desktop, and `keeper`, the task that runs [`Self::look_after`],
+    /// after them. One that the keeper is ending by itself has its lifecycle gate
+    /// taken, so `shutdown` waits until that stop is finished; ending the keeper
+    /// first would cut it before it saves the browsers' cookies.
+    async fn end(&self, keeper: tokio::task::JoinHandle<()>) {
+        self.shutdown().await;
+        keeper.abort();
+    }
+    /// Once a second, make room for the host with this server's idle desktops (see
+    /// memory_pressure).
+    async fn relieve_host(&self) {
+        use memory_pressure::{HostMemory, LONG_IDLE, Level, Turn};
+        let Some(threshold) = self.display.idle_reclaim else {
+            return;
+        };
+        let mut exhausted_since: Option<std::time::Instant> = None;
+        let mut short = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(host) = HostMemory::read() else {
+                continue;
+            };
+            let desktops = self.desktops_by_idle_time();
+            if host.relieved() {
+                for desktop in &desktops {
+                    if desktop.service.saver.wake(&desktop.directory) {
+                        eprintln!("memory: resumed {}: the {}", desktop.id, host.describe());
+                    }
+                }
+            }
+            let ample = host.level() == Level::Ample;
+            if !std::mem::replace(&mut short, !ample) && short {
+                memory_pressure::release_freed_buffers();
+            }
+            let idle = if ample {
+                threshold.saturating_mul(LONG_IDLE)
+            } else {
+                threshold
+            };
+            // One desktop at a time, so the next look at the host sees what it gave.
+            let next = desktops.iter().find(|desktop| {
+                desktop.service.saver.page_out_due(host, desktop.idle)
+                    && desktop.service.unused_for(idle)
+            });
+            if ample && next.is_none() {
+                exhausted_since = None;
+                continue;
+            }
+            let Some(mut turn) = Turn::take() else {
+                continue;
+            };
+            Self::freeze_if_tight(&desktops, threshold);
+            // Frozen while it is written out: a running desktop asks for its pages back,
+            // waits behind the writes, and those waits are host pressure as well.
+            let frozen_before =
+                next.is_some_and(|desktop| memory_pressure::frozen(&desktop.directory));
+            if let Some(desktop) = next.filter(|desktop| Self::freeze(desktop, idle)) {
+                let saver = Arc::clone(&desktop.service.saver);
+                let directory = desktop.directory.clone();
+                let started = std::time::Instant::now();
+                let mut paging = tokio::task::spawn_blocking(move || saver.page_out(&directory));
+                // Slow swap takes a minute over this, and the host can get worse meanwhile.
+                let paged_out = loop {
+                    tokio::select! {
+                        paged_out = &mut paging => break paged_out.ok().flatten(),
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {
+                            Self::freeze_if_tight(&desktops, threshold);
+                        }
+                    }
+                };
+                // One that was frozen for want of RAM stays so until a call needs it or
+                // the host is relieved.
+                if !frozen_before
+                    && HostMemory::read().is_none_or(|host| host.level() < Level::Tight)
+                {
+                    desktop.service.saver.wake(&desktop.directory);
+                }
+                eprintln!(
+                    "memory: paged {} MiB of {} out in {} s; before that it was idle for {} s and the {}",
+                    paged_out.unwrap_or(0) >> 20,
+                    desktop.id,
+                    started.elapsed().as_secs(),
+                    desktop.idle.as_secs(),
+                    host.describe()
+                );
+            }
+            let Some(host) = HostMemory::read().filter(|host| host.level() == Level::Exhausted)
+            else {
+                exhausted_since = None;
+                continue;
+            };
+            let idle: Vec<&MemoryDesktop> = desktops
+                .iter()
+                .filter(|desktop| desktop.service.unused_for(threshold))
+                .collect();
+            let held: Vec<u64> = idle.iter().map(|desktop| desktop.held).collect();
+            let since = *exhausted_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= memory_pressure::EXHAUSTED_BEFORE_STOP
+                && turn.may_stop()
+                && let Some(chosen) = memory_pressure::to_stop(&held, host.missing())
+                && let Some(desktop) = idle.get(chosen)
+                && desktop.service.stop_for_memory(host, threshold).await
+            {
+                turn.stopped();
+                exhausted_since = None;
+            }
+        }
+    }
+    /// While the host is nearly out of RAM, freeze those of `desktops` that nobody uses.
+    fn freeze_if_tight(desktops: &[MemoryDesktop], idle: Duration) {
+        let Some(host) = memory_pressure::HostMemory::read()
+            .filter(|host| host.level() >= memory_pressure::Level::Tight)
+        else {
+            return;
+        };
+        for desktop in desktops {
+            if !memory_pressure::frozen(&desktop.directory) && Self::freeze(desktop, idle) {
+                eprintln!("memory: froze {}: the {}", desktop.id, host.describe());
+            }
+        }
+    }
+    /// Freeze a desktop that nobody has used for `idle`. Whether it is frozen now.
+    fn freeze(desktop: &MemoryDesktop, idle: Duration) -> bool {
+        // Held over the freeze: a teardown, which resumes the desktop first, cannot pass
+        // in between.
+        desktop.service.session.try_read().is_ok_and(|running| {
+            running
+                .as_ref()
+                .is_some_and(|session| desktop.service.unused(session, idle))
+                && desktop.service.saver.freeze(&desktop.directory)
+        })
+    }
+    /// The running desktops, longest idle first, with their CPU use looked at.
+    fn desktops_by_idle_time(&self) -> Vec<MemoryDesktop> {
+        let mut desktops = Vec::new();
+        for (id, service) in self.entries().unwrap_or_default() {
+            // A desktop whose lock is taken is being started, used or stopped.
+            let Ok(guard) = service.session.try_read() else {
+                continue;
+            };
+            let Some(session) = guard.as_ref() else {
+                continue;
+            };
+            let pid = session.sandbox_child.id();
+            let Some(directory) = session_scope_cgroup_directory(pid, &session.scope.unit) else {
+                continue;
+            };
+            service.saver.watch_cpu(&directory);
+            let desktop = MemoryDesktop {
+                id,
+                idle: session.last_activity.elapsed(),
+                held: session.scope.memory_snapshot(pid).map_or(0, |memory| {
+                    memory
+                        .current
+                        .saturating_add(memory.swap_current.unwrap_or(0))
+                }),
+                directory,
+                service: service.clone(),
+            };
+            desktops.push(desktop);
+        }
+        desktops.sort_by_key(|desktop| std::cmp::Reverse(desktop.idle));
+        desktops
+    }
+    /// Expires idle desktops and, on a host short of RAM, makes room with them.
+    async fn look_after(self) {
+        tokio::join!(self.clone().reap(), self.relieve_host());
+    }
     async fn reap(self) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -30385,7 +31333,7 @@ impl SessionRouter {
         }
         tools.push(rmcp::model::Tool::new(
             "session_list",
-            format!("List live isolated sessions in this server process. Retained terminal handles are also included. TTL-expired sessions are listed as expired and can be cleared with session_stop. Session IDs do not transfer to a new process after client migration or restart. If a saved ID is missing, a call with that ID reports structured session_status, the previous lifecycle record when available, and recovery guidance. session_list covers only this process; a live session on another same-user process is not listed here, but requests with its ID are forwarded to its owner. Each record's host names its machine; sessions this server started elsewhere with session_start host are included. Terminal sessions are listed as dead, stopped, expired, or start_blocked. {SESSION_OWNERSHIP_NOTICE}"),
+            format!("List live isolated sessions in this server process. Retained terminal handles are also included. Session IDs do not transfer to a new process after client migration or restart. If a saved ID is missing, a call with that ID reports structured session_status, the previous lifecycle record when available, and recovery guidance. session_list covers only this process; a live session on another same-user process is not listed here, but requests with its ID are forwarded to its owner. Each record's host names its machine; sessions this server started elsewhere with session_start host are included. Terminal sessions are listed as dead, stopped, expired (idle past the TTL), or start_blocked; session_stop clears them. An unreachable one comes back by itself when its compositor answers. {SESSION_OWNERSHIP_NOTICE}"),
             Arc::new(
                 serde_json::from_value(serde_json::json!({"type": "object", "properties": {}}))
                     .unwrap_or_default(),
@@ -30435,6 +31383,26 @@ impl rmcp::ServerHandler for SessionRouter {
     }
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.tools().into_iter().find(|tool| tool.name == name)
+    }
+    async fn on_custom_notification(
+        &self,
+        notification: rmcp::model::CustomNotification,
+        _: rmcp::service::NotificationContext<rmcp::RoleServer>,
+    ) {
+        if self.listener_peer && notification.method == remote::GOODBYE {
+            let note = notification.params.unwrap_or_default();
+            let (Some(number), Some(ends)) = (note["number"].as_u64(), note["ends"].as_bool())
+            else {
+                return;
+            };
+            self.goodbye.send_if_modified(|latest| {
+                let newer = number > latest.number;
+                if newer {
+                    *latest = Goodbye { number, ends };
+                }
+                newer
+            });
+        }
     }
     /// Every tool call, from the client or forwarded by another server. Once
     /// this server has begun to exit, a call gets that as its answer: the
@@ -31074,6 +32042,10 @@ impl SessionRouter {
             ));
         }
         let (id, session) = self.resolve(&mut request)?;
+        // Counted before the desktop is resumed, so it is not frozen again until
+        // the call has ended.
+        let _call = session.saver.call();
+        session.wake("a tool call").await;
         let start = request.name == "session_start";
         let stop = request.name == "session_stop";
         if !start
@@ -31086,7 +32058,7 @@ impl SessionRouter {
                 .unwrap_or("dead");
             // A session that ended took its viewer with it, which is what
             // viewer_close asks for; the handle itself is session_stop's.
-            if request.name == "viewer_close" {
+            if request.name == "viewer_close" && status != session_registry::STATUS_UNREACHABLE {
                 return Ok(viewer_closed_with_session(
                     &context.peer,
                     &id,
@@ -31098,12 +32070,17 @@ impl SessionRouter {
             }
             return Err(McpError::internal_error(
                 format!(
-                    "Session {id} is {status}: {}{}{}. Call session_stop, then session_start without session_id; relaunch apps to resume your task.",
+                    "Session {id} is {status}: {}{}{}. {}",
                     death["reason"],
                     death_summary_note(&death),
                     death["memory_max_bytes"]
                         .as_u64()
-                        .map_or_else(String::new, |bytes| format!(" (RAM limit {bytes} bytes)"))
+                        .map_or_else(String::new, |bytes| format!(" (RAM limit {bytes} bytes)")),
+                    if status == session_registry::STATUS_UNREACHABLE {
+                        death["resume_guidance"].as_str().unwrap_or_default()
+                    } else {
+                        "Call session_stop, then session_start without session_id; relaunch apps to resume your task."
+                    }
                 ),
                 Some(death),
             ));
@@ -31752,7 +32729,7 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
 
 const RESUME_DESCRIPTOR: &str = "KWIN_MCP_RESUME_FD";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SessionRestore {
     #[serde(default)]
     host_write_paths: Vec<PathBuf>,
@@ -31839,6 +32816,351 @@ fn retain_descriptor(
     retained.push(copy);
     Ok(number)
 }
+impl SessionRestore {
+    fn session_scope(&self) -> SessionScope {
+        let mut scope = self.scope.clone();
+        if scope.unit.is_empty() {
+            scope.unit.clone_from(&self.scope_unit);
+        }
+        scope.recover(self.sandbox_pid)
+    }
+
+    /// What there is to end of the desktop, without asking anything in it.
+    fn remains(&self) -> DesktopRemains {
+        let process = |pid| SessionProcess { pid, status: None };
+        DesktopRemains {
+            scope: self.session_scope(),
+            sandbox_child: process(self.sandbox_pid),
+            sandbox_stdin: None,
+            service_proxy_children: self.proxies.iter().copied().map(process).collect(),
+            viewer_child: self.viewer.map(process),
+            cookie_roots: self.cookie_roots.clone(),
+            cookie_errors: self.cookie_errors.clone(),
+            overlay_work_paths: self.overlay_work_paths.clone(),
+            host_xdg_dir: self.path.clone(),
+        }
+    }
+}
+
+/// The descriptors a desktop needs open for as long as its programs live: the socket of
+/// its input devices' bus name, the sandbox's standard input and the devices themselves.
+struct SessionDescriptors {
+    proxy: std::os::fd::OwnedFd,
+    stdin: std::os::fd::OwnedFd,
+    mouse: std::os::fd::OwnedFd,
+    keyboard: std::os::fd::OwnedFd,
+}
+
+impl SessionDescriptors {
+    fn adopt(saved: &SessionRestore) -> std::io::Result<Self> {
+        Ok(Self {
+            proxy: adopt_descriptor(saved.proxy_fd)?,
+            stdin: adopt_descriptor(saved.stdin_fd)?,
+            mouse: adopt_descriptor(saved.mouse_fd)?,
+            keyboard: adopt_descriptor(saved.keyboard_fd)?,
+        })
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            proxy: self.proxy.try_clone()?,
+            stdin: self.stdin.try_clone()?,
+            mouse: self.mouse.try_clone()?,
+            keyboard: self.keyboard.try_clone()?,
+        })
+    }
+}
+
+/// How long the new image of a server that re-executed itself waits for the compositors
+/// of its desktops, all at once, before it serves without those that have not answered.
+const REATTACH_LIMIT: Duration = Duration::from_secs(10);
+/// The pause before another try, when a compositor answered with an error.
+const REATTACH_PAUSE: Duration = Duration::from_secs(1);
+/// What to do about a desktop this server still tries to reach.
+const UNREACHED_GUIDANCE: &str =
+    "The session comes back by itself when its compositor answers. session_stop ends it.";
+
+/// A desktop from before a re-execution whose compositor has not answered this image. Its
+/// programs may live, so everything they need stays open and nothing of it is removed.
+struct Unreached {
+    saved: SessionRestore,
+    descriptors: SessionDescriptors,
+    /// Waited for here alone: the exit of a process can be collected once.
+    sandbox: SessionProcess,
+    /// Goes on waiting for the compositor, and publishes the desktop once it answers.
+    waiting: tokio::task::AbortHandle,
+}
+
+impl Unreached {
+    /// How the desktop's sandbox ended, if it has.
+    fn ended(&mut self) -> Option<std::process::ExitStatus> {
+        self.sandbox.try_wait().unwrap_or_else(|error| {
+            eprintln!("session liveness: {}: {error}", self.saved.id);
+            None
+        })
+    }
+
+    /// The state another image needs to try again.
+    fn save(
+        &self,
+        workdir: &WorkdirOwnership,
+        retained: &mut Vec<std::os::fd::OwnedFd>,
+    ) -> std::io::Result<SessionRestore> {
+        let mut saved = self.saved.clone();
+        saved.proxy_fd = retain_descriptor(&self.descriptors.proxy, retained)?;
+        saved.stdin_fd = retain_descriptor(&self.descriptors.stdin, retained)?;
+        saved.mouse_fd = retain_descriptor(&self.descriptors.mouse, retained)?;
+        saved.keyboard_fd = retain_descriptor(&self.descriptors.keyboard, retained)?;
+        saved.lease_fd = workdir.saved_lease(retained)?;
+        Ok(saved)
+    }
+
+    /// Give the desktop up. Its compositor cannot be asked to close anything, so what is
+    /// left is to end its processes.
+    fn give_up(self) -> DesktopRemains {
+        self.waiting.abort();
+        let remains = DesktopRemains {
+            sandbox_child: self.sandbox,
+            sandbox_stdin: Some(self.descriptors.stdin),
+            ..self.saved.remains()
+        };
+        drop(SocketLinks(self.saved.socket_links));
+        remains
+    }
+}
+
+async fn connect_compositor(saved: &SessionRestore) -> anyhow::Result<(zbus::Connection, Eis)> {
+    let address = format!("unix:path={}", saved.path.join("bus").display());
+    let bus = zbus::connection::Builder::address(address.as_str())?
+        .build()
+        .await?;
+    let kwin = KWinEisProxy::builder(&bus)
+        .destination(saved.kwin_unique.as_str())?
+        .build()
+        .await?;
+    let (input, _) = kwin.connect_to_eis(EIS_CAPS_KBD_POINTER).await?;
+    let eis = tokio::task::spawn_blocking(move || Eis::from_fd(input.into())).await??;
+    Ok((bus, eis))
+}
+
+impl KwinMcp {
+    /// The handle of a desktop from before a re-execution, and the task that connects to
+    /// the desktop again and publishes it.
+    fn begin_reattach(
+        router: &SessionRouter,
+        saved: SessionRestore,
+    ) -> anyhow::Result<(Self, tokio::task::JoinHandle<()>)> {
+        let mut service = Self::new(router.display);
+        service.session_id = saved.id.clone();
+        service.clipboards = router.clipboards.clone();
+        service.input_log = Some(InputLog::open(
+            &saved.id,
+            saved.input_history.clone(),
+            saved.input_log_path.clone(),
+        )?);
+        service.path = saved.path.clone();
+        if saved.lease_fd.is_some() {
+            service.workdir.inherit_lease(&saved.path, saved.lease_fd)?;
+        }
+        let descriptors = SessionDescriptors::adopt(&saved)?;
+        let task = {
+            // Held over the start of the task, which takes this entry when it is done.
+            let mut unreached = service.unreached();
+            let task = tokio::spawn(
+                service
+                    .clone()
+                    .finish_reattach(saved.clone(), descriptors.try_clone()?),
+            );
+            *unreached = Some(Unreached {
+                sandbox: SessionProcess {
+                    pid: saved.sandbox_pid,
+                    status: None,
+                },
+                saved,
+                descriptors,
+                waiting: task.abort_handle(),
+            });
+            task
+        };
+        Ok((service, task))
+    }
+
+    async fn finish_reattach(self, saved: SessionRestore, descriptors: SessionDescriptors) {
+        let started = std::time::Instant::now();
+        let mut session = match self.reconnect(saved, descriptors).await {
+            Ok(session) => session,
+            Err(error) => {
+                self.note_unreached(
+                    &format!("could not be reached: {error:#}"),
+                    "This server does not try again. session_stop ends the session.",
+                );
+                return;
+            }
+        };
+        // A stop, an exit or another re-execution under way keeps the gate.
+        let _gate = self.start_gate.lock().await;
+        let mut desktop = self.session.write().await;
+        let Some(waited) = self.unreached().take() else {
+            return;
+        };
+        session.sandbox_child = waited.sandbox;
+        *desktop = Some(session);
+        self.clear_death();
+        eprintln!(
+            "reload: {} answered after {} ms",
+            self.session_id,
+            started.elapsed().as_millis()
+        );
+    }
+
+    /// List the desktop as unreachable, with `why`, unless it has been published.
+    fn note_unreached(&self, why: &str, guidance: &str) {
+        let unreached = self.unreached();
+        let Some(desktop) = unreached.as_ref() else {
+            return;
+        };
+        let summary = format!(
+            "after this server re-executed itself the desktop's compositor {why}. Nothing of the desktop was stopped or removed, and its programs may still run"
+        );
+        if self
+            .death_record()
+            .is_some_and(|noted| noted["exit_summary"] == summary)
+        {
+            return;
+        }
+        eprintln!("reload: {}: {summary}", self.session_id);
+        self.set_death(serde_json::json!({
+            "status": session_registry::STATUS_UNREACHABLE,
+            "session_status": session_registry::STATUS_UNREACHABLE,
+            "reason": "compositor_unreachable",
+            "exit_summary": summary,
+            "sandbox_pid": desktop.saved.sandbox_pid,
+            "workdir": desktop.saved.path,
+            "resume_guidance": guidance,
+        }));
+    }
+
+    /// The connection to the desktop's KWin and its input channel, however long KWin takes
+    /// to answer. An error is final: the sandbox has ended, or nobody waits any more.
+    async fn reach_compositor(
+        &self,
+        saved: &SessionRestore,
+    ) -> anyhow::Result<(zbus::Connection, Eis)> {
+        loop {
+            let error = match connect_compositor(saved).await {
+                Ok(reached) => return Ok(reached),
+                Err(error) => error,
+            };
+            if self
+                .unreached()
+                .as_mut()
+                .is_none_or(|desktop| desktop.ended().is_some())
+            {
+                return Err(error);
+            }
+            self.note_unreached(
+                &format!("answered with an error: {error:#}"),
+                UNREACHED_GUIDANCE,
+            );
+            tokio::time::sleep(REATTACH_PAUSE).await;
+        }
+    }
+
+    /// The desktop of `saved`, connected to its compositor and its buses again.
+    async fn reconnect(
+        &self,
+        saved: SessionRestore,
+        descriptors: SessionDescriptors,
+    ) -> anyhow::Result<Session> {
+        let scope = saved.session_scope();
+        // Preserve the input-device bus identity so KWin's queued name does
+        // not replace the session's existing proxy during re-execution.
+        let socket = std::os::unix::net::UnixStream::from(descriptors.proxy.try_clone()?);
+        socket.set_nonblocking(true)?;
+        let socket = tokio::net::UnixStream::from_std(socket)?;
+        let proxy_conn =
+            zbus::connection::Builder::authenticated_socket(socket, saved.proxy_guid.as_str())?
+                .p2p()
+                .unique_name(saved.proxy_name.as_str())?
+                .build()
+                .await?;
+        input_bridge::register_devices(
+            &proxy_conn,
+            vec![
+                input_bridge::InputDevice::new_pointer(saved.mouse_sysname.clone()),
+                input_bridge::InputDevice::new_keyboard(saved.kbd_sysname.clone()),
+            ],
+        )
+        .await?;
+        portal_eis::register(&proxy_conn, &saved.kwin_unique).await?;
+        let (kwin_conn, mut eis) = self.reach_compositor(&saved).await?;
+        eis.audit = self.input_log.clone();
+        let wallet = match saved.wallet {
+            Some(state) => {
+                let address = format!("unix:path={}", saved.path.join("kwallet_bus").display());
+                Some(wallet_mediator::WalletMediator::start_state(&address, state).await?)
+            }
+            None => None,
+        };
+        let secrets = match saved.secrets {
+            Some(store) => {
+                let address = format!("unix:path={}", saved.path.join("kwallet_bus").display());
+                Some(secret_service::SecretService::start(&address, store).await?)
+            }
+            None => None,
+        };
+        Ok(Session {
+            host_write_paths: saved.host_write_paths,
+            scope,
+            kwin_conn,
+            _proxy_conn: proxy_conn,
+            _proxy_socket: descriptors.proxy,
+            kwin_unique_name: saved.kwin_unique,
+            service_bus_address: saved.service_bus,
+            atspi_bus_address: saved.atspi_bus,
+            eis,
+            sandbox_child: SessionProcess {
+                pid: saved.sandbox_pid,
+                status: None,
+            },
+            sandbox_stdin: descriptors.stdin,
+            host_xdg_dir: saved.path,
+            _uinput_mouse: descriptors.mouse,
+            _uinput_keyboard: descriptors.keyboard,
+            mouse_sysname: saved.mouse_sysname,
+            kbd_sysname: saved.kbd_sysname,
+            // The browser keeps its port; the next CDP call connects again (#957).
+            cdp: Arc::new(CdpSlot::new(saved.cdp_port)),
+            cdp_forward_port: saved.cdp_port,
+            service_proxy_children: saved
+                .proxies
+                .into_iter()
+                .map(|pid| SessionProcess { pid, status: None })
+                .collect(),
+            viewer_child: saved.viewer.map(|pid| SessionProcess { pid, status: None }),
+            viewer_unavailable: None,
+            overlay_work_paths: saved.overlay_work_paths,
+            cookie_roots: saved.cookie_roots,
+            cookie_errors: saved.cookie_errors,
+            oversized_read_only_files: saved.oversized_files,
+            _socket_links: SocketLinks(saved.socket_links),
+            screen_width: saved.width,
+            screen_height: saved.height,
+            last_activity: std::time::Instant::now()
+                .checked_sub(Duration::from_millis(saved.idle_millis))
+                .unwrap_or_else(std::time::Instant::now),
+            last_input: saved.input_millis.and_then(|millis| {
+                std::time::Instant::now().checked_sub(Duration::from_millis(millis))
+            }),
+            wallet,
+            secrets,
+            wallet_note: saved.wallet_note,
+            host_browser_profile: saved.host_browser_profile,
+            fuse_enabled: saved.fuse_enabled,
+        })
+    }
+}
+
 fn adopt_descriptor(number: i32) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{BorrowedFd, FromRawFd};
     if number <= 2 {
@@ -31884,6 +33206,17 @@ fn restore_state() -> anyhow::Result<Option<ServerRestore>> {
 }
 impl SessionRouter {
     async fn reattach(&self, state: ServerRestore) -> anyhow::Result<Vec<u8>> {
+        // First, so that the listeners get a goodbye when the rest fails.
+        self.remote.restore(state.remote, state.client).await;
+        // Before anything asks a desktop: a frozen compositor does not answer, and the
+        // image before this one can be one that did not resume its idle desktops.
+        for saved in &state.sessions {
+            if let Some(directory) =
+                session_scope_cgroup_directory(saved.sandbox_pid, &saved.session_scope().unit)
+            {
+                memory_pressure::thaw(&directory);
+            }
+        }
         self.next
             .store(state.next, std::sync::atomic::Ordering::Relaxed);
         NEXT_BROWSER_LAUNCH.store(state.next_launch, std::sync::atomic::Ordering::Relaxed);
@@ -31900,124 +33233,28 @@ impl SessionRouter {
                     clipboard.primary,
                 )?;
         }
+        let mut waiting = Vec::new();
         for saved in state.sessions {
-            let mut service = KwinMcp::new(self.display);
-            service.session_id = saved.id.clone();
-            service.clipboards = self.clipboards.clone();
-            service.input_log = Some(InputLog::open(
-                &saved.id,
-                saved.input_history,
-                saved.input_log_path,
-            )?);
-            service.path = saved.path.clone();
-            // Preserve the input-device bus identity so KWin's queued name does
-            // not replace the session's existing proxy during re-execution.
-            let proxy_socket = adopt_descriptor(saved.proxy_fd)?;
-            let socket = std::os::unix::net::UnixStream::from(proxy_socket.try_clone()?);
-            socket.set_nonblocking(true)?;
-            let socket = tokio::net::UnixStream::from_std(socket)?;
-            let proxy_conn =
-                zbus::connection::Builder::authenticated_socket(socket, saved.proxy_guid.as_str())?
-                    .p2p()
-                    .unique_name(saved.proxy_name.as_str())?
-                    .build()
-                    .await?;
-            input_bridge::register_devices(
-                &proxy_conn,
-                vec![
-                    input_bridge::InputDevice::new_pointer(saved.mouse_sysname.clone()),
-                    input_bridge::InputDevice::new_keyboard(saved.kbd_sysname.clone()),
-                ],
-            )
-            .await?;
-            let address = format!("unix:path={}", saved.path.join("bus").display());
-            let kwin_conn = zbus::connection::Builder::address(address.as_str())?
-                .build()
-                .await?;
-            portal_eis::register(&proxy_conn, &saved.kwin_unique).await?;
-            let eis_proxy = KWinEisProxy::builder(&kwin_conn)
-                .destination(saved.kwin_unique.as_str())?
-                .build()
-                .await?;
-            let (fd, _) = eis_proxy.connect_to_eis(EIS_CAPS_KBD_POINTER).await?;
-            let mut eis = tokio::task::spawn_blocking(move || Eis::from_fd(fd.into())).await??;
-            eis.audit = service.input_log.clone();
-            let wallet = match saved.wallet {
-                Some(state) => {
-                    let address = format!("unix:path={}", saved.path.join("kwallet_bus").display());
-                    Some(wallet_mediator::WalletMediator::start_state(&address, state).await?)
-                }
-                None => None,
-            };
-            let secrets = match saved.secrets {
-                Some(store) => {
-                    let address = format!("unix:path={}", saved.path.join("kwallet_bus").display());
-                    Some(secret_service::SecretService::start(&address, store).await?)
-                }
-                None => None,
-            };
-            if saved.lease_fd.is_some() {
-                service.workdir.inherit_lease(&saved.path, saved.lease_fd)?;
-            }
-            *service.session.write().await = Some(Session {
-                host_write_paths: saved.host_write_paths,
-                scope: {
-                    let mut scope = saved.scope;
-                    if scope.unit.is_empty() {
-                        scope.unit = saved.scope_unit;
-                    }
-                    scope.recover(saved.sandbox_pid)
-                },
-                kwin_conn,
-                _proxy_conn: proxy_conn,
-                _proxy_socket: proxy_socket,
-                kwin_unique_name: saved.kwin_unique,
-                service_bus_address: saved.service_bus,
-                atspi_bus_address: saved.atspi_bus,
-                eis,
-                sandbox_child: SessionProcess {
-                    pid: saved.sandbox_pid,
-                    status: None,
-                },
-                sandbox_stdin: adopt_descriptor(saved.stdin_fd)?,
-                host_xdg_dir: saved.path,
-                _uinput_mouse: adopt_descriptor(saved.mouse_fd)?,
-                _uinput_keyboard: adopt_descriptor(saved.keyboard_fd)?,
-                mouse_sysname: saved.mouse_sysname,
-                kbd_sysname: saved.kbd_sysname,
-                // The browser keeps its port; the next CDP call connects again (#957).
-                cdp: Arc::new(CdpSlot::new(saved.cdp_port)),
-                cdp_forward_port: saved.cdp_port,
-                service_proxy_children: saved
-                    .proxies
-                    .into_iter()
-                    .map(|pid| SessionProcess { pid, status: None })
-                    .collect(),
-                viewer_child: saved.viewer.map(|pid| SessionProcess { pid, status: None }),
-                viewer_unavailable: None,
-                overlay_work_paths: saved.overlay_work_paths,
-                cookie_roots: saved.cookie_roots,
-                cookie_errors: saved.cookie_errors,
-                oversized_read_only_files: saved.oversized_files,
-                _socket_links: SocketLinks(saved.socket_links),
-                screen_width: saved.width,
-                screen_height: saved.height,
-                last_activity: std::time::Instant::now()
-                    .checked_sub(Duration::from_millis(saved.idle_millis))
-                    .unwrap_or_else(std::time::Instant::now),
-                last_input: saved.input_millis.and_then(|millis| {
-                    std::time::Instant::now().checked_sub(Duration::from_millis(millis))
-                }),
-                wallet,
-                secrets,
-                wallet_note: saved.wallet_note,
-                host_browser_profile: saved.host_browser_profile,
-                fuse_enabled: saved.fuse_enabled,
-            });
+            let id = saved.id.clone();
+            let (service, task) = KwinMcp::begin_reattach(self, saved)?;
             self.sessions
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session map lock poisoned"))?
-                .insert(saved.id, service);
+                .insert(id, service.clone());
+            waiting.push((service, task));
+        }
+        let limit = tokio::time::Instant::now() + REATTACH_LIMIT;
+        let mut unreached = 0;
+        for (service, task) in waiting {
+            // The task goes on when the limit ends the wait for it.
+            let _ = tokio::time::timeout_at(limit, task).await;
+            if service.death_record().is_none() {
+                service.note_unreached(
+                    &format!("did not answer within {} s", REATTACH_LIMIT.as_secs()),
+                    UNREACHED_GUIDANCE,
+                );
+            }
+            unreached += usize::from(service.unreached().is_some());
         }
         for (id, path, lease) in state.cleanup {
             let mut service = KwinMcp::new(self.display);
@@ -32047,10 +33284,9 @@ impl SessionRouter {
         }
         eprintln!(
             "reload: reattached {} sessions in PID {}",
-            self.entries()?.len(),
+            self.entries()?.len() - unreached,
             std::process::id()
         );
-        self.remote.restore(state.remote, state.client).await;
         Ok(state.input)
     }
     async fn reexecute(
@@ -32060,6 +33296,7 @@ impl SessionRouter {
         executable: &Path,
     ) -> anyhow::Result<()> {
         use std::os::fd::AsRawFd;
+        ensure_program(executable)?;
         wire.freeze().await;
         if !self.control_calls.pause(REMOTE_HOLD_WAIT).await {
             eprintln!(
@@ -32072,8 +33309,17 @@ impl SessionRouter {
         let mut cleanup = Vec::new();
         let mut deaths = Vec::new();
         let mut gates = Vec::new();
+        let mut calls = Vec::new();
         for (id, service) in self.entries()? {
             gates.push(service.start_gate.clone().lock_owned().await);
+            // The next image talks to each compositor, and a frozen one does not answer.
+            // As during a tool call, the memory saver freezes none while these are held.
+            calls.push(service.saver.call());
+            service.wake("a re-execution").await;
+            if let Some(desktop) = service.unreached().as_ref() {
+                saved.push(desktop.save(&service.workdir, &mut retained)?);
+                continue;
+            }
             if let Some(death) = service.death_record() {
                 deaths.push((id.clone(), death));
             }
@@ -32164,6 +33410,7 @@ impl SessionRouter {
         }
         // Last, so the connections to other machines stand still only for the
         // exec itself.
+        let stamp = binary_stamp(executable);
         let (remote, _remote_hold) = self.remote.hold(executable).await;
         let remote_sockets: Vec<i32> = remote.hosts.iter().map(|host| host.fd).collect();
         let input = wire
@@ -32233,6 +33480,9 @@ impl SessionRouter {
                 Ok(())
             });
         }
+        if binary_stamp(executable) != stamp {
+            anyhow::bail!("{} changed once more meanwhile", executable.display());
+        }
         let error = exec_on_main(command).await?;
         wire.thaw();
         Err(error.into())
@@ -32258,6 +33508,20 @@ fn source_stamp(root: &Path) -> Option<std::time::SystemTime> {
 fn binary_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.len(), metadata.modified().ok()?))
+}
+/// Refuses a file that the kernel does not execute itself, such as one that is
+/// still being written: `execvp` hands it to a shell, and the shell would take the
+/// place of this server and end.
+fn ensure_program(path: &Path) -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut magic = [0; 4];
+    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    anyhow::ensure!(
+        magic == *b"\x7fELF" || magic.starts_with(b"#!"),
+        "{} is not a program",
+        path.display()
+    );
+    Ok(())
 }
 async fn watch_reload(
     router: SessionRouter,
@@ -32340,6 +33604,7 @@ async fn watch_reload(
                 router.control_calls.resume();
                 eprintln!("reload: re-execution failed: {error}");
             }
+            // A file that has changed since then is another one, for the next look.
             binary = next;
         }
     }
@@ -32396,18 +33661,103 @@ fn sweep_at_startup(display: DisplayConfig) {
     }
 }
 
-/// One peer of a `--listen` server, from handshake to the end of its
-/// connection. The peer's sessions end with the connection, as a stdio
-/// server's sessions end with its client.
+/// How long a listener keeps the sessions of a caller whose connection was
+/// lost, and how long that caller tries to come back (#1082).
+const REMOTE_KEEP: Duration = Duration::from_secs(600);
+
+fn remote_keep() -> Duration {
+    test_seconds("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS").unwrap_or(REMOTE_KEEP)
+}
+
+fn remote_reconnect_interval() -> Duration {
+    test_seconds("KWIN_MCP_TEST_REMOTE_RECONNECT_SECONDS").unwrap_or(REMOTE_RECONNECT_INTERVAL)
+}
+
+/// Seconds that a test gives in the environment of a debug build.
+fn test_seconds(name: &str) -> Option<Duration> {
+    cfg!(debug_assertions)
+        .then(|| std::env::var(name).ok())
+        .flatten()
+        .and_then(|seconds| seconds.parse().ok())
+        .map(Duration::from_secs)
+}
+
+/// The callers of a `--listen` server by their token, each with its sessions.
+#[derive(Clone, Default)]
+struct Callers(Arc<std::sync::Mutex<std::collections::BTreeMap<String, Caller>>>);
+
+struct Caller {
+    router: SessionRouter,
+    /// Expires the sessions and makes room with them, whether the caller is
+    /// connected or waited for.
+    keeper: tokio::task::JoinHandle<()>,
+    /// Ends the connection that has the sessions: the latest one.
+    connection: CancellationToken,
+}
+
+/// One connection of a caller.
+struct CallerConnection {
+    callers: Callers,
+    token: String,
+    router: SessionRouter,
+    /// Cancelled once a later connection of the caller has the sessions: it can
+    /// notice a loss first and come back before this side does.
+    replaced: CancellationToken,
+}
+
+impl Callers {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Caller>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// A new connection of the caller with `token`. It gets the caller's router
+    /// with its sessions, or `fresh` when the caller is not known here. The
+    /// connection before it ends first, so what still runs on it is known to
+    /// have no reader before this one asks what is there.
+    fn connected(&self, token: String, fresh: SessionRouter) -> CallerConnection {
+        let replaced = CancellationToken::new();
+        let mut callers = self.map();
+        let caller = callers.entry(token.clone()).or_insert_with(|| Caller {
+            keeper: tokio::spawn(fresh.clone().look_after()),
+            router: fresh,
+            connection: CancellationToken::new(),
+        });
+        std::mem::replace(&mut caller.connection, replaced.clone()).cancel();
+        CallerConnection {
+            callers: self.clone(),
+            token,
+            router: caller.router.clone(),
+            replaced,
+        }
+    }
+}
+
+impl CallerConnection {
+    /// Takes the caller out, unless a later connection has its sessions.
+    fn leave(&self) -> Option<Caller> {
+        let mut callers = self.callers.map();
+        // `connected` cancels it under the same lock.
+        if self.replaced.is_cancelled() {
+            return None;
+        }
+        callers.remove(&self.token)
+    }
+}
+
+/// One connection of a peer of a `--listen` server. A peer that says goodbye,
+/// or has no token, takes its sessions along. Those of a peer whose connection
+/// was lost wait for it, for [`REMOTE_KEEP`].
 async fn serve_listener_peer(
     router: SessionRouter,
+    callers: Callers,
     stream: tokio::net::TcpStream,
     address: std::net::SocketAddr,
     secret: Arc<remote::Secret>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    let transport = match remote::accept(stream, &secret).await {
-        Ok(remote::Accepted::Control(sink, stream)) => (sink, stream),
+    let (transport, token) = match remote::accept(stream, &secret).await {
+        Ok(remote::Accepted::Control(sink, stream, token)) => ((sink, stream), token),
         // A viewer's frame socket: the viewer_open call that carries the same
         // ticket on a control socket hands it to that session's frame sender.
         Ok(remote::Accepted::Frames { ticket, socket }) => {
@@ -32437,25 +33787,70 @@ async fn serve_listener_peer(
             return;
         }
     };
-    eprintln!("listen: {address} connected");
-    let reaper = tokio::spawn(router.clone().reap());
+    // A caller of an older build has no token, and nobody comes back for its sessions.
+    let returns = token.is_some();
+    let connection = callers.connected(token.unwrap_or_else(remote::new_ticket), router);
+    // A goodbye counts for the connection it came on.
+    let router = SessionRouter {
+        goodbye: Arc::default(),
+        ..connection.router.clone()
+    };
+    let mut goodbye = router.goodbye.subscribe();
+    let held = || router.entries().map_or(0, |sessions| sessions.len());
+    match held() {
+        0 => eprintln!("listen: {address} connected"),
+        held => eprintln!("listen: {address} came back for its {held} sessions"),
+    }
+    // Its requests learn from this token that the connection has ended. rmcp waits up to
+    // 5 seconds for those under way before it cancels the token, and a start that ends in
+    // that time has no reader either: so the end of the messages cancels it.
+    let ended = connection.replaced.child_token();
+    let (sink, stream) = transport;
+    let last = ended.clone();
+    let stream = futures::StreamExt::chain(
+        stream,
+        futures::stream::poll_fn(move |_| {
+            last.cancel();
+            std::task::Poll::Ready(None)
+        }),
+    );
+    let transport = (sink, stream);
     let served = tokio::select! {
-        served = router.clone().serve(transport) => Some(served),
+        served = router.clone().serve_with_ct(transport, ended) => Some(served),
         _ = stop.changed() => None,
     };
     match served {
         Some(Ok(service)) => tokio::select! {
-            _ = service.waiting() => {
-                eprintln!("listen: {address} disconnected; stopping the sessions it started");
-            }
+            () = connection.replaced.cancelled() => {}
+            _ = service.waiting() => {}
             _ = stop.changed() => {}
         },
         Some(Err(error)) => eprintln!("listen: MCP handshake with {address} failed: {error}"),
         None => {}
     }
-    reaper.abort();
-    let _ = reaper.await;
-    router.shutdown().await;
+    let mut why = "disconnected";
+    let waits =
+        returns && !goodbye.borrow().ends && !*stop.borrow() && !connection.replaced.is_cancelled();
+    if waits && held() > 0 {
+        let keep = remote_keep();
+        eprintln!(
+            "listen: {address} disconnected; its {} sessions wait for it, {} s at most",
+            held(),
+            keep.as_secs()
+        );
+        tokio::select! {
+            () = connection.replaced.cancelled() => {}
+            // It can be read after the end of the connection it came on.
+            _ = goodbye.wait_for(|latest| latest.ends) => {}
+            () = tokio::time::sleep(keep) => why = "did not come back",
+            _ = stop.changed() => {}
+        }
+    }
+    let Some(caller) = connection.leave() else {
+        return;
+    };
+    eprintln!("listen: {address} {why}; stopping the sessions it started");
+    caller.router.end(caller.keeper).await;
 }
 
 /// How often a listener on a network looks whether its address is still there.
@@ -32487,7 +33882,7 @@ async fn accept_peer(
 }
 
 /// `--listen`: serve other machines' kwin-mcp servers over WebSocket. Every
-/// session belongs to the connection that started it; none outlives it.
+/// session belongs to the caller that started it.
 async fn run_listener(
     display: DisplayConfig,
     listen: remote::Listen,
@@ -32509,6 +33904,7 @@ async fn run_listener(
         eprintln!("listen: this machine has no address in {listen} yet; waiting for one");
     }
     let routers = SessionRouter::new(display);
+    let callers = Callers::default();
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut peers = tokio::task::JoinSet::new();
     signal_sender::watch();
@@ -32524,7 +33920,7 @@ async fn run_listener(
                     .and_then(|listener| listener.local_addr().ok())
                     .is_some_and(|address| listen.addresses().contains(&address));
                 // The connections over an address that is gone end by their
-                // keepalive, and their sessions with them.
+                // keepalive, and their callers come back over the new one.
                 if !held {
                     match bind_listener(&listen).await {
                         Ok(Some(new)) => listener = Some(new),
@@ -32537,6 +33933,7 @@ async fn run_listener(
                 Ok((stream, peer)) => {
                     peers.spawn(serve_listener_peer(
                         routers.for_listener_peer(),
+                        callers.clone(),
                         stream,
                         peer,
                         secret.clone(),
@@ -32588,12 +33985,10 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
     unsafe {
         nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_IGN);
     }
-    let (process_requests, mut process_commands) = tokio::sync::mpsc::unbounded_channel();
+    let (process_requests, process_commands) = tokio::sync::mpsc::unbounded_channel();
     PROCESS_REQUESTS
         .set(process_requests)
         .map_err(|_| "session process owner already exists")?;
-    let resumed = restored.is_some();
-    let resumed_client = restored.as_ref().and_then(|state| state.client.clone());
     sweep_at_startup(display);
     eprintln!(
         "kwin-mcp: display default {}x{}{}; viewer on demand",
@@ -32605,8 +34000,27 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
             ""
         },
     );
-    let keep_sessions = display.keep_sessions;
     let router = SessionRouter::new(display);
+    let served = serve_client(router.clone(), restored, client, process_commands).await;
+    if let Err(error) = &served {
+        // It ended before its regular end, which leaves nothing behind either.
+        begin_shutdown(format!("the server could not go on: {error}"));
+        router.remote.close().await;
+        router.shutdown().await;
+    }
+    served
+}
+
+/// Serves the client of a stdio server until one of the two ends.
+async fn serve_client(
+    router: SessionRouter,
+    restored: Option<ServerRestore>,
+    client: std::os::fd::OwnedFd,
+    mut process_commands: tokio::sync::mpsc::UnboundedReceiver<ProcessRequest>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let keep_sessions = router.display.keep_sessions;
+    let resumed = restored.is_some();
+    let resumed_client = restored.as_ref().and_then(|state| state.client.clone());
     let shutdown = router.clone();
     let input = match restored {
         Some(state) => router.reattach(state).await?,
@@ -32633,8 +34047,9 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
             },
         },
     };
-    if resumed {
-        service.peer().notify_tool_list_changed().await?;
+    if resumed && let Err(error) = service.peer().notify_tool_list_changed().await {
+        // A client that has gone ends this server below, as it does at any time.
+        eprintln!("reload: the client was not told of the new tools: {error}");
     }
     tokio::spawn(shutdown.clone().tell_client(service.peer().clone()));
     let reload = tokio::spawn(watch_reload(
@@ -32643,7 +34058,7 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
         service.peer().clone(),
     ));
     let cancellation = service.cancellation_token();
-    let reaper = tokio::spawn(shutdown.clone().reap());
+    let reaper = tokio::spawn(shutdown.clone().look_after());
     signal_sender::watch();
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -32756,9 +34171,7 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
     }
     reload.abort();
     let _ = reload.await;
-    reaper.abort();
-    let _ = reaper.await;
-    shutdown.shutdown().await;
+    shutdown.end(reaper).await;
     if let Some(session_control) = session_control {
         session_control.abort();
         let _ = session_control.await;
@@ -33177,6 +34590,20 @@ mod memory_limit_tests {
     }
 
     #[test]
+    fn idle_desktops_make_room_after_a_minute_unless_told_otherwise() -> Result<(), String> {
+        let idle = |values: &[&str]| {
+            parse_cli_args_from(values.iter().map(|value| (*value).to_owned()))
+                .map(|config| config.idle_reclaim.map(|idle| idle.as_secs()))
+        };
+        assert_eq!(idle(&[])?, Some(60));
+        assert_eq!(idle(&["--idle-reclaim", "15"])?, Some(15));
+        assert_eq!(idle(&["--idle-reclaim", "0"])?, None);
+        assert!(idle(&["--idle-reclaim"]).is_err());
+        assert!(idle(&["--idle-reclaim", "soon"]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn memory_limits_reject_zero_hard_limit_missing_values_and_overflow() {
         for values in [
             vec!["--memory-max", "0"],
@@ -33535,6 +34962,7 @@ mod instructions_tests {
                 memory_high: None,
                 memory_max: 0,
                 memory_swap_max: 0,
+                idle_reclaim: None,
                 viewer_frameless: false,
             });
             let text = server.get_info().instructions.unwrap_or_default();
@@ -34335,6 +35763,7 @@ mod startup_report_tests {
             memory_high: None,
             memory_max: 0,
             memory_swap_max: 0,
+            idle_reclaim: None,
             viewer_frameless: false,
         })
     }
@@ -35713,7 +37142,7 @@ mod session_memory_warning_tests {
     use super::{
         BYTES_PER_GIB, CallToolResult, Content, McpError, SessionMemorySnapshot,
         SessionMemoryWarning, attach_memory_snapshot_to_failure, attach_memory_warning_to_result,
-        parse_memory_event, parse_pressure_avg10,
+        parse_keyed_value, parse_pressure_avg10,
     };
 
     #[test]
@@ -35908,10 +37337,10 @@ mod session_memory_warning_tests {
         assert_eq!(parse_pressure_avg10(pressure, "full"), Some(67.18));
         assert_eq!(parse_pressure_avg10(pressure, "some"), Some(99.0));
         assert_eq!(
-            parse_memory_event("low 0\nhigh 540602\nmax 1\n", "high"),
+            parse_keyed_value("low 0\nhigh 540602\nmax 1\n", "high"),
             Some(540602)
         );
-        assert_eq!(parse_memory_event("low 0\nhigh 0\n", "oom_kill"), None);
+        assert_eq!(parse_keyed_value("low 0\nhigh 0\n", "oom_kill"), None);
     }
 
     #[test]

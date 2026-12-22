@@ -37,6 +37,16 @@ const CDP_PORT_HEADER: &str = "x-kwin-mcp-cdp-port";
 const PIPE_CHUNK_BYTES: usize = 64 << 10;
 /// Handshake header naming the `viewer_open` call a frame socket belongs to.
 const TICKET_HEADER: &str = "x-kwin-mcp-frame-ticket";
+/// Handshake header of a control socket with the caller's token. A listener
+/// keeps the sessions of a caller it lost for whoever presents the token again
+/// (#1082).
+const CALLER_HEADER: &str = "x-kwin-mcp-caller";
+/// Notification of a caller about the end of its connection. With `ends` true the
+/// caller ends with it, and the listener stops its sessions then; `ends` false
+/// takes that back. The one with the highest `number` counts, because two that
+/// arrive together are handled in any order. A connection that ends without it was
+/// lost.
+pub const GOODBYE: &str = "notifications/kwin-mcp/goodbye";
 /// Environment variable that hands a viewer the ticket of its frame socket.
 pub const TICKET_ENV: &str = "KWIN_VIEWER_FRAME_TICKET";
 /// A ticket is this many random bytes, written as hexadecimal.
@@ -47,7 +57,7 @@ const TICKET_BYTES: usize = 16;
 const FRAME_SOCKET_BUFFER_BYTES: usize = 1 << 20;
 /// How long [`Handover::hold`] waits for a control socket to stand between
 /// two messages, and how often it looks.
-const HANDOVER_WAIT: Duration = Duration::from_secs(2);
+pub const HANDOVER_WAIT: Duration = Duration::from_secs(2);
 const HANDOVER_POLL: Duration = Duration::from_millis(5);
 
 /// A viewer's frame socket after the handshake: binary and text messages in
@@ -241,7 +251,8 @@ fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
 }
 
 /// A peer that vanishes without closing (power loss, a pulled cable) must
-/// still end the connection, because sessions end with it.
+/// still end the connection: only then its caller opens a new one, and its
+/// listener begins to count the time it keeps the sessions.
 fn detect_dead_peer(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
     use nix::sys::socket::{setsockopt, sockopt};
     stream.set_nodelay(true)?;
@@ -415,6 +426,8 @@ struct Wire {
     queued: u64,
     /// The connection closed or failed.
     ended: bool,
+    /// Tells of the end of the stream that owns the socket.
+    closed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Wire {
@@ -457,6 +470,7 @@ impl Tracked {
             delivered: 0,
             queued: 0,
             ended: false,
+            closed: std::sync::Arc::default(),
         }));
         let handover = Handover(wire.clone());
         (Self { stream, wire }, handover)
@@ -466,7 +480,9 @@ impl Tracked {
 impl Drop for Tracked {
     fn drop(&mut self) {
         // The descriptor closes with the stream, and its number may be reused.
-        wire(&self.wire).descriptor = None;
+        let mut wire = wire(&self.wire);
+        wire.descriptor = None;
+        wire.closed.notify_waiters();
     }
 }
 
@@ -557,6 +573,21 @@ impl Handover {
         }
     }
 
+    /// Waits until the socket is closed, whichever side ended it.
+    pub async fn closed(&self) {
+        let closed = wire(&self.0).closed.clone();
+        loop {
+            let told = closed.notified();
+            tokio::pin!(told);
+            // Registered before the look, so an end in between is not missed.
+            told.as_mut().enable();
+            if wire(&self.0).descriptor.is_none() {
+                return;
+            }
+            told.await;
+        }
+    }
+
     /// Lets a held socket run again: the handover did not happen.
     pub fn release(&self) {
         let waiting = {
@@ -642,8 +673,9 @@ fn refused_secret(error: &tungstenite::Error) -> bool {
 
 /// What a peer asked the listener for.
 pub enum Accepted<Tx, Rx> {
-    /// MCP control socket: one JSON-RPC message per text frame.
-    Control(Tx, Rx),
+    /// MCP control socket: one JSON-RPC message per text frame, and the token of
+    /// the caller. A caller of an older build has none.
+    Control(Tx, Rx, Option<String>),
     /// A viewer's frame socket, handshake complete and nothing read from it
     /// yet: the listener's side speaks first on this socket, so the stream can
     /// be handed to the process that captures the session.
@@ -702,6 +734,8 @@ where
     let mut frames: Option<String> = None;
     // The port, once the peer asked for a CDP connection.
     let mut cdp: Option<u16> = None;
+    // The caller's token, when it sent one.
+    let mut caller: Option<String> = None;
     let authorize = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
         let refuse = |status: http::StatusCode, reason: &str| {
             let mut refusal = ErrorResponse::new(Some(reason.to_owned()));
@@ -717,6 +751,14 @@ where
                 http::StatusCode::UNAUTHORIZED,
                 "shared secret required",
             ));
+        }
+        if let Some(token) = request.headers().get(CALLER_HEADER) {
+            let token = token
+                .to_str()
+                .ok()
+                .filter(|token| valid_ticket(token))
+                .ok_or_else(|| refuse(http::StatusCode::BAD_REQUEST, "invalid caller token"))?;
+            caller = Some(token.to_owned());
         }
         if request.uri().path() == FRAMES_PATH {
             let ticket = request
@@ -762,7 +804,7 @@ where
     }
     let Some(ticket) = frames else {
         let (sink, stream) = json_frames(socket, None);
-        return Ok(Accepted::Control(sink, stream));
+        return Ok(Accepted::Control(sink, stream, caller));
     };
     let stream = socket.into_inner().into_inner();
     bound_frame_buffers(&stream).map_err(|error| format!("socket options: {error}"))?;
@@ -1004,11 +1046,13 @@ pub async fn pipe(socket: FrameSocket, stream: tokio::net::TcpStream) {
     let _ = sink.close().await;
 }
 
-/// Client side: connects to a listener and presents the shared secret.
-/// Returns the transport and what hands its socket to the next process image.
+/// Client side: connects to a listener and presents the shared secret and the
+/// caller's token, a [`new_ticket`] of its own for each listener. Returns the
+/// transport and what hands its socket to the next process image.
 pub async fn connect<Tx, Rx>(
     authority: &str,
     secret: &Secret,
+    caller: &str,
 ) -> Result<
     (
         (
@@ -1023,7 +1067,11 @@ where
     Tx: serde::Serialize + Send + 'static,
     Rx: serde::de::DeserializeOwned + Send + 'static,
 {
-    let request = client_request(authority, "/", secret)?;
+    let mut request = client_request(authority, "/", secret)?;
+    let mut caller =
+        http::HeaderValue::from_str(caller).map_err(|_| "invalid caller token".to_owned())?;
+    caller.set_sensitive(true);
+    request.headers_mut().insert(CALLER_HEADER, caller);
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let stream = tokio::net::TcpStream::connect(authority)
             .await
@@ -1082,41 +1130,67 @@ where
 
 /// Text that every kwin-mcp binary with [`adopt_control`] contains.
 pub const ADOPTS_CONTROL_MARK: &str = "kwin-mcp continues on inherited control sockets (1)";
+/// Text that every kwin-mcp binary contains which keeps a caller's token: it opens
+/// a lost connection again for its sessions, and says [`GOODBYE`] when it ends.
+pub const COMES_BACK_MARK: &str = "kwin-mcp comes back to a listener with its token (1)";
 
-/// Whether the kwin-mcp binary at `path` continues on an inherited control
-/// socket. One that does not would hold the descriptor open without knowing
-/// it and pass it to every process it starts, and the listener would keep the
-/// sessions for as long as any of them lived. A server asks this of the binary
-/// it is about to re-execute into, which after an install of an older build
-/// is not its own.
-pub fn adopts_control(path: &std::path::Path) -> bool {
+/// What a kwin-mcp binary does with the connections of the server that is about to
+/// re-execute into it, which after an install of an older build is not its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Heir {
+    /// It continues on an inherited control socket. One that does not would hold
+    /// the descriptor open without knowing it and pass it to every process it
+    /// starts, and the listener would keep the sessions as long as any of them lived.
+    pub adopts_control: bool,
+    /// It comes back for sessions whose connection was lost. Those of one that does
+    /// not have to end with their connection.
+    pub comes_back: bool,
+}
+
+impl Heir {
+    /// The binary at `path`. One that cannot be read does neither.
+    pub fn at(path: &std::path::Path) -> Self {
+        let Ok(image) = std::fs::read(path) else {
+            return Self::default();
+        };
+        Self {
+            adopts_control: contains(&image, ADOPTS_CONTROL_MARK),
+            comes_back: contains(&image, COMES_BACK_MARK),
+        }
+    }
+}
+
+fn contains(image: &[u8], mark: &str) -> bool {
     // Opaque to the optimizer, so the text stays whole in the binary.
-    let mark = std::hint::black_box(ADOPTS_CONTROL_MARK).as_bytes();
+    let mark = std::hint::black_box(mark).as_bytes();
     let Some((first, rest)) = mark.split_first() else {
         return false;
     };
-    std::fs::read(path).is_ok_and(|image| {
-        image
-            .iter()
-            .enumerate()
-            .any(|(at, byte)| byte == first && image.get(at + 1..at + mark.len()) == Some(rest))
-    })
+    image
+        .iter()
+        .enumerate()
+        .any(|(at, byte)| byte == first && image.get(at + 1..at + mark.len()) == Some(rest))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Accepted, DEFAULT_PORT, FrameTracker, Secret, accept, adopt_control, adopts_control,
-        authority, connect, constant_time_eq, new_ticket, parse_listen, valid_ticket,
+        Accepted, DEFAULT_PORT, FrameTracker, Heir, Secret, accept, adopt_control, authority,
+        connect, constant_time_eq, new_ticket, parse_listen, valid_ticket,
     };
     use futures::{SinkExt, StreamExt};
 
     #[test]
-    fn only_a_binary_with_this_code_is_taken_to_adopt_control_sockets() -> Result<(), String> {
+    fn only_a_binary_with_this_code_is_taken_to_keep_connections() -> Result<(), String> {
         let own = std::env::current_exe().map_err(|error| error.to_string())?;
-        assert!(adopts_control(&own), "{}", own.display());
-        assert!(!adopts_control(std::path::Path::new("/proc/self/cmdline")));
-        assert!(!adopts_control(&own.with_extension("missing")));
+        let both = Heir {
+            adopts_control: true,
+            comes_back: true,
+        };
+        assert_eq!(Heir::at(&own), both, "{}", own.display());
+        let other = std::path::Path::new("/proc/self/cmdline");
+        assert_eq!(Heir::at(other), Heir::default());
+        assert_eq!(Heir::at(&own.with_extension("missing")), Heir::default());
         Ok(())
     }
 
@@ -1191,7 +1265,7 @@ mod tests {
         let served = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.map_err(|error| text(&error))?;
             let secret = Secret("test-secret".to_owned());
-            let Accepted::Control(mut sink, mut stream) =
+            let Accepted::Control(mut sink, mut stream, _) =
                 accept::<String, String>(stream, &secret).await?
             else {
                 return Err("a frame socket".to_owned());
@@ -1208,7 +1282,7 @@ mod tests {
 
         let secret = Secret("test-secret".to_owned());
         let ((mut sink, mut stream), handover) =
-            connect::<String, String>(&address, &secret).await?;
+            connect::<String, String>(&address, &secret, &new_ticket()).await?;
         // A large message spans many reads and writes.
         let large = "x".repeat(300_000);
         for message in ["one", large.as_str()] {
