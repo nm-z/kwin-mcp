@@ -13,7 +13,7 @@ FILENAME ~ /\/result$/ { service = $1; status = $2; next }
 panicked { note = $0; panicked = 0 }
 / panicked at / && !place { place = $0; sub(/.* panicked at /, "", place); panicked = 1 }
 END {
-	if (service == "timeout") result = "LATE"
+	if (service == "exit-code" && (status == 124 || status == 137)) result = "LATE"
 	else if (service == "" || !ran) result = "GONE"
 	else if (service != "success") result = "FAILED"
 	else if (skipped) result = "skipped"

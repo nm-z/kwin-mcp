@@ -9,6 +9,8 @@ export CARGO_TARGET_DIR := /build/target
 export CARGO_TERM_COLOR := never
 export CARGO_INCREMENTAL := 0
 export CARGO_PROFILE_DEV_DEBUG := 0
+# The picture codec is too slow for the runner without it.
+export CARGO_PROFILE_DEV_OPT_LEVEL := 1
 export KWIN_MCP_BUILD_NUMBER := 1
 to := /build/programs
 

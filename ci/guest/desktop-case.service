@@ -5,7 +5,7 @@ After=compositor.service filtered-bus.service
 
 [Service]
 Type=oneshot
-TimeoutStartSec=6min
+TimeoutStartSec=infinity
 WorkingDirectory=/build/source
 EnvironmentFile=/var/case/case
 Environment=WAYLAND_DISPLAY=wayland-ci SHELL=/bin/sh CARGO_MANIFEST_DIR=/build/source KWIN_MCP_BUILD_NUMBER=1
@@ -15,5 +15,5 @@ Environment=KWIN_MCP_TEST_DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/filt
 Environment=KWIN_MCP_E2E_EDGE=/opt/edge/opt/microsoft/msedge/microsoft-edge
 StandardOutput=append:/var/case/log
 StandardError=append:/var/case/log
-ExecStart=/usr/bin/env ${PROGRAM} --nocapture $WORDS
+ExecStart=/usr/bin/timeout --kill-after=10 ${LIMIT} ${PROGRAM} --nocapture $WORDS
 ExecStopPost=/usr/bin/sh -c 'echo "$SERVICE_RESULT $EXIT_STATUS" > /var/case/result'

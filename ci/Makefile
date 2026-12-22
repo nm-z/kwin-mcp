@@ -53,27 +53,35 @@ disk:
 	zstd -dc programs.tar.zst | sudo tar -x --no-same-owner -C root/build
 	sudo chown -R 1000:1000 root/build
 	sudo umount root
+	truncate -s 4G swap
+	mkswap swap
 	sudo chmod 666 /dev/kvm
 	sudo apt-get update --quiet --quiet
 	sudo apt-get install --quiet --quiet --yes --no-install-recommends qemu-system-x86 > /dev/null
 
 # A case is ran/FILE+NAME here: make has a meaning of its own for colons. A unit program
 # is unit/NAME, and all of its tests are one case.
-GRAPHICS := -device virtio-gpu-pci -device virtio-gpu-pci
-MODULES := uinput,fuse
 mine := $(if $(SHARD),$(shell awk -F'\t' -v only='$(CASES)' '$$2 == "" && $$1 ~ only && ++n % $(SHARDS) == $(SHARD) % $(SHARDS) { gsub(/::/, "+", $$1); print "ran/" $$1 }' cases))
 case = $(subst +,::,$(patsubst ran/%,%,$@))
 program = $(firstword $(subst ::, ,$(case)))
 test = $(patsubst $(program)::%,%,$(filter $(program)::%,$(case)))
+# What a case gets, and what those of one file need instead.
+LIMIT = 360
+RAM = 6G
+GRAPHICS :=
+MODULES := uinput,fuse,vgem
+$(filter ran/memory_pressure_e2e+%,$(mine)): LIMIT = 600
+$(filter ran/memory_pressure_e2e+%,$(mine)): RAM = 2432M
 .PHONY: $(mine)
 run: $(mine)
 $(mine):
 	@mkdir -p $@
-	@printf 'PROGRAM=/build/%s\nWORDS=%s\n' '$(if $(filter unit/%,$(program)),,tests/)$(program)' '$(if $(test),--include-ignored --test-threads=1 --exact $(test))' > $@/case
-	@timeout --kill-after=10 480 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 6G -nographic -no-reboot \
+	@printf 'LIMIT=$(LIMIT)\nPROGRAM=/build/%s\nWORDS=%s\n' '$(if $(filter unit/%,$(program)),,tests/)$(program)' '$(if $(test),--include-ignored --test-threads=1 --exact $(test))' > $@/case
+	@timeout --kill-after=10 $$(($(LIMIT) + 120)) qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m $(RAM) -nographic -no-reboot \
 		-kernel machine/kernel -initrd machine/initramfs \
 		-append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=false mitigations=off panic=-1 modules_load=$(MODULES)' \
 		-drive file=disk,if=virtio,format=raw,snapshot=on \
+		-drive file=swap,if=virtio,format=raw,snapshot=on,throttling.bps-total=200000000 \
 		-virtfs local,path=$@,mount_tag=share,security_model=none \
 		$(GRAPHICS) -nic user,model=virtio-net-pci -device virtio-rng-pci > $@/console 2>&1 < /dev/null \
 		|| echo "$(case): the machine ended with $$?"
