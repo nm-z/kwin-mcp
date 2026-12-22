@@ -1,0 +1,625 @@
+//! Finds the session's KWin on the private session bus, and says what KWin was
+//! doing when it cannot (#1067).
+//!
+//! KWin creates its Wayland socket before it opens the GPU, so that socket
+//! proves only that the process started. The input interface follows when KWin
+//! loads its plugins, after its renderer and workspace exist. A KWin that ends
+//! or blocks in between leaves a ready socket and no interface.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use zbus::fdo::DBusProxy;
+
+const COMPOSITOR: &str = "kwin_wayland";
+const EIS_PATH: &str = "/org/kde/KWin/EIS/RemoteDesktop";
+const EIS_METHOD: &str = "connectToEIS";
+/// The KWin plugin that registers `EIS_PATH`, and where KWin lists its plugins.
+const EIS_PLUGIN: &str = "eis";
+const PLUGINS_PATH: &str = "/Plugins";
+const PLUGINS_INTERFACE: &str = "org.kde.KWin.Plugins";
+
+/// The time each of the two questions asked after a failed search may take.
+const FOLLOW_UP: Duration = Duration::from_secs(1);
+/// What a search leaves of the start's budget, so its explanation is returned
+/// instead of the hard limit's error.
+pub(super) const EXPLANATION_MARGIN: Duration = Duration::from_secs(3);
+/// A question open for this long counts as unanswered, whatever came before it.
+const SILENCE: Duration = Duration::from_secs(1);
+/// How long the end of the sandbox may take to show after its bus went away.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// Kernel functions of the graphics stack, by the start of their names.
+const GRAPHICS_WAITS: [&str; 8] = [
+    "amdgpu",
+    "dma_fence",
+    "dma_resv",
+    "drm_",
+    "i915",
+    "nv_drm",
+    "radeon",
+    "xe_",
+];
+
+/// What a connection answered to the question for the input interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Answer {
+    WithoutInterface,
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Finding {
+    Silent(Duration),
+    Answered(Answer),
+}
+
+impl Finding {
+    /// The outcome without its duration, which counts connections alike.
+    fn label(&self) -> String {
+        match self {
+            Self::Silent(_) => "did not answer".to_owned(),
+            Self::Answered(Answer::WithoutInterface) => format!("answered without {EIS_METHOD}"),
+            Self::Answered(Answer::Error(name)) => format!("answered {name}"),
+        }
+    }
+}
+
+/// The questions put to one connection.
+#[derive(Clone, Debug, Default)]
+struct Probe {
+    open_since: Option<Instant>,
+    answer: Option<Answer>,
+}
+
+impl Probe {
+    fn finding(&self, now: Instant) -> Finding {
+        let open = self
+            .open_since
+            .map(|since| now.saturating_duration_since(since));
+        match (open, &self.answer) {
+            (Some(open), Some(answer)) if open < SILENCE => Finding::Answered(answer.clone()),
+            (None, Some(answer)) => Finding::Answered(answer.clone()),
+            (open, _) => Finding::Silent(open.unwrap_or_default()),
+        }
+    }
+}
+
+/// A connection that was asked: its unique name, its process when the bus
+/// named one, and what came of the questions.
+type Asked = (String, Option<u32>, Finding);
+
+type Probes = Arc<Mutex<BTreeMap<String, Probe>>>;
+
+fn update(probes: &Probes, name: &str, change: impl FnOnce(&mut Probe)) {
+    let mut probes = probes.lock().unwrap_or_else(PoisonError::into_inner);
+    change(probes.entry(name.to_owned()).or_default());
+}
+
+fn error_name(error: &zbus::Error) -> String {
+    if let zbus::Error::MethodError(name, _, _) = error {
+        name.as_str().to_owned()
+    } else {
+        error.to_string()
+    }
+}
+
+/// Asks one connection for the input interface until it has it. A question
+/// stays open until it is answered, however long that takes: a KWin that is
+/// slow to answer is still KWin. None once the connection is gone.
+async fn probe(
+    connection: zbus::Connection,
+    name: String,
+    poll: Duration,
+    probes: Probes,
+) -> Option<String> {
+    loop {
+        update(&probes, &name, |probe| {
+            probe.open_since = Some(Instant::now());
+        });
+        let reply = connection
+            .call_method(
+                Some(name.as_str()),
+                EIS_PATH,
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            )
+            .await
+            .and_then(|message| message.body().deserialize::<String>());
+        let answer = match reply {
+            Ok(xml) if xml.contains(EIS_METHOD) => return Some(name),
+            Ok(_) => Answer::WithoutInterface,
+            Err(error) => Answer::Error(error_name(&error)),
+        };
+        // The bus never gives a unique name to a second connection.
+        if matches!(&answer, Answer::Error(error)
+            if error == "org.freedesktop.DBus.Error.ServiceUnknown"
+                || error == "org.freedesktop.DBus.Error.NameHasNoOwner")
+        {
+            probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&name);
+            return None;
+        }
+        update(&probes, &name, |probe| {
+            probe.open_since = None;
+            probe.answer = Some(answer);
+        });
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// A process of the sandbox, with the PID it has there.
+#[derive(Clone, Debug)]
+struct Process {
+    pid: u32,
+    state: char,
+    wait_channel: Option<String>,
+}
+
+impl Process {
+    fn describe(&self) -> String {
+        let state = super::process_state_label(self.state);
+        match &self.wait_channel {
+            Some(symbol)
+                if GRAPHICS_WAITS
+                    .iter()
+                    .any(|prefix| symbol.starts_with(prefix)) =>
+            {
+                format!("{state} in {symbol}, a wait in the graphics driver")
+            }
+            Some(symbol) => format!("{state} in {symbol}"),
+            None => state.to_owned(),
+        }
+    }
+}
+
+/// The compositor's processes below a sandbox root, oldest first: a wrapper
+/// script of the same name comes before the KWin it started.
+fn compositor_processes(root: &Path) -> std::io::Result<Vec<Process>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(root.join("proc"))?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some((name, state, _)) = std::fs::read_to_string(entry.path().join("stat"))
+            .ok()
+            .and_then(|text| super::parse_proc_stat(&text))
+        else {
+            continue;
+        };
+        if name != COMPOSITOR {
+            continue;
+        }
+        let wait_channel = std::fs::read_to_string(entry.path().join("wchan"))
+            .ok()
+            .map(|symbol| symbol.trim().chars().take(48).collect::<String>())
+            .filter(|symbol| !symbol.is_empty() && symbol != "0");
+        found.push(Process {
+            pid,
+            state,
+            wait_channel,
+        });
+    }
+    found.sort_by_key(|process| process.pid);
+    Ok(found)
+}
+
+/// What is known about KWin when the search ends without it.
+struct Facts {
+    waited: Duration,
+    /// None when the sandbox's process table could not be read.
+    compositors: Option<Vec<Process>>,
+    connections: Vec<Asked>,
+    /// The plugins KWin says it has loaded, when it answers that question.
+    plugins: Option<Vec<String>>,
+}
+
+impl Facts {
+    /// KWin's process and its connection. A process without a connection is
+    /// the newest one, which is KWin itself where a wrapper started it.
+    fn compositor(&self) -> (Option<&Process>, Option<&Asked>) {
+        let processes = self.compositors.as_deref().unwrap_or_default();
+        for process in processes.iter().rev() {
+            let connection = self
+                .connections
+                .iter()
+                .find(|(_, pid, _)| *pid == Some(process.pid));
+            if connection.is_some() {
+                return (Some(process), connection);
+            }
+        }
+        (processes.last(), None)
+    }
+
+    fn cause(&self) -> String {
+        let (process, connection) = self.compositor();
+        let Some(process) = process else {
+            return if self.compositors.is_some() {
+                format!(
+                    "no process named {COMPOSITOR} is running in the sandbox, and it recorded no exit status"
+                )
+            } else {
+                "the sandbox's processes could not be read".to_owned()
+            };
+        };
+        let state = process.describe();
+        let Some((name, _, finding)) = connection else {
+            return format!(
+                "{COMPOSITOR} is alive ({state}) but has not connected to the session bus"
+            );
+        };
+        match finding {
+            Finding::Silent(open) => format!(
+                "{COMPOSITOR} is alive ({state}) and connected to the session bus as {name}, but has not answered for {} s",
+                open.as_secs()
+            ),
+            Finding::Answered(_) => {
+                let plugins = match &self.plugins {
+                    Some(loaded) if loaded.iter().any(|plugin| plugin == EIS_PLUGIN) => {
+                        format!("its {EIS_PLUGIN} plugin is loaded but registered no such interface")
+                    }
+                    Some(loaded) => format!(
+                        "its {EIS_PLUGIN} plugin, which provides the interface, is not loaded (loaded: {})",
+                        if loaded.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            loaded.join(", ")
+                        }
+                    ),
+                    None => {
+                        "it did not list its plugins either, which KWin does once it has loaded them".to_owned()
+                    }
+                };
+                format!(
+                    "{COMPOSITOR} is alive ({state}) and {} on the session bus as {name}; {plugins}",
+                    finding.label()
+                )
+            }
+        }
+    }
+
+    fn describe(&self) -> String {
+        let compositor = self.compositor().1.map(|(name, _, _)| name.as_str());
+        let mut others: BTreeMap<String, usize> = BTreeMap::new();
+        for (name, _, finding) in &self.connections {
+            if Some(name.as_str()) != compositor {
+                let count = others.entry(finding.label()).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+        let others = if others.is_empty() {
+            "none".to_owned()
+        } else {
+            others
+                .iter()
+                .map(|(label, count)| format!("{count} {label}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "KWin's Wayland socket was ready, but KWin did not offer its input interface ({EIS_METHOD}) within {} s: {}; other connections on the session bus: {others}",
+            self.waited.as_secs(),
+            self.cause()
+        )
+    }
+}
+
+/// What the shell's exit status of KWin says: above the base it is a signal.
+fn exit_report(status: &str) -> String {
+    let signal = status
+        .parse::<i32>()
+        .ok()
+        .and_then(|code| code.checked_sub(super::netns_holder::SIGNAL_EXIT_BASE))
+        .filter(|signal| *signal > 0)
+        .map(|signal| format!(", killed by {}", super::signal_label(signal)))
+        .unwrap_or_default();
+    format!(
+        "{COMPOSITOR} exited with status {status}{signal} after creating its Wayland socket and before offering its input interface ({EIS_METHOD})"
+    )
+}
+
+pub(super) struct Search<'a> {
+    pub(super) connection: &'a zbus::Connection,
+    /// The unique names of this server's own connections, which are not asked.
+    pub(super) own_names: [String; 2],
+    pub(super) sandbox_pid: u32,
+    /// The file the entrypoint writes KWin's exit status to.
+    pub(super) exit_file: &'a Path,
+    pub(super) limit: Duration,
+    pub(super) poll: Duration,
+}
+
+impl Search<'_> {
+    /// KWin's unique bus name, or why there is none.
+    pub(super) async fn run(&self, sandbox: &mut std::process::Child) -> Result<String, String> {
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + self.limit;
+        let bus = DBusProxy::new(self.connection)
+            .await
+            .map_err(|error| format!("DBus proxy: {error}"))?;
+        let probes = Probes::default();
+        let mut asked = BTreeSet::from(self.own_names.clone());
+        // Dropping the set ends every question that is still open.
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            if let Some(ended) = self.ended(sandbox)? {
+                return Err(ended);
+            }
+            match tokio::time::timeout_at(deadline, bus.list_names()).await {
+                Ok(Ok(names)) => {
+                    for name in names {
+                        let name = name.as_str().to_owned();
+                        if name.starts_with(':') && asked.insert(name.clone()) {
+                            tasks.spawn(probe(
+                                self.connection.clone(),
+                                name,
+                                self.poll,
+                                probes.clone(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Err(error)) => return Err(self.bus_lost(sandbox, &error).await),
+                Err(_) => {}
+            }
+            tokio::select! {
+                biased;
+                Some(Ok(Some(name))) = tasks.join_next() => return Ok(name),
+                () = tokio::time::sleep(self.poll) => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let facts = self.facts(&bus, &probes, started.elapsed()).await;
+                return Err(format!(
+                    "{}; {}",
+                    facts.describe(),
+                    super::startup_sandbox_process_diagnostic(self.sandbox_pid)
+                ));
+            }
+        }
+    }
+
+    /// Why no KWin can appear any more, once its process or the sandbox ended.
+    fn ended(&self, sandbox: &mut std::process::Child) -> Result<Option<String>, String> {
+        // The shell creates the file before it writes the status into it.
+        let status = std::fs::read_to_string(self.exit_file).unwrap_or_default();
+        if !status.trim().is_empty() {
+            return Ok(Some(exit_report(status.trim())));
+        }
+        let status = sandbox
+            .try_wait()
+            .map_err(|error| format!("check startup sandbox while KWin was starting: {error}"))?;
+        Ok(status.map(|status| {
+            format!("startup sandbox exited with {status} while {COMPOSITOR} was starting")
+        }))
+    }
+
+    /// The bus daemon runs in the sandbox, so losing it is usually the
+    /// sandbox's end, whose status follows a moment later.
+    async fn bus_lost(
+        &self,
+        sandbox: &mut std::process::Child,
+        error: &zbus::fdo::Error,
+    ) -> String {
+        let deadline = Instant::now() + EXIT_GRACE;
+        while Instant::now() < deadline {
+            match self.ended(sandbox) {
+                Ok(Some(ended)) => return ended,
+                Ok(None) => tokio::time::sleep(self.poll).await,
+                Err(error) => return error,
+            }
+        }
+        format!("the session's D-Bus daemon failed while {COMPOSITOR} was starting: {error}")
+    }
+
+    async fn facts(&self, bus: &DBusProxy<'_>, probes: &Probes, waited: Duration) -> Facts {
+        let now = Instant::now();
+        let asked = probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut connections = Vec::new();
+        let deadline = tokio::time::Instant::now() + FOLLOW_UP;
+        for (name, probe) in asked {
+            // The bus daemon shares the sandbox's PID namespace with KWin.
+            let pid = match zbus::names::BusName::try_from(name.as_str()) {
+                Ok(name) => {
+                    tokio::time::timeout_at(deadline, bus.get_connection_unix_process_id(name))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                }
+                Err(_) => None,
+            };
+            connections.push((name, pid, probe.finding(now)));
+        }
+        let sandbox_pid = self.sandbox_pid;
+        let compositors = tokio::task::spawn_blocking(move || {
+            super::sandbox_root(sandbox_pid).and_then(|root| compositor_processes(&root).ok())
+        })
+        .await
+        .ok()
+        .flatten();
+        let mut facts = Facts {
+            waited,
+            compositors,
+            connections,
+            plugins: None,
+        };
+        let answering = facts
+            .compositor()
+            .1
+            .filter(|(_, _, finding)| matches!(finding, Finding::Answered(_)))
+            .map(|(name, _, _)| name.clone());
+        if let Some(name) = answering {
+            facts.plugins = tokio::time::timeout(FOLLOW_UP, self.loaded_plugins(&name))
+                .await
+                .ok()
+                .and_then(Result::ok);
+        }
+        facts
+    }
+
+    async fn loaded_plugins(&self, name: &str) -> zbus::Result<Vec<String>> {
+        let reply = self
+            .connection
+            .call_method(
+                Some(name),
+                PLUGINS_PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(PLUGINS_INTERFACE, "LoadedPlugins"),
+            )
+            .await?;
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+        Ok(Vec::<String>::try_from(value)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Answer, Facts, Finding, Probe, Process, exit_report};
+    use std::time::{Duration, Instant};
+
+    fn facts(
+        state: char,
+        wait_channel: Option<&str>,
+        connection: Option<Finding>,
+        plugins: Option<&[&str]>,
+    ) -> Facts {
+        let mut connections = vec![(
+            ":1.2".to_owned(),
+            Some(20),
+            Finding::Answered(Answer::Error(
+                "org.freedesktop.DBus.Error.UnknownObject".to_owned(),
+            )),
+        )];
+        connections.extend(connection.map(|finding| (":1.3".to_owned(), Some(31), finding)));
+        Facts {
+            waited: Duration::from_secs(30),
+            compositors: Some(vec![
+                Process {
+                    pid: 30,
+                    state: 'S',
+                    wait_channel: Some("do_wait".to_owned()),
+                },
+                Process {
+                    pid: 31,
+                    state,
+                    wait_channel: wait_channel.map(str::to_owned),
+                },
+            ]),
+            connections,
+            plugins: plugins.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
+        }
+    }
+
+    #[test]
+    fn a_compositor_blocked_in_the_graphics_driver_is_named_with_its_wait() {
+        let text = facts(
+            'D',
+            Some("dma_fence_default_wait"),
+            Some(Finding::Silent(Duration::from_secs(28))),
+            None,
+        )
+        .describe();
+        assert!(
+            text.contains("kwin_wayland is alive (uninterruptible kernel wait in dma_fence_default_wait, a wait in the graphics driver)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("connected to the session bus as :1.3, but has not answered for 28 s"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("other connections on the session bus: 1 answered org.freedesktop.DBus.Error.UnknownObject"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_compositor_that_never_reached_the_bus_is_told_from_a_silent_one() {
+        let text = facts('S', Some("futex_wait_queue"), None, None).describe();
+        assert!(
+            text.contains("kwin_wayland is alive (sleeping in futex_wait_queue) but has not connected to the session bus"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_compositor_without_its_input_plugin_lists_what_it_loaded() {
+        let answered = || Some(Finding::Answered(Answer::WithoutInterface));
+        let text = facts('S', None, answered(), Some(&["nightlight", "screenshot"])).describe();
+        assert!(
+            text.contains("its eis plugin, which provides the interface, is not loaded (loaded: nightlight, screenshot)"),
+            "{text}"
+        );
+        let text = facts('S', None, answered(), None).describe();
+        assert!(
+            text.contains("it did not list its plugins either"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_missing_process_and_an_unreadable_sandbox_are_different_causes() {
+        let mut facts = facts('S', None, None, None);
+        facts.compositors = Some(Vec::new());
+        let text = facts.describe();
+        assert!(
+            text.contains("no process named kwin_wayland is running"),
+            "{text}"
+        );
+        facts.compositors = None;
+        let text = facts.describe();
+        assert!(
+            text.contains("the sandbox's processes could not be read"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_exit_status_above_128_names_the_signal() {
+        let aborted = exit_report("134");
+        assert!(
+            aborted
+                .starts_with("kwin_wayland exited with status 134, killed by SIGABRT (signal 6)"),
+            "{aborted}"
+        );
+        let refused = exit_report("1");
+        assert!(
+            refused.starts_with("kwin_wayland exited with status 1 after creating"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_connection_that_stops_answering_no_longer_counts_as_answering() {
+        let now = Instant::now();
+        let mut probe = Probe {
+            open_since: Some(now),
+            answer: Some(Answer::WithoutInterface),
+        };
+        assert_eq!(
+            probe.finding(now),
+            Finding::Answered(Answer::WithoutInterface)
+        );
+        assert_eq!(
+            probe.finding(now + Duration::from_secs(9)),
+            Finding::Silent(Duration::from_secs(9))
+        );
+        probe.open_since = None;
+        assert_eq!(
+            probe.finding(now + Duration::from_secs(9)),
+            Finding::Answered(Answer::WithoutInterface)
+        );
+    }
+}

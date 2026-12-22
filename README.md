@@ -762,8 +762,10 @@ the failed session's workdir.
 1. bwrap starts, dbus-daemon creates session bus
 2. Host `proxy_conn` claims `org.kde.KWin`, registers InputDevice objects
 3. Container starts KWin (gets unique name `:1.N`, not the well-known name)
-4. Host discovers KWin's unique name by probing for EIS interface
+4. Host discovers KWin's unique name by asking every connection for the EIS interface
 5. Host `kwin_conn` connects to KWin via unique name for EIS/screenshots/scripting
+
+KWin creates its Wayland socket before it opens the GPU and loads its plugins, so step 4 is where a KWin that dies or blocks in between shows. `session_start` then reports KWin's exit status at once, or, when the time is up, whether KWin is alive, its process state and kernel wait, whether it reached the session bus and what it answered there. The wait is 30 seconds, or longer when `startup_timeout_seconds` is larger.
 
 This lets KCMs (like Mouse settings) see our virtual devices under `org.kde.KWin`, while the MCP server talks to the real KWin compositor via its unique bus name.
 

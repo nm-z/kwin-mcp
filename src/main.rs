@@ -302,6 +302,7 @@ mod fuse_bridge {
 }
 mod host_environment;
 mod input_bridge;
+mod kwin_discovery;
 mod loopback_forward;
 mod netns_holder;
 mod network;
@@ -2079,9 +2080,6 @@ const DBUS_SOCKET_PATH_MAX: usize = 99;
 // used instead of TMPDIR when TMPDIR would push it past DBUS_SOCKET_PATH_MAX.
 const WORKDIR_LONGEST_SOCKET: &str = "service_bus_socket";
 const SHORT_RUNTIME_ROOT: &str = "/tmp";
-
-// KWin unique-name discovery: per-candidate introspect probe timeout.
-const KWIN_NAME_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 // Default AT-SPI tree deadline and find_ui_elements hard timeout.
 const ATSPI_TRAVERSAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -9970,6 +9968,18 @@ struct ExitingProcess {
     waiting_in: Option<String>,
 }
 
+/// The state letter of /proc/<pid>/stat in words.
+fn process_state_label(state: char) -> &'static str {
+    match state {
+        'D' => "uninterruptible kernel wait",
+        'Z' => "exited, not yet reaped",
+        'R' => "running",
+        'S' | 'I' => "sleeping",
+        'T' | 't' => "stopped",
+        _ => "exiting",
+    }
+}
+
 impl ExitingProcess {
     fn read(pid: i32) -> Option<Self> {
         let stat = procfs::process::Process::new(pid).ok()?.stat().ok()?;
@@ -9986,14 +9996,7 @@ impl ExitingProcess {
     }
 
     fn describe(&self) -> String {
-        let state = match self.state {
-            'D' => "uninterruptible kernel wait",
-            'Z' => "exited, not yet reaped",
-            'R' => "running",
-            'S' | 'I' => "sleeping",
-            'T' | 't' => "stopped",
-            _ => "exiting",
-        };
+        let state = process_state_label(self.state);
         match &self.waiting_in {
             Some(symbol) => format!("{}[{}] {state} in {symbol}", self.name, self.pid),
             None => format!("{}[{}] {state}", self.name, self.pid),
@@ -19172,14 +19175,9 @@ impl KwinMcp {
         }
         eprintln!("session_start: wayland-0 ready");
 
-        // Discover KWin's unique bus name — try each unique name for EIS interface
-        eprintln!("session_start: discovering KWin unique name");
-        let dbus_proxy = zbus::fdo::DBusProxy::new(&kwin_conn)
-            .await
-            .map_err(|e| ver_err(format!("DBus proxy: {e}")))?;
-        let kwin_unique_name;
-        let kwin_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-        // Skip our own connections
+        // The socket exists before KWin has opened the GPU or loaded its
+        // plugins, so everything that can stop KWin there is reported here.
+        self.set_start_stage("waiting for KWin's input interface on the session bus");
         let proxy_unique = proxy_conn
             .unique_name()
             .map(|n| n.to_string())
@@ -19188,51 +19186,39 @@ impl KwinMcp {
             .unique_name()
             .map(|n| n.to_string())
             .unwrap_or_default();
-        loop {
-            let names = dbus_proxy
-                .list_names()
-                .await
-                .map_err(|e| ver_err(format!("ListNames: {e}")))?;
-            let mut found = None;
-            for name in &names {
-                let name_str = name.as_str();
-                if !name_str.starts_with(':') {
-                    continue;
-                }
-                if name_str == proxy_unique || name_str == kwin_conn_unique {
-                    continue;
-                }
-                // Quick probe with timeout — Introspect the EIS path
-                let probe_result = tokio::time::timeout(KWIN_NAME_PROBE_TIMEOUT, async {
-                    let p: zbus::Proxy = zbus::proxy::Builder::new(&kwin_conn)
-                        .destination(name_str)?
-                        .path("/org/kde/KWin/EIS/RemoteDesktop")?
-                        .interface("org.freedesktop.DBus.Introspectable")?
-                        .build()
-                        .await?;
-                    let r: (String,) = p.call("Introspect", &()).await?;
-                    Ok::<String, zbus::Error>(r.0)
-                })
-                .await;
-                if let Ok(Ok(xml)) = probe_result
-                    && xml.contains("connectToEIS")
-                {
-                    found = Some(name_str.to_owned());
-                    break;
-                }
-            }
-            if let Some(name) = found {
-                kwin_unique_name = name;
-                break;
-            }
-            if std::time::Instant::now() >= kwin_deadline {
-                return cleanup_err(
-                    "could not discover KWin unique name".to_owned(),
-                    &mut startup,
-                );
-            }
-            tokio::time::sleep(STARTUP_POLL).await;
-        }
+        // A caller that grants a longer start grants KWin that time as well.
+        let discovery_ceiling = params
+            .startup_timeout_seconds
+            .map_or(STARTUP_TIMEOUT, |seconds| {
+                Duration::from_secs(seconds).max(STARTUP_TIMEOUT)
+            });
+        let budget_left = self
+            .startup_deadline
+            .lock()
+            .ok()
+            .and_then(|deadline| *deadline)
+            .map_or(discovery_ceiling, |deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .saturating_sub(kwin_discovery::EXPLANATION_MARGIN)
+            });
+        let kwin_exit_path = host_xdg_dir.join(KWIN_EXIT_FILE);
+        let search = kwin_discovery::Search {
+            connection: &kwin_conn,
+            own_names: [proxy_unique, kwin_conn_unique],
+            sandbox_pid,
+            exit_file: &kwin_exit_path,
+            limit: discovery_ceiling.min(budget_left),
+            poll: STARTUP_POLL,
+        };
+        let discovered = match startup.sandbox_child.as_mut() {
+            Some(sandbox) => search.run(sandbox).await,
+            None => Err("startup sandbox process is unavailable while KWin starts".to_owned()),
+        };
+        let kwin_unique_name = match discovered {
+            Ok(name) => name,
+            Err(reason) => return cleanup_err(reason, &mut startup),
+        };
         eprintln!("session_start: KWin unique name = {kwin_unique_name}");
 
         if let Err(error) = portal_eis::register(&proxy_conn, &kwin_unique_name).await {
