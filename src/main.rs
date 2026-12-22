@@ -12010,6 +12010,11 @@ if [[ -z $real ]]; then
   esac
 fi
 [[ -n $real ]] || exit 127
+# The "Can't update Chrome" notice of a build a few months old. It takes the keyboard
+# some seconds after the launch, in a bubble or, over an --app window, in a window of
+# its own (#1079, #1085).
+notice=OutdatedBuildDetector
+args=()
 ozone=0 wallet=0 a11y=0 silent_debugger=0 test_type=0 custom_profile=0 profile_value=0
 first_run=0 default_check=0 profile_named=0
 for arg in "$@"; do
@@ -12028,8 +12033,12 @@ for arg in "$@"; do
     --test-type) test_type=1 ;;
     --no-first-run) first_run=1 ;;
     --no-default-browser-check) default_check=1 ;;
+    # Chrome reads one --disable-features, the last: this one instead of ours.
+    --disable-features=*) arg+=,$notice ;;
   esac
+  args+=("$arg")
 done
+set -- "${args[@]}"
 flags=()
 (( ozone )) || flags+=(--ozone-platform=wayland)
 (( wallet )) || flags+=(--password-store=kwallet6)
@@ -12051,11 +12060,7 @@ case "$name" in
     # documents never drew while a plain WebGL clear did (#1003). ANGLE on
     # OpenGL draws them. These follow the launcher's flags file, so they win
     # over it, and come before the caller's arguments, which win over them.
-    # OutdatedBuildDetector is the "Can't update Chrome" notice of a build a few
-    # months old. Over an --app window it is a window of its own, which takes
-    # the focus from the page a moment after the launch (#1079). Chrome reads
-    # one --disable-features, the last, so all of them stand in this one.
-    flags+=(--use-angle=gl --disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,OutdatedBuildDetector)
+    flags+=(--use-angle=gl "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,$notice")
     ;;
 esac
 # With two or more profiles a browser may open its profile picker, a window
@@ -14922,6 +14927,9 @@ const NAVIGATION_POLL: Duration = Duration::from_millis(200);
 const CDP_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the address bar may take to report focus after it was asked for.
 const ADDRESS_FOCUS_WAIT: Duration = Duration::from_millis(1500);
+/// How often an address is entered when the address bar does not get all of it, because
+/// something else in the window takes the keyboard meanwhile.
+const ADDRESS_ATTEMPTS: u32 = 2;
 /// How long the address bar may take to show a typed address.
 const ADDRESS_TEXT_WAIT: Duration = Duration::from_secs(2);
 /// The same for a pasted address, which can be hundreds of thousands of characters.
@@ -22966,30 +22974,47 @@ impl KwinMcp {
             window_id: &active.id,
             browser_title: None,
         };
-        // Asked for also when the bar already reports focus: the report can be
-        // stale, and asking again changes nothing in a bar that has it.
-        ui.focus_address().await;
-        let mut focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await;
-        if !focused {
-            navigation_key(&sess.eis, "ctrl+l", pace).await?;
-            focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT).await;
-        }
-        if !focused {
-            return Err(navigation_error(
+        let mut clipboard_kept = true;
+        let mut attempts = 0;
+        let entered = loop {
+            attempts += 1;
+            // Asked for also when the bar already reports focus: the report can be
+            // stale, and asking again changes nothing in a bar that has it.
+            ui.focus_address().await;
+            let mut focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await;
+            if !focused {
+                navigation_key(&sess.eis, "ctrl+l", pace).await?;
+                focused = address_focus_within(&ui, ADDRESS_FOCUS_WAIT).await;
+            }
+            if !focused {
+                if attempts > 1 {
+                    break Err(ui.address_text(ADDRESS_TEXT_WAIT).await);
+                }
+                return Err(navigation_error(
                 "address_bar_not_focused",
                 "The address bar did not take keyboard focus, neither when asked through accessibility nor with ctrl+l (a dialog may hold the window, or the page may consume the shortcut). The address was not typed. Click the address bar and call browser_navigate again: it continues from a focused address bar.".to_owned(),
                 false,
                 true,
                 requested,
             ));
-        }
-        check_typing_window(&typing_window)
-            .await
-            .map_err(|error| refuse(error.reason(), error.to_string()))?;
-        navigation_key(&sess.eis, "ctrl+a", pace).await?;
-        let mut clipboard_kept = true;
-        let entered = if typed {
-            type_with_profile(&sess.eis, &target, &keys, pace, None, &typing_window)
+            }
+            check_typing_window(&typing_window).await.map_err(|error| {
+                if attempts == 1 {
+                    return refuse(error.reason(), error.to_string());
+                }
+                navigation_error(
+                    error.reason(),
+                    format!(
+                        "{error}, before {shown_target} was entered a second time. Some of it may be in the address bar. Return was not pressed, and the tab keeps its page."
+                    ),
+                    false,
+                    false,
+                    requested.clone(),
+                )
+            })?;
+            navigation_key(&sess.eis, "ctrl+a", pace).await?;
+            let entered = if typed {
+                type_with_profile(&sess.eis, &target, &keys, pace, None, &typing_window)
                 .await
                 .map_err(|mut error| {
                     error.message = format!(
@@ -23002,44 +23027,55 @@ impl KwinMcp {
                     }
                     error
                 })?;
-            // The address bar completes the typed text inline; the completion is
-            // selected, so Delete removes it and leaves what was typed.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            navigation_key(&sess.eis, "Delete", pace).await?;
-            address_entered(&ui, &target, ADDRESS_TEXT_WAIT).await
-        } else {
-            let socket = sess.host_xdg_dir.join("wayland-0");
-            let (store, text) = (self.clipboards.clone(), target.clone());
-            let loan = tokio::task::spawn_blocking(move || {
-                store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
-                    .lend(&socket, &text)
-            })
-            .await
-            .map_err(|error| KwinError::Msg(format!("clipboard task failed: {error}")))?
-            .map_err(KwinError::from)?;
-            let pasted = navigation_key(&sess.eis, KEYBOARD_PASTE_SHORTCUT, pace).await;
-            // Chrome reads the selection after the shortcut; it is the agent's again
-            // only once the address bar shows the address.
-            let entered = match &pasted {
-                Ok(()) => address_entered(&ui, &target, ADDRESS_PASTE_WAIT).await,
-                Err(_) => Err(None),
+                // The address bar completes the typed text inline; the completion is
+                // selected, so Delete removes it and leaves what was typed.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                navigation_key(&sess.eis, "Delete", pace).await?;
+                address_entered(&ui, &target, ADDRESS_TEXT_WAIT).await
+            } else {
+                let socket = sess.host_xdg_dir.join("wayland-0");
+                let (store, text) = (self.clipboards.clone(), target.clone());
+                let loan = tokio::task::spawn_blocking(move || {
+                    store
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
+                        .lend(&socket, &text)
+                })
+                .await
+                .map_err(|error| KwinError::Msg(format!("clipboard task failed: {error}")))?
+                .map_err(KwinError::from)?;
+                let pasted = navigation_key(&sess.eis, KEYBOARD_PASTE_SHORTCUT, pace).await;
+                // Chrome reads the selection after the shortcut; it is the agent's again
+                // only once the address bar shows the address.
+                let entered = match &pasted {
+                    Ok(()) => address_entered(&ui, &target, ADDRESS_PASTE_WAIT).await,
+                    Err(_) => Err(None),
+                };
+                let store = self.clipboards.clone();
+                clipboard_kept &= tokio::task::spawn_blocking(move || {
+                    store
+                        .lock()
+                        .is_ok_and(|mut store| store.take_back(loan).is_ok())
+                })
+                .await
+                .unwrap_or(false);
+                pasted?;
+                entered
             };
-            let store = self.clipboards.clone();
-            clipboard_kept = tokio::task::spawn_blocking(move || {
-                store
-                    .lock()
-                    .is_ok_and(|mut store| store.take_back(loan).is_ok())
-            })
-            .await
-            .unwrap_or(false);
-            pasted?;
-            entered
+            // The browser can open a bubble of its own at any moment, and that takes the
+            // keyboard: the keys after it do not arrive here, and Return would press its
+            // button. So Return needs the whole address and the keyboard (#1085).
+            if entered.is_ok() && address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await {
+                break Ok(());
+            }
+            if attempts == ADDRESS_ATTEMPTS {
+                break Err(ui.address_text(ADDRESS_TEXT_WAIT).await);
+            }
         };
         if let Err(held_text) = entered {
             // Put the page's own address back, if the keys can still reach the bar.
-            if ui.address_focused().await {
+            let has_keyboard = ui.address_focused().await;
+            if has_keyboard {
                 let _ = navigation_key(&sess.eis, "Escape", pace).await;
                 let _ = navigation_key(&sess.eis, "Escape", pace).await;
             }
@@ -23047,12 +23083,18 @@ impl KwinMcp {
                 Some(text) => format!("held {:?}", browser_address::shown_url(&text)),
                 None => "could not be read".to_owned(),
             };
+            let way = if typed { "typed" } else { "pasted" };
             return Err(navigation_error(
                 "address_not_entered",
-                format!(
-                    "The address bar {held_text} instead of {shown_target} after the address was {}, so Return was not pressed and the tab keeps its page. Some of the text may have reached the page; take a screenshot before retrying.",
-                    if typed { "typed" } else { "pasted" }
-                ),
+                if has_keyboard {
+                    format!(
+                        "The address bar {held_text} instead of {shown_target} after the address was {way}, so Return was not pressed and the tab keeps its page. Some of the text may have reached the page; take a screenshot before retrying."
+                    )
+                } else {
+                    format!(
+                        "Something else in the window took the keyboard while {shown_target} was {way} into the address bar, which {held_text}. Return was not pressed, and the tab keeps its page. Take a screenshot, close what has the keyboard, such as a bubble of the browser, and retry."
+                    )
+                },
                 false,
                 false,
                 requested,
@@ -35867,10 +35909,14 @@ mod browser_substitute_tests {
 
         /// Runs `name` through the wrapper as launch_app does.
         fn run(&self, name: &str) -> std::io::Result<Ran> {
+            self.run_with(name, &["about:blank"])
+        }
+
+        fn run_with(&self, name: &str, arguments: &[&str]) -> std::io::Result<Ran> {
             let marker = self.root.join("browser-launch-0");
             let mut command = std::process::Command::new(self.bin.join(name));
             command
-                .arg("about:blank")
+                .args(arguments)
                 .env(
                     "PATH",
                     format!("{}:{}", self.bin.display(), self.stubs.display()),
@@ -35899,6 +35945,33 @@ mod browser_substitute_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// #1085: the notice of an old Chrome takes the keyboard. Chrome reads the last
+    /// --disable-features alone, so the caller's has to switch it off as well.
+    #[test]
+    fn the_update_notice_stays_off_beside_the_callers_own_features() -> std::io::Result<()> {
+        let machine = Machine::with("notice", &["google-chrome-stable"])?;
+        let last = |ran: &Ran| {
+            ran.argv
+                .iter()
+                .rev()
+                .find_map(|argument| argument.strip_prefix("--disable-features="))
+                .map(|features| features.split(',').map(str::to_owned).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let ours = last(&machine.run("google-chrome-stable")?);
+        assert!(
+            ours.contains(&"OutdatedBuildDetector".to_owned()),
+            "{ours:?}"
+        );
+        let ran = machine.run_with(
+            "google-chrome-stable",
+            &["--disable-features=Translate,Vulkan", "about:blank"],
+        )?;
+        assert_eq!(last(&ran), ["Translate", "Vulkan", "OutdatedBuildDetector"]);
+        assert!(ran.has("about:blank"));
+        Ok(())
     }
 
     /// The --listen host of the issue: Chromium alone, for a caller whose
