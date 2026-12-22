@@ -568,17 +568,12 @@ impl Drop for Sockets {
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, sshd, a systemd user manager, and input devices"]
 fn no_session_reaches_the_user_manager_or_a_container_engine() {
-    let ask = "systemctl --user show --property=Version";
-    let answer = Command::new("sh")
-        .args(["-c", ask])
-        .output()
-        .expect("ask the user manager");
-    assert!(
-        answer.stdout.starts_with(b"Version="),
-        "the test needs a user manager: {answer:?}"
-    );
     let keys = Keys::new("manager");
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR"));
+    assert!(
+        runtime.join("systemd/private").exists(),
+        "the test needs a user manager"
+    );
     let name = format!("kwin-mcp-1147-{}.sock", std::process::id());
     let _sockets = Sockets::new(&[
         // This one gives the session a bind of the whole runtime directory.
@@ -597,10 +592,15 @@ fn no_session_reaches_the_user_manager_or_a_container_engine() {
         1,
         "not the one socket at the top of the runtime directory: {shown}"
     );
-    let answers = desk.run(&format!(
-        "for folder in \"$XDG_RUNTIME_DIR\" /run/kwin-mcp-host-sockets/*; do env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=\"$folder\" timeout 10 {ask} 2>/dev/null; done; echo asked"
-    ));
-    assert_eq!(answers, "asked", "the user manager answers a session");
+    // systemctl is no way to ask: it refuses a manager outside its PID namespace by
+    // itself, and other programs do not.
+    let managers = desk.run(
+        "for folder in \"$XDG_RUNTIME_DIR\" /run/kwin-mcp-host-sockets/*; do [ -S \"$folder/systemd/private\" ] && echo \"$folder\"; done; echo searched",
+    );
+    assert_eq!(
+        managers, "searched",
+        "a session has the socket of the user manager"
+    );
     assert_eq!(
         desk.run("find ~ /run -type s '(' -name docker.sock -o -name podman.sock ')' 2>/dev/null; echo searched"),
         "searched",

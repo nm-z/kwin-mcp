@@ -33,8 +33,8 @@ its own, and a socket and a live database at the top of HOME, for which a sessio
 a bind of all of HOME. A session that names nothing must find no key on any path, and
 `git` over SSH must say that the key is missing; one that names `ssh` must reach the
 repository through the agent and find no other key. One case mounts something below
-HOME in a user namespace, and one asks for the systemd user manager from inside a
-session, which needs one on the machine. A case without a desktop reads the texts. Run
+HOME in a user namespace, and one looks in a session for the socket of the systemd user
+manager, which the machine must have. A case without a desktop reads the texts. Run
 it the same way.
 
 `remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
