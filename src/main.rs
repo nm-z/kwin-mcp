@@ -6009,6 +6009,43 @@ fn launcher_data_dirs(config_home: &Path) -> Vec<PathBuf> {
 /// The directory in a session's disk twin that holds its empty profiles.
 const EMPTY_PROFILE_DIR: &str = "browser-profiles";
 
+/// Starts a new profile in the Chromium data directory `data`: the one setting
+/// every profile of a session has.
+fn start_profile(data: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let profile = data.join("Default");
+    std::fs::create_dir_all(&profile)?;
+    for directory in [data, profile.as_path()] {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut settings = serde_json::Map::new();
+    allow_automatic_downloads(&mut settings);
+    let preferences = serde_json::json!({"profile": settings});
+    std::fs::write(profile.join("Preferences"), preferences.to_string())?;
+    Ok(())
+}
+
+/// Starts a profile for each Chromium-family browser that never ran on the host:
+/// the session has no copy and no empty directory of it to start one in.
+fn start_missing_profiles(plan: &OverlayPlan, target: &Path) -> anyhow::Result<()> {
+    for config in BROWSER_CONFIG_DIRS {
+        let data = target.join(config);
+        if std::fs::symlink_metadata(&data).is_ok() || plan.upper_path(&data).is_none() {
+            continue;
+        }
+        start_profile(&upper_file(plan, &data)?)?;
+    }
+    Ok(())
+}
+
+/// Where kwin-mcp keeps what sessions on copies of the host profile saved.
+fn saved_browser_state() -> anyhow::Result<[PathBuf; 2]> {
+    Ok([
+        kwin_mcp::browser_cookies::state_root()?,
+        kwin_mcp::page_storage::state_root()?,
+    ])
+}
+
 /// Puts an empty directory on the session's disk over each of the host's
 /// browser `directories` (#1070), so a browser starts signed out and what it
 /// writes ends with the session. What earlier sessions saved from copies of the
@@ -6025,22 +6062,12 @@ fn hide_host_browsers(
         let mount = OverlayMount::empty(&root.join(index.to_string()), directory.path.clone())?;
         std::fs::set_permissions(&mount.upper, std::fs::Permissions::from_mode(0o700))?;
         if directory.chromium {
-            // The one setting a profile copy gets as well (#1007).
-            let profile = mount.upper.join("Default");
-            std::fs::create_dir(&profile)?;
-            std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))?;
-            let preferences = serde_json::json!({"profile": {
-                "default_content_setting_values": {AUTOMATIC_DOWNLOADS: CONTENT_SETTING_ALLOW}
-            }});
-            std::fs::write(profile.join("Preferences"), preferences.to_string())?;
+            start_profile(&mount.upper)?;
         }
         plan.empty_dirs.push(directory.path.clone());
         plan.disk_dirs.push(mount);
     }
-    for state in [
-        kwin_mcp::browser_cookies::state_root()?,
-        kwin_mcp::page_storage::state_root()?,
-    ] {
+    for state in saved_browser_state()? {
         if state.starts_with(target) {
             plan.empty_dirs.push(state);
         }
@@ -6282,6 +6309,21 @@ fn is_saved_tabs_dir(name: &std::ffi::OsStr) -> bool {
 const AUTOMATIC_DOWNLOADS: &str = "automatic_downloads";
 const CONTENT_SETTING_ALLOW: i64 = 1;
 
+/// Lets a page start several downloads, unless the user chose otherwise. A page's
+/// second scripted download waits on a "Download multiple files" prompt that no
+/// tool reports (#1007). `settings` is the `profile` object of a session's own
+/// Preferences, so this changes nothing on the host.
+fn allow_automatic_downloads(settings: &mut serde_json::Map<String, serde_json::Value>) {
+    let defaults = settings
+        .entry("default_content_setting_values")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(defaults) = defaults.as_object_mut() {
+        defaults
+            .entry(AUTOMATIC_DOWNLOADS)
+            .or_insert_with(|| serde_json::json!(CONTENT_SETTING_ALLOW));
+    }
+}
+
 fn mark_browser_exits_clean(
     plan: &OverlayPlan,
     target: &Path,
@@ -6336,17 +6378,7 @@ fn mark_browser_exits_clean(
                     serde_json::Value::String("Normal".to_owned()),
                 );
                 profile_prefs.insert("exited_cleanly".to_owned(), serde_json::Value::Bool(true));
-                // A page's second scripted download waits on a "Download multiple
-                // files" prompt that no tool reports (#1007). This copy is the
-                // session's, so allowing it changes nothing on the host.
-                let defaults = profile_prefs
-                    .entry("default_content_setting_values")
-                    .or_insert_with(|| serde_json::json!({}));
-                if let Some(defaults) = defaults.as_object_mut() {
-                    defaults
-                        .entry(AUTOMATIC_DOWNLOADS)
-                        .or_insert_with(|| serde_json::json!(CONTENT_SETTING_ALLOW));
-                }
+                allow_automatic_downloads(profile_prefs);
                 let upper = upper_file(plan, &preferences)?;
                 let temporary = upper.with_file_name(".Preferences.kwin-mcp");
                 std::fs::write(&temporary, serde_json::to_vec(&json)?)?;
@@ -6484,10 +6516,9 @@ fn validate_host_write_paths(
     let mut private_dirs = vec![
         session_disk_root(),
         host_runtime.to_path_buf(),
-        kwin_mcp::browser_cookies::state_root()?,
-        kwin_mcp::page_storage::state_root()?,
         target.join(BROWSER_CACHE_DIR),
     ];
+    private_dirs.extend(saved_browser_state()?);
     private_dirs.extend(host_secret_stores(target));
     for path in &host_write_paths {
         let relative = path.strip_prefix(target).ok();
@@ -6704,6 +6735,8 @@ fn prepare_host_view(
         service.host_step("listing Chrome's profiles")?;
         chrome_profiles = host_chrome_profiles();
     }
+    service.host_step("starting profiles for browsers the host never ran")?;
+    start_missing_profiles(&overlay_plan, target)?;
     let browser_cache = target.join(BROWSER_CACHE_DIR);
     if browser_cache.is_dir() {
         overlay_plan.empty_dirs.push(browser_cache);

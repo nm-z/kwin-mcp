@@ -1661,16 +1661,18 @@ fn security_key_replugged() {
     );
 }
 
-#[test]
-#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome and python3"]
-fn automatic_downloads() {
-    // #1007: a page's second scripted download waited on Chrome's "Download
-    // multiple files" prompt, which no tool reported.
+/// #1007: a page's second scripted download waited on Chrome's "Download
+/// multiple files" prompt, which no tool reported. `profile` is the host's
+/// Preferences, or None for a host on which Chrome never ran.
+fn three_downloads(profile: Option<&str>) {
     require_e2e();
     let home = test_root().join(format!("kso-dl-{}-{:x}", std::process::id(), nonce()));
-    let profile = home.join(".config/google-chrome/Default");
-    std::fs::create_dir_all(&profile).expect("create profile");
-    std::fs::write(profile.join("Preferences"), "{}").expect("write Preferences");
+    let preferences = home.join(".config/google-chrome/Default/Preferences");
+    std::fs::create_dir_all(&home).expect("create home");
+    if let Some(profile) = profile {
+        std::fs::create_dir_all(preferences.with_file_name("")).expect("create profile");
+        std::fs::write(&preferences, profile).expect("write Preferences");
+    }
     let mut server = Server::start_in(home, &[]);
     server.start_session();
     let site = server.workdir.join("site");
@@ -1701,7 +1703,20 @@ fn automatic_downloads() {
         );
     }
     assert_eq!(
-        std::fs::read_to_string(profile.join("Preferences")).expect("host profile"),
-        "{}"
+        std::fs::read_to_string(&preferences).ok().as_deref(),
+        profile,
+        "the host profile changed"
     );
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome and python3"]
+fn automatic_downloads() {
+    three_downloads(Some("{}"));
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome and python3"]
+fn automatic_downloads_where_chrome_never_ran() {
+    three_downloads(None);
 }
