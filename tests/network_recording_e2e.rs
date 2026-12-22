@@ -45,7 +45,7 @@ const steps = {
 	file: () => { const data = new FormData(); data.append('f', new File(['file body'], 'f.txt')); return bytes('/file', {method: 'POST', body: data}); },
 	auth: () => bytes('/auth', {headers: {Authorization: 'Bearer made-up'}}),
 	etag: async () => { await bytes('/etag'); await bytes('/etag', {cache: 'no-cache'}); },
-	memory: () => new Promise(done => { const link = document.createElement('link'); link.rel = 'stylesheet'; link.onload = done; link.href = '/style.css'; document.head.append(link); }),
+	memory: () => new Promise(done => { const frame = document.createElement('iframe'); frame.onload = done; frame.src = '/cached'; document.body.append(frame); }),
 	latin: () => bytes('/latin1'),
 	empty: () => bytes('/empty'),
 	data: () => bytes('data:text/plain,from-data'),
@@ -198,6 +198,8 @@ fn answer(mut stream: TcpStream, log: &Log, blob: &[u8], page: &str) {
             page,
         ),
         "/second" => text(html, SECOND),
+        // In the process of the page, which has this style in its memory.
+        "/cached" => text(html, "<link rel=stylesheet href=/style.css>"),
         "/popup" => text(html, "<title>popup</title><script>fetch('/from-popup').then(() => opener.postMessage(1))</script>"),
         "/frame" => text(html, "<script>fetch('/from-frame').then(() => parent.postMessage(1, '*'))</script>"),
         "/style.css" => text(
@@ -578,6 +580,12 @@ impl DevTools {
         let path = path.splitn(4, '/').nth(3).expect("path").to_owned();
         let (socket, _) =
             tungstenite::connect(format!("ws://127.0.0.1:{port}/{path}")).expect("CDP connection");
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_ref() {
+            let limit = Some(Duration::from_secs(60));
+            stream
+                .set_read_timeout(limit)
+                .expect("a limit for an answer");
+        }
         let mut tools = Self {
             socket,
             session: None,
@@ -646,7 +654,10 @@ impl DevTools {
             const logs = await import('./models/logs/logs.js');
             const parts = [];
             const stream = {write: async part => { parts.push(part); }, close: async () => {}};
-            const requests = [...logs.NetworkLog.NetworkLog.instance().requests()];
+            // As NetworkLogView does it; the content of an unfinished one never comes.
+            const requests = logs.NetworkLog.NetworkLog.instance().requests().filter(request =>
+                ['http', 'https', 'ws', 'wss'].includes(request.scheme) &&
+                (request.finished || (request.resourceType().name() === 'websocket' && request.responseReceivedTime)));
             await har.Writer.Writer.write(stream, requests, {sanitize: false}, {canceled: false});
             return parts.join('');",
         );

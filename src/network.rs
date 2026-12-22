@@ -47,6 +47,8 @@ const TICK: Duration = Duration::from_millis(200);
 /// socket back.
 const QUEUE: usize = 64;
 const QUEUE_KIB: u32 = 16 * 1024;
+/// From this size on a message is a whole body.
+const WHOLE_KIB: u32 = 1024;
 /// Releases a target Chrome holds, and does nothing to any other. A session
 /// answers it in the order of its events, so its answer marks the stop.
 const RELEASE: &str = "Runtime.runIfWaitingForDebugger";
@@ -1398,6 +1400,11 @@ async fn pump(
                         let Ok(share) = share else { return };
                         if inputs.send(Input::Message(text, share)).await.is_err() {
                             return;
+                        }
+                        // After a body in one message nothing is read until it is on
+                        // the disk, so that there is one of them in memory at a time.
+                        if size >= WHOLE_KIB {
+                            let _all = room.acquire_many(QUEUE_KIB).await;
                         }
                     }
                 }
