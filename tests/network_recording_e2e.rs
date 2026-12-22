@@ -745,7 +745,7 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
     armed.store(true, Ordering::SeqCst);
     wire.done("network_start", json!({"reload": true}));
     loaded(&mut wire);
-    let theirs = tools.export();
+    let mut theirs = tools.export();
     let output = wire.output(case);
     let result = wire.done("network_stop", json!({"destination": output}));
     let shot = wire.done("screenshot", json!({}));
@@ -758,6 +758,10 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
     .expect("keep DevTools' HAR");
 
     let ours = read_har(&output.join("capture.har"));
+    // DevTools heard the load before the reload too, if that one had not ended.
+    let page = ours.iter().find(|entry| entry["request"]["url"] == url);
+    let reloaded = started(page.expect("the page that was reloaded"));
+    theirs.retain(|entry| started(entry) > reloaded - 0.0015);
     let mut used = vec![false; ours.len()];
     let mut found = BTreeMap::new();
     let (mut absent, mut poorer) = (Vec::new(), Vec::new());
@@ -780,7 +784,15 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
                         && entry["response"]["content"]["mimeType"] != "x-unknown"
                 };
                 if full(entry) || !full(&ours[index]) {
-                    differ("", entry, &ours[index], &mut found);
+                    let mut entry = entry.clone();
+                    // The capture names this body as missing, and says nothing of it.
+                    if ours[index]["_missing"]
+                        .to_string()
+                        .contains("\"response body\"")
+                    {
+                        entry["response"]["content"] = ours[index]["response"]["content"].clone();
+                    }
+                    differ("", &entry, &ours[index], &mut found);
                 } else {
                     poorer.push(entry["request"]["url"].to_string());
                 }
@@ -796,8 +808,6 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
     found.retain(|place, (_, example)| {
         !place.starts_with("._initiator.stack")
             && place != ".pageref"
-            // A body Chrome counted and did not give is empty there, and named here.
-            && !(place == ".response.content.text" && example == "null for \"\"")
             // DevTools gets no binary body, and says 0.
             && !(place == ".request.bodySize" && example.ends_with(" for 0"))
     });

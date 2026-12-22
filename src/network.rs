@@ -1273,15 +1273,19 @@ impl Recorder {
         };
         chain.written = length;
         chain.body = Body::Saved { whole: true };
-        let (size, encoded) = chain
-            .hops
-            .last()
-            .map_or((0.0, 0.0), |hop| (hop.size, hop.encoded));
+        let (size, encoded, answered) = chain.hops.last().map_or((0.0, 0.0, false), |hop| {
+            (hop.size, hop.encoded, hop.response.is_some())
+        });
         let differs = |length: f64| size > 0.0 && (size - length).abs() > 0.5;
-        if length == 0.0 && encoded > 0.0 {
-            // A service worker that passes a response on does not read it.
+        if length == 0.0 && (encoded > 0.0 || !answered) {
+            // A service worker that passes a response on does not read it, and
+            // Chrome can end the load of its main script without a word on it.
             chain.body = Body::None;
-            let error = format!("Chrome reported {encoded} bytes on the wire and no content");
+            let error = if answered {
+                format!("Chrome reported {encoded} bytes on the wire and no content")
+            } else {
+                "Chrome reported no response and no content".to_owned()
+            };
             self.gap(index, "response body", error);
         } else if differs(length)
             && !body.base64_encoded
