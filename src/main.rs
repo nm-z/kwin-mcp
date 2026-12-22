@@ -6718,7 +6718,7 @@ fn validate_host_write_paths(
                 .any(|private| path.starts_with(private) || private.starts_with(path))
         {
             anyhow::bail!(
-                "host_write_paths requires existing directories strictly under HOME, without symlinks, '.', '..', browser profiles/cache, saved browser cookies, session storage, wallet or keyring files, keys that host_keys_for does not name, container engine folders, or host runtime (including their ancestors and descendants): {}",
+                "host_write_paths requires existing directories strictly under HOME, without symlinks, '.', '..', browser profiles/cache, saved browser cookies, session storage, wallet or keyring files, keys that host_keys_for does not name, container engine folders, kwin-mcp's own settings, or host runtime (including their ancestors and descendants): {}",
                 path.display()
             );
         }
@@ -6779,7 +6779,7 @@ fn prepare_host_view(
     let keys = host_keys::Hidden::find(&host_keys_for, target, host_runtime);
     if let Some(path) = writable_paths.iter().find(|path| keys.covers(path)) {
         anyhow::bail!(
-            "writable_paths names a key of the user or a folder of a container engine, which this session does not get; host_keys_for gives keys: {}",
+            "writable_paths names a key of the user, or a folder of a container engine or of kwin-mcp's own settings, which this session does not get; host_keys_for gives keys: {}",
             path.display()
         );
     }

@@ -136,8 +136,9 @@ struct Host<'a> {
     home: &'a Path,
     /// The user's home directory in the user database, which ssh goes by.
     account_home: Option<PathBuf>,
-    /// The secret with which a kwin-mcp starts sessions on other machines.
-    listener_secret: Option<PathBuf>,
+    /// The folder of kwin-mcp's own settings: the secret with which a program starts
+    /// sessions on other machines, and which machine may ask for what.
+    settings: Option<PathBuf>,
     /// The user's runtime directory.
     runtime: &'a Path,
     variable: &'a dyn Fn(&str) -> Option<OsString>,
@@ -244,9 +245,14 @@ impl Host<'_> {
     /// What no session has, whatever it asks for.
     fn never_lent(&self) -> Places {
         Places {
-            directories: ENGINES.iter().map(|name| self.home.join(name)).collect(),
-            // A program with it starts a session of its own, with any key it names.
-            files: self.listener_secret.iter().cloned().collect(),
+            // A program with the secret in the settings starts a session of its own, with
+            // any key it names.
+            directories: ENGINES
+                .iter()
+                .map(|name| self.home.join(name))
+                .chain(self.settings.clone())
+                .collect(),
+            files: Vec::new(),
         }
     }
 
@@ -356,7 +362,9 @@ impl Hidden {
                 home,
                 account_home,
                 runtime,
-                listener_secret: kwin_mcp::remote::secret_path().ok(),
+                settings: kwin_mcp::remote::secret_path()
+                    .ok()
+                    .and_then(|secret| secret.parent().map(Path::to_path_buf)),
                 variable: &|name| std::env::var_os(name).filter(|value| !value.is_empty()),
             },
         )
@@ -635,7 +643,7 @@ mod tests {
                     home: &self.path("home"),
                     account_home: None,
                     runtime: &self.path("run"),
-                    listener_secret: Some(self.path("home/.config/kwin-mcp/remote-secret")),
+                    settings: Some(self.path("home/.config/kwin-mcp")),
                     variable: &|name| {
                         let found = self.variables.iter().find(|(known, _)| *known == name);
                         found.map(|(_, value)| value.clone().into_os_string())
@@ -702,13 +710,14 @@ mod tests {
     }
 
     #[test]
-    fn no_session_gets_the_secret_that_starts_other_sessions() -> std::io::Result<()> {
+    fn no_session_gets_the_settings_of_kwin_mcp() -> std::io::Result<()> {
         let made = Made::new()?;
         let secret = made.file("home/.config/kwin-mcp/remote-secret")?;
+        let lent = made.file("home/.config/kwin-mcp/wallet-home.json")?;
         for wanted in [Vec::new(), ALL.to_vec()] {
             let hidden = made.hidden(&wanted);
-            assert!(hidden.covers(&secret));
-            assert!(hidden.note().is_none(), "it is not the user's to ask for");
+            assert!(hidden.covers(&secret) && hidden.covers(&lent));
+            assert!(hidden.note().is_none(), "they are not to ask for");
         }
         Ok(())
     }

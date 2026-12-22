@@ -422,7 +422,7 @@ With `ssh`, `SSH_AUTH_SOCK` names the agent as the session reaches it. An agent 
 Two things no session has, whatever it asks for, because a program can start another one with them that has all keys:
 
 - the user's service manager and container engines: `systemd`, `podman`, `docker`, `containerd` and `buildkit` in the runtime directory, and `~/.docker/run`, `~/.docker/desktop` and `docker`, `containers` and `containerd` in `~/.local/share`. A container engine in a session starts with empty storage;
-- kwin-mcp's own `remote-secret`, with which a program starts sessions on other machines. A kwin-mcp in a session therefore reaches no other machine.
+- the folder of kwin-mcp's own settings, `~/.config/kwin-mcp`. Its `remote-secret` lets a program start sessions on other machines. A kwin-mcp that is started in a session finds no settings there, so it knows no other machine.
 
 Names are hidden when the session starts. An agent whose socket appears in the runtime directory later is seen in a session that has this directory, which is one that was given another socket at its top.
 
