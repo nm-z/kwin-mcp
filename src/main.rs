@@ -1951,6 +1951,7 @@ use serde_aux::field_attributes::deserialize_number_from_string;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 type McpError = rmcp::ErrorData;
 
@@ -26259,7 +26260,8 @@ Options:\n\
   --listen ADDRESS[:PORT]  Serve other machines' kwin-mcp servers over WebSocket instead of\n\
                          stdio (default port: {}); peers must present the shared secret in\n\
                          ~/.config/kwin-mcp/remote-secret (mode 0600). A peer's sessions\n\
-                         stop when its connection drops. A network such as 192.168.1.0/24\n\
+                         stop when it ends, and 10 minutes after its connection\n\
+                         was lost. A network such as 192.168.1.0/24\n\
                          in place of ADDRESS means the address this machine has in it\n\
   --link-mbps N          With --listen: speed in Mb/s of the link to remote viewers, in\n\
                          place of the routing interface's own (loopback: unlimited). Frames\n\
@@ -28326,6 +28328,9 @@ struct SessionRouter {
     viewers: Arc<viewer_end::Viewers>,
     /// Graphics cards a KWin of this server could not use, for later sessions.
     unusable_cards: graphics_cards::Unusable,
+    /// For a connection to a `--listen` server: whether the caller ends with it,
+    /// as it said with [`remote::GOODBYE`].
+    goodbye: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// The least time left of a start's budget that is worth a second attempt.
@@ -28376,6 +28381,56 @@ impl RemoteHost {
     }
 }
 
+/// Tells a listener whether this server ends with its connection to it
+/// ([`remote::GOODBYE`]).
+async fn say_goodbye(listener: &rmcp::Peer<rmcp::RoleClient>, ends: bool) {
+    let goodbye = rmcp::model::CustomNotification::new(
+        remote::GOODBYE,
+        Some(serde_json::json!({"ends": ends})),
+    );
+    let goodbye = rmcp::model::ClientNotification::CustomNotification(goodbye);
+    // A broken network does not hold it up: the socket takes it all the same.
+    if tokio::time::timeout(GOODBYE_WAIT, listener.send_notification(goodbye))
+        .await
+        .is_err()
+    {
+        eprintln!("remote: a listener could not be told whether this server ends");
+    }
+}
+
+const GOODBYE_WAIT: Duration = Duration::from_secs(5);
+/// How often a caller tries to come back to a listener, and how long a call for
+/// a session there waits for that.
+const REMOTE_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+const REMOTE_RECONNECT_WAIT: Duration = Duration::from_secs(20);
+
+/// A lost connection that one loop opens again ([`RemoteSessions::reconnect`]).
+#[derive(Clone, Copy)]
+struct Loss {
+    /// Since when there is none. A listener counts the time it keeps the sessions
+    /// from its latest connection, also from one that failed right after it.
+    since: std::time::Instant,
+    /// Which loss it is: the loop of an earlier one has nothing to do with it.
+    number: u64,
+}
+
+/// What a call for a session on another machine finds.
+enum Carrier {
+    Open(rmcp::Peer<rmcp::RoleClient>),
+    /// The connection was lost this long ago and is not back yet.
+    Reconnecting(Duration),
+    /// The session has ended.
+    Lost,
+}
+
+fn tool_request(
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<rmcp::model::CallToolRequestParams, McpError> {
+    serde_json::from_value(serde_json::json!({"name": name, "arguments": arguments}))
+        .map_err(|error| McpError::internal_error(error.to_string(), None))
+}
+
 /// The session_list record of a session whose connection to `host` ended.
 fn connection_lost_record(id: &str, host: &str) -> serde_json::Value {
     serde_json::json!({"session_id": id, "host": host, "status": "connection_lost"})
@@ -28391,19 +28446,35 @@ fn connection_ended(error: &rmcp::service::ServiceError) -> bool {
     )
 }
 
-/// Sessions on other machines. A listener stops a peer's sessions when the
-/// peer's connection ends, so each host's connection lives as long as this
-/// server's client does and is closed with it. A re-execution keeps the
-/// connections (see [`RemoteSessions::hold`]); nothing else does.
+/// Sessions on other machines. Each host's connection lives as long as this
+/// server's client does and is closed with it, which ends the sessions there. A
+/// re-execution keeps the connections (see [`RemoteSessions::hold`]). One that is
+/// lost is opened again, and the listener keeps the sessions for that (#1082).
 #[derive(Default)]
 struct RemoteSessions {
     /// One connection per listener, keyed by `name:port`.
     hosts: tokio::sync::Mutex<std::collections::BTreeMap<String, RemoteHost>>,
     /// session_id → the listener that owns it.
     sessions: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-    /// Sessions whose connection ended. Their listener stopped them, and a new
-    /// connection to the same host does not know them.
+    /// Sessions that ended with their connection: their listener no longer has
+    /// them, or it could not be reached in time.
     lost: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// `name:port` → this server's token there, which gives it its sessions back.
+    callers: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// `name:port` → its lost connection, which is being opened again. Entries
+    /// come and go under the lock on `hosts`: a host is in one of the two.
+    reconnecting: std::sync::Mutex<std::collections::BTreeMap<String, Loss>>,
+    /// Listeners that were asked for a session on a connection that was lost
+    /// before the answer: one may be there that nobody has the ID of.
+    unanswered: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Held per host while it is dialed, so that a host has one connection and a
+    /// host that does not answer holds up no other.
+    dialing: std::sync::Mutex<std::collections::BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// This server ends with its connections: a listener is told so as soon as
+    /// it is reached.
+    leaving: std::sync::atomic::AtomicBool,
+    /// This server is ending: a connection that closes now is not opened again.
+    closing: std::sync::atomic::AtomicBool,
     /// session_id → the port on this machine's loopback that carries CDP
     /// connections to the session's CDP port on its machine (#961).
     cdp_forwards: std::sync::Mutex<std::collections::BTreeMap<String, CdpForward>>,
@@ -28439,9 +28510,15 @@ struct RemoteRestore {
     /// session_id → the process of its open viewer window.
     #[serde(default)]
     viewers: std::collections::BTreeMap<String, u32>,
-    /// Sessions whose connection had ended.
+    /// Sessions that had ended with their connection.
     #[serde(default)]
     lost: std::collections::BTreeSet<String>,
+    /// `name:port` → this server's token there.
+    #[serde(default)]
+    callers: std::collections::BTreeMap<String, String>,
+    /// Listeners that may have a session nobody has the ID of.
+    #[serde(default)]
+    unanswered: std::collections::BTreeSet<String>,
     /// session_id → the CDP forward to keep, on the same local port.
     #[serde(default)]
     cdp_forwards: std::collections::BTreeMap<String, CdpForwardRestore>,
@@ -28474,21 +28551,34 @@ impl Drop for CdpForward {
 /// Everything about the sessions on other machines stands still while this
 /// lives: no request to a listener is under way or can start, and the kept
 /// control sockets move no bytes. An exec ends that by replacing the process;
-/// dropping this (the exec failed) lets everything run again.
+/// dropping this (there was no exec) lets everything run again.
 struct RemoteHold<'a> {
+    remote: Arc<RemoteSessions>,
     wires: Vec<remote::Handover>,
+    /// The listeners were told that this server ends with its connections.
+    leaving: bool,
     /// The descriptors the next image inherits, named in the reload state.
     /// They are closed on exec until the exec itself (see `reexecute`).
     _sockets: Vec<std::os::fd::OwnedFd>,
-    _calls: tokio::sync::RwLockWriteGuard<'a, ()>,
-    _hosts: tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteHost>>,
-    _viewers: tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteViewer>>,
+    /// None when a request did not return in time.
+    _still: Option<RemoteStandstill<'a>>,
 }
+
+/// The locks on `viewers`, `hosts` and `calls`.
+type RemoteStandstill<'a> = (
+    tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteViewer>>,
+    tokio::sync::MutexGuard<'a, std::collections::BTreeMap<String, RemoteHost>>,
+    tokio::sync::RwLockWriteGuard<'a, ()>,
+);
 
 impl Drop for RemoteHold<'_> {
     fn drop(&mut self) {
         for wire in &self.wires {
             wire.release();
+        }
+        if self.leaving {
+            let remote = Arc::clone(&self.remote);
+            tokio::spawn(async move { remote.stay().await });
         }
     }
 }
@@ -28618,7 +28708,52 @@ impl RemoteSessions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Whether session `id` ran on a connection that has ended.
+    fn callers(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+        self.callers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn reconnecting(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Loss>> {
+        self.reconnecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// How long the connection to `host` has been lost.
+    fn lost_for(&self, host: &str) -> Duration {
+        let loss = self.reconnecting().get(host).copied();
+        loss.map(|loss| loss.since.elapsed()).unwrap_or_default()
+    }
+    /// Held while `host` is dialed.
+    fn dial_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.dialing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(host.to_owned())
+            .or_default()
+            .clone()
+    }
+    /// The sessions on `host` that have not ended.
+    fn held(&self, host: &str) -> Vec<String> {
+        let lost = self.lost().clone();
+        self.sessions()
+            .iter()
+            .filter(|(id, owner)| *owner == host && !lost.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    /// Marks sessions as ended with their connection.
+    fn lose(&self, ids: Vec<String>) {
+        for id in &ids {
+            self.cdp_forwards().remove(id);
+        }
+        self.lost().extend(ids);
+    }
+    /// Whether session `id` ended with its connection.
     fn is_lost(&self, id: &str) -> bool {
         self.lost().contains(id)
     }
@@ -28699,44 +28834,163 @@ impl RemoteSessions {
             .filter(|link| link.open())
             .map(|link| link.service.peer().clone())
     }
-    /// Removes the connection to `host` once it has ended: connection
-    /// `serial`, or with none given whichever is not open (or none at all, as
-    /// after a re-execution that could not keep it). Its listener stopped the
-    /// sessions it carried, which are lost from then on; the next request to
-    /// `host` dials it again.
-    fn retire(
-        &self,
-        hosts: &mut std::collections::BTreeMap<String, RemoteHost>,
+    /// What carries session `id` of `host` now. While a lost connection is being
+    /// opened again, this waits for it for a while.
+    async fn carrier(&self, id: &str, host: &str) -> Carrier {
+        let deadline = tokio::time::Instant::now() + REMOTE_RECONNECT_WAIT;
+        loop {
+            if self.is_lost(id) {
+                return Carrier::Lost;
+            }
+            if let Some(peer) = self.connected(host).await {
+                return Carrier::Open(peer);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Carrier::Reconnecting(self.lost_for(host));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    /// Opens the lost connection to `host` again and takes up the sessions there,
+    /// for as long as a listener keeps them. `serial` was the connection. One
+    /// loop does that for a loss, and it ends with the loss, whoever opened the
+    /// connection.
+    async fn reconnect(
+        self: &Arc<Self>,
         host: &str,
         serial: Option<u64>,
+        client: Option<rmcp::model::ClientInfo>,
     ) {
-        let keep = match hosts.get(host) {
-            Some(link) => serial.map_or(link.open(), |serial| link.serial != serial),
-            // Connection `serial` was retired already, with its sessions.
-            None => serial.is_some(),
+        use std::collections::btree_map::Entry;
+        use std::sync::atomic::Ordering;
+        let number = self.serial();
+        let held = {
+            let mut hosts = self.hosts.lock().await;
+            if hosts
+                .get(host)
+                .is_some_and(|link| Some(link.serial) != serial)
+            {
+                return;
+            }
+            hosts.remove(host);
+            let held = self.held(host).len();
+            if self.closing.load(Ordering::Relaxed)
+                || (held == 0 && !self.unanswered().contains(host))
+            {
+                return;
+            }
+            match self.reconnecting().entry(host.to_owned()) {
+                Entry::Occupied(_) => return,
+                Entry::Vacant(entry) => {
+                    let since = std::time::Instant::now();
+                    entry.insert(Loss { since, number });
+                }
+            }
+            held
         };
-        if keep {
-            return;
+        eprintln!(
+            "remote: the connection to {host} was lost; opening it again for its {held} sessions"
+        );
+        while let Err(error) = self.connect(host, client.clone()).await {
+            if self.closing.load(Ordering::Relaxed) || self.loss_ended(host, number, &error).await {
+                return;
+            }
+            tokio::time::sleep(remote_reconnect_interval()).await;
         }
-        hosts.remove(host);
-        let mut lost = self.lost();
-        let carried: Vec<String> = self
-            .sessions()
-            .iter()
-            .filter(|(id, owner)| *owner == host && !lost.contains(*id))
-            .map(|(id, _)| id.clone())
+    }
+    /// Whether loss `number` of `host` is over: the connection is open again, or
+    /// was in between, or `error` was the last try the listener's time allows, and
+    /// the sessions are given up here.
+    async fn loss_ended(&self, host: &str, number: u64, error: &McpError) -> bool {
+        // Nobody is half way through opening the connection meanwhile.
+        let dialing = self.dial_lock(host);
+        let _dialing = dialing.lock().await;
+        let _hosts = self.hosts.lock().await;
+        let loss = self.reconnecting().get(host).copied();
+        let Some(loss) = loss.filter(|loss| loss.number == number) else {
+            return true;
+        };
+        if loss.since.elapsed() < remote_keep() {
+            return false;
+        }
+        let held = self.held(host);
+        eprintln!(
+            "remote: {host} could not be reached in time; its {} sessions are given up: {}",
+            held.len(),
+            error.message
+        );
+        self.lose(held);
+        self.unanswered().remove(host);
+        self.reconnecting().remove(host);
+        true
+    }
+    /// After a session_start on connection `serial` was lost before its answer:
+    /// has the connection opened again, on which such a session is stopped.
+    fn clear_unanswered(
+        self: &Arc<Self>,
+        host: &str,
+        serial: u64,
+        client: Option<rmcp::model::ClientInfo>,
+    ) {
+        let (remote, host) = (Arc::clone(self), host.to_owned());
+        tokio::spawn(async move { remote.reconnect(&host, Some(serial), client).await });
+    }
+    /// Has a connection opened again when it is lost.
+    fn watch(
+        self: &Arc<Self>,
+        host: &str,
+        serial: u64,
+        wire: remote::Handover,
+        client: Option<rmcp::model::ClientInfo>,
+    ) {
+        let (remote, host) = (Arc::clone(self), host.to_owned());
+        tokio::spawn(async move {
+            wire.closed().await;
+            remote.reconnect(&host, Some(serial), client).await;
+        });
+    }
+    /// Compares this server's sessions on `host` with those the listener has
+    /// after a new connection. One it no longer has ended. One not held here is
+    /// from a start whose answer was lost with the connection, or was given up
+    /// already, and is stopped.
+    async fn take_up(
+        self: &Arc<Self>,
+        host: &str,
+        listener: &rmcp::Peer<rmcp::RoleClient>,
+    ) -> Result<(), McpError> {
+        let list = tool_request("session_list", serde_json::json!({}))?;
+        let listed = self.call(listener, host, list).await?;
+        let there: std::collections::BTreeSet<String> = listed
+            .structured_content
+            .as_ref()
+            .and_then(|data| data["sessions"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|record| record["session_id"].as_str().map(str::to_owned))
             .collect();
-        if !carried.is_empty() {
+        let ended: Vec<String> = self
+            .held(host)
+            .into_iter()
+            .filter(|id| !there.contains(id))
+            .collect();
+        if !ended.is_empty() {
             eprintln!(
-                "remote: the connection to {host} has ended; its {} sessions there stopped with it",
-                carried.len()
+                "remote: {host} no longer has {} of this server's sessions",
+                ended.len()
             );
+            self.lose(ended);
         }
-        let mut forwards = self.cdp_forwards();
-        for id in &carried {
-            forwards.remove(id);
+        self.unanswered().remove(host);
+        let held = self.held(host);
+        for id in there.into_iter().filter(|id| !held.contains(id)) {
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}))?;
+            let (remote, listener, host) = (Arc::clone(self), listener.clone(), host.to_owned());
+            tokio::spawn(async move {
+                eprintln!("remote: stopping {id} on {host}, which this server does not hold");
+                let _ = remote.call(&listener, &host, stop).await;
+            });
         }
-        lost.extend(carried);
+        Ok(())
     }
     /// A request to a listener. A re-execution waits for it to return.
     async fn call(
@@ -28836,19 +29090,19 @@ impl RemoteSessions {
         }
     }
     /// The connection to `host`, opened now unless one is open. The listener
-    /// sees `client`, so it shapes results for the client that reads them.
-    /// A connection that has ended is dialed again; the serial tells which
-    /// connection the peer belongs to.
+    /// sees `client`, so it shapes results for the client that reads them. The
+    /// serial tells which connection the peer belongs to.
     async fn connect(
-        &self,
+        self: &Arc<Self>,
         host: &str,
         client: Option<rmcp::model::ClientInfo>,
     ) -> Result<(rmcp::Peer<rmcp::RoleClient>, u64), McpError> {
-        let mut hosts = self.hosts.lock().await;
-        if let Some(link) = hosts.get(host).filter(|link| link.open()) {
+        use std::sync::atomic::Ordering;
+        let dialing = self.dial_lock(host);
+        let _dialing = dialing.lock().await;
+        if let Some(link) = self.hosts.lock().await.get(host).filter(|link| link.open()) {
             return Ok((link.service.peer().clone(), link.serial));
         }
-        self.retire(&mut hosts, host, None);
         let unreachable = |error: String| {
             remote_error(
                 "remote_host_unreachable",
@@ -28859,18 +29113,45 @@ impl RemoteSessions {
             )
         };
         let secret = remote::read_secret().map_err(unreachable)?;
-        let (transport, wire) = remote::connect(host, &secret).await.map_err(unreachable)?;
-        let service = rmcp::service::serve_client(client.unwrap_or_default(), transport)
+        let token = self
+            .callers()
+            .entry(host.to_owned())
+            .or_insert_with(remote::new_ticket)
+            .clone();
+        let (transport, wire) = remote::connect(host, &secret, &token)
+            .await
+            .map_err(unreachable)?;
+        // From now on the listener counts from the end of this connection.
+        if let Some(loss) = self.reconnecting().get_mut(host) {
+            loss.since = std::time::Instant::now();
+        }
+        let service = rmcp::service::serve_client(client.clone().unwrap_or_default(), transport)
             .await
             .map_err(|error| unreachable(format!("MCP handshake failed: {error}")))?;
         let peer = service.peer().clone();
+        self.take_up(host, &peer)
+            .await
+            .map_err(|error| unreachable(error.message.to_string()))?;
         let serial = self.serial();
         let link = RemoteHost {
             service,
-            wire,
+            wire: wire.clone(),
             serial,
         };
+        let mut hosts = self.hosts.lock().await;
+        // Not before it is entered: one that breaks off until then was lost, and
+        // `stay` takes the goodbye back on those that are entered.
+        if self.leaving.load(Ordering::Relaxed) {
+            say_goodbye(&peer, true).await;
+        }
+        // `close` has emptied the map and does not see this connection.
+        if self.closing.load(Ordering::Relaxed) {
+            return Err(unreachable("this server is ending".to_owned()));
+        }
         hosts.insert(host.to_owned(), link);
+        self.reconnecting().remove(host);
+        drop(hosts);
+        self.watch(host, serial, wire, client);
         Ok((peer, serial))
     }
     fn serial(&self) -> u64 {
@@ -28880,75 +29161,121 @@ impl RemoteSessions {
     /// After a request on connection `serial` to `host` found it ended.
     async fn retire_connection(&self, host: &str, serial: u64) {
         let mut hosts = self.hosts.lock().await;
-        self.retire(&mut hosts, host, Some(serial));
+        if hosts.get(host).is_some_and(|link| link.serial == serial) {
+            hosts.remove(host);
+        }
+    }
+    /// Whether a listener has anything of this server's.
+    fn in_use(&self) -> bool {
+        !self.sessions().is_empty() || !self.unanswered().is_empty()
+    }
+    /// Dials the listeners whose connection is lost once more, for the goodbye,
+    /// and waits for them so long. A dial that takes longer goes on.
+    async fn reach_lost(self: &Arc<Self>, wait: Duration) {
+        let lost: Vec<String> = self.reconnecting().keys().cloned().collect();
+        let dials = lost.into_iter().map(|host| {
+            let remote = Arc::clone(self);
+            tokio::spawn(async move { remote.connect(&host, None).await.is_ok() })
+        });
+        let _ = tokio::time::timeout(wait, futures::future::join_all(dials)).await;
+    }
+    /// Tells every listener that this server ends with its connections. `hosts`
+    /// has the open ones, and [`Self::connect`] tells those that are dialed yet.
+    async fn leave(&self, hosts: &std::collections::BTreeMap<String, RemoteHost>) {
+        self.leaving
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for link in hosts.values() {
+            say_goodbye(link.service.peer(), true).await;
+        }
+    }
+    /// Takes [`Self::leave`] back: this server goes on.
+    async fn stay(&self) {
+        self.leaving
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        for link in self.hosts.lock().await.values() {
+            say_goodbye(link.service.peer(), false).await;
+        }
     }
     /// Before this server re-executes itself into `executable`: brings every
     /// connection that owns a session to rest between two messages and
     /// returns what the next image needs to continue on the same sockets.
     /// The listeners see no disconnect, so they keep the sessions, and a
     /// viewer window, a child of this process with a frame socket of its own,
-    /// runs on. A connection that cannot be kept closes with this image, as
-    /// every connection did before, and its listener stops its sessions; the
-    /// state then still names them, so they are reported as lost.
-    async fn hold(&self, executable: &Path) -> (RemoteRestore, Option<RemoteHold<'_>>) {
-        let lost = |reason: String| {
-            let sessions = self.sessions().clone();
-            if !sessions.is_empty() {
-                eprintln!(
-                    "reload: {reason}; the connections to other machines close with this process image and the {} sessions there stop",
-                    sessions.len()
-                );
+    /// runs on. A connection that cannot be kept closes with this image, and the
+    /// next one opens it again with the token in the state. For an image that
+    /// knows nothing of the token the sessions end with their connections, as
+    /// they did in its time: the listeners are told so, and told otherwise when
+    /// the exec fails and the [`RemoteHold`] is dropped.
+    async fn hold(self: &Arc<Self>, executable: &Path) -> (RemoteRestore, RemoteHold<'_>) {
+        // The client's requests have their answers by now, and a start is one.
+        let heir = if self.in_use() {
+            let path = executable.to_owned();
+            tokio::task::spawn_blocking(move || remote::Heir::at(&path))
+                .await
+                .unwrap_or_default()
+        } else {
+            remote::Heir {
+                adopts_control: true,
+                comes_back: true,
             }
-            let state = RemoteRestore {
-                sessions,
-                lost: self.lost().clone(),
-                ..Default::default()
-            };
-            (state, None)
         };
-        let forwards = |sessions: &std::collections::BTreeMap<String, String>| {
-            self.cdp_forwards()
-                .iter()
-                .filter(|(id, _)| sessions.contains_key(*id))
-                .map(|(id, forward)| {
-                    let kept = CdpForwardRestore {
-                        host: forward.host.clone(),
-                        remote_port: forward.remote_port,
-                        local_port: forward.local_port,
-                    };
-                    (id.clone(), kept)
-                })
-                .collect()
-        };
-        let locked = tokio::time::timeout(REMOTE_HOLD_WAIT, async {
+        if !heir.comes_back {
+            self.leaving
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.reach_lost(GOODBYE_WAIT).await;
+        }
+        let still = tokio::time::timeout(REMOTE_HOLD_WAIT, async {
             let viewers = self.viewers.lock().await;
             let hosts = self.hosts.lock().await;
             let calls = self.calls.write().await;
             (viewers, hosts, calls)
         })
-        .await;
-        let Ok((mut viewers, hosts, calls)) = locked else {
-            return lost(format!(
-                "a request to another machine is still under way after {} seconds",
-                REMOTE_HOLD_WAIT.as_secs()
-            ));
+        .await
+        .ok();
+        let mut hold = RemoteHold {
+            remote: Arc::clone(self),
+            wires: Vec::new(),
+            leaving: !heir.comes_back,
+            _sockets: Vec::new(),
+            _still: None,
         };
-        // No request can change it any more.
-        let sessions = self.sessions().clone();
-        if !sessions.is_empty() {
-            let executable = executable.to_owned();
-            let adopts = tokio::task::spawn_blocking(move || remote::adopts_control(&executable))
-                .await
-                .unwrap_or(false);
-            if !adopts {
-                return lost(
-                    "the new binary does not continue on inherited control sockets".to_owned(),
-                );
+        if hold.leaving {
+            match &still {
+                Some((_, hosts, _)) => self.leave(hosts).await,
+                None => self.leave(&self.hosts.lock().await).await,
             }
         }
-        let mut wires = Vec::new();
-        let mut sockets = Vec::new();
-        let mut kept = Vec::new();
+        let sessions = self.sessions().clone();
+        let mut state = RemoteRestore {
+            sessions: sessions.clone(),
+            lost: self.lost().clone(),
+            callers: self.callers().clone(),
+            unanswered: self.unanswered().clone(),
+            ..Default::default()
+        };
+        let then = if heir.comes_back {
+            "wait for the next one"
+        } else {
+            "stop"
+        };
+        let Some((mut viewers, hosts, calls)) = still else {
+            eprintln!(
+                "reload: a request to another machine is still under way after {} seconds; the connections to other machines close with this process image and the {} sessions there {then}",
+                REMOTE_HOLD_WAIT.as_secs(),
+                sessions.len()
+            );
+            return (state, hold);
+        };
+        if !heir.adopts_control {
+            if !sessions.is_empty() {
+                eprintln!(
+                    "reload: the new binary does not continue on inherited control sockets; the connections to other machines close with this process image and the {} sessions there {then}",
+                    sessions.len()
+                );
+            }
+            hold._still = Some((viewers, hosts, calls));
+            return (state, hold);
+        }
         for (host, link) in hosts.iter() {
             use std::os::fd::AsRawFd;
             let owned = sessions.values().filter(|owner| *owner == host).count();
@@ -28959,26 +29286,26 @@ impl RemoteSessions {
             // listener sent something on its own.
             if !link.wire.hold().await {
                 eprintln!(
-                    "reload: the connection to {host} is in the middle of a message and closes with this process image; {host} stops its {owned} sessions"
+                    "reload: the connection to {host} is in the middle of a message and closes with this process image, and its {owned} sessions {then}"
                 );
                 continue;
             }
-            wires.push(link.wire.clone());
+            hold.wires.push(link.wire.clone());
             match link.wire.socket() {
                 Ok(socket) => {
-                    kept.push(RemoteHostRestore {
+                    state.hosts.push(RemoteHostRestore {
                         host: host.clone(),
                         fd: socket.as_raw_fd(),
                         info: link.service.peer().peer_info().cloned(),
                     });
-                    sockets.push(socket);
+                    hold._sockets.push(socket);
                 }
                 Err(error) => eprintln!(
-                    "reload: the connection to {host} cannot be inherited ({error}) and closes with this process image; {host} stops its {owned} sessions"
+                    "reload: the connection to {host} cannot be inherited ({error}) and closes with this process image, and its {owned} sessions {then}"
                 ),
             }
         }
-        let open_viewers = viewers
+        state.viewers = viewers
             .iter_mut()
             .filter(|(id, _)| sessions.contains_key(*id))
             .filter_map(|(id, viewer)| {
@@ -28986,30 +29313,31 @@ impl RemoteSessions {
                 matches!(child.try_wait(), Ok(None)).then(|| (id.clone(), child.id()))
             })
             .collect();
-        let state = RemoteRestore {
-            cdp_forwards: forwards(&sessions),
-            hosts: kept,
-            sessions,
-            viewers: open_viewers,
-            lost: self.lost().clone(),
-        };
-        let hold = RemoteHold {
-            wires,
-            _sockets: sockets,
-            _calls: calls,
-            _hosts: hosts,
-            _viewers: viewers,
-        };
-        (state, Some(hold))
+        state.cdp_forwards = self
+            .cdp_forwards()
+            .iter()
+            .filter(|(id, _)| sessions.contains_key(*id))
+            .map(|(id, forward)| {
+                let kept = CdpForwardRestore {
+                    host: forward.host.clone(),
+                    remote_port: forward.remote_port,
+                    local_port: forward.local_port,
+                };
+                (id.clone(), kept)
+            })
+            .collect();
+        hold._still = Some((viewers, hosts, calls));
+        (state, hold)
     }
     /// In the image a server re-executed into: continues on the inherited
-    /// control sockets. A session whose connection did not come along is
-    /// reported as `connection_lost`, as after any dropped connection.
+    /// control sockets, and opens again those that did not come along.
     async fn restore(
         self: &Arc<Self>,
         state: RemoteRestore,
         client: Option<rmcp::model::ClientInfo>,
     ) {
+        *self.callers() = state.callers;
+        *self.unanswered() = state.unanswered.clone();
         let mut hosts = self.hosts.lock().await;
         for saved in state.hosts {
             let owned = state
@@ -29033,10 +29361,12 @@ impl RemoteSessions {
                         "reload: kept the connection to {} and its {owned} sessions",
                         saved.host
                     );
+                    let serial = self.serial();
+                    self.watch(&saved.host, serial, wire.clone(), client.clone());
                     let link = RemoteHost {
                         service,
                         wire,
-                        serial: self.serial(),
+                        serial,
                     };
                     hosts.insert(saved.host, link);
                 }
@@ -29046,10 +29376,21 @@ impl RemoteSessions {
                 ),
             }
         }
+        let without: std::collections::BTreeSet<String> = state
+            .sessions
+            .values()
+            .chain(&state.unanswered)
+            .filter(|host| !hosts.contains_key(*host))
+            .cloned()
+            .collect();
         *self.sessions() = state.sessions;
         *self.lost() = state.lost;
-        // The old image's listening sockets closed with it: bind the same ports.
         drop(hosts);
+        for host in without {
+            let (remote, client) = (Arc::clone(self), client.clone());
+            tokio::spawn(async move { remote.reconnect(&host, None, client).await });
+        }
+        // The old image's listening sockets closed with it: bind the same ports.
         for (id, kept) in state.cdp_forwards {
             let forwarded = self
                 .forward_cdp(&id, &kept.host, kept.remote_port, Some(kept.local_port))
@@ -29078,16 +29419,22 @@ impl RemoteSessions {
             viewer.discard().await;
         }
     }
-    /// Ends every connection, which makes each listener stop this server's sessions.
-    async fn close(&self) {
+    /// Ends every connection with a goodbye, so that each listener stops this
+    /// server's sessions. One whose connection is lost gets it if it is back by now.
+    async fn close(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        self.leaving.store(true, Ordering::Relaxed);
         let viewers = std::mem::take(&mut *self.viewers.lock().await);
         for viewer in viewers.into_values() {
             viewer.discard().await;
         }
         drop(std::mem::take(&mut *self.cdp_forwards()));
+        self.reach_lost(SESSION_CONTROL_CLOSE_TIMEOUT).await;
+        self.closing.store(true, Ordering::Relaxed);
         let hosts = std::mem::take(&mut *self.hosts.lock().await);
         for (host, link) in hosts {
             eprintln!("remote: closing the connection to {host}; its sessions stop with it");
+            say_goodbye(link.service.peer(), true).await;
             let _ =
                 tokio::time::timeout(SESSION_CONTROL_CLOSE_TIMEOUT, link.service.cancel()).await;
         }
@@ -29114,7 +29461,7 @@ fn remote_result(
             "remote_connection_failed",
             host,
             format!(
-                "the connection to kwin-mcp listener {host} failed while handling the request ({error}); the listener stops this server's sessions when the connection drops"
+                "the connection to kwin-mcp listener {host} was lost during the request ({error}), so it is not known whether it was carried out. The session is kept while the connection is opened again; look at the session before repeating the request"
             ),
         )),
     }
@@ -29275,6 +29622,7 @@ impl SessionRouter {
     fn new(display: DisplayConfig) -> Self {
         Self {
             remote: Arc::default(),
+            goodbye: Arc::default(),
             listener_peer: false,
             frame_sockets: Arc::default(),
             implicit_start: Arc::default(),
@@ -29304,6 +29652,7 @@ impl SessionRouter {
             clipboards: Arc::default(),
             sessions: Arc::default(),
             remote: Arc::default(),
+            goodbye: Arc::default(),
             listener_peer: true,
             ..self.clone()
         }
@@ -29328,10 +29677,22 @@ impl SessionRouter {
         };
         // A listener's peer has already chosen this machine.
         if self.listener_peer {
-            return match named {
-                Some(host) => self.start_remote(request, &host, &context.peer).await,
-                None => self.start_here(request, context).await,
-            };
+            if let Some(host) = named {
+                return self.start_remote(request, &host, &context.peer).await;
+            }
+            let started = self.start_here(request, context.clone()).await;
+            // The peer's connection ended meanwhile, so nobody gets the ID.
+            if context.ct.is_cancelled()
+                && let Ok(result) = &started
+                && let Some(id) = result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|data| data["session_id"].as_str())
+            {
+                eprintln!("session_start: nobody waits for {id} any more; stopping it");
+                self.stop_unknown(id, context).await;
+            }
+            return started;
         }
         let host_or_here = named.as_deref().unwrap_or(placement::LOCAL);
         let config = match placement::Config::load() {
@@ -29471,18 +29832,12 @@ impl SessionRouter {
             .map_or(serde_json::Value::Null, |data| data["cause"].clone());
         eprintln!("session_start: starting again without the graphics card: {cause}");
         let second = self.route_tool(again, context.clone()).await;
-        // Nobody else knows the first attempt's handle, so it is cleared here.
-        let first = hang.data.as_ref().and_then(|data| data.get("session_id"));
-        if let Some(id) = first
-            && let Ok(stop) = serde_json::from_value(serde_json::json!({
-                "name": "session_stop", "arguments": {"session_id": id},
-            }))
-            && let Err(error) = self.route_tool(stop, context).await
-        {
-            eprintln!(
-                "session_start: clearing the first attempt {id}: {}",
-                error.message
-            );
+        let first = hang
+            .data
+            .as_ref()
+            .and_then(|data| data["session_id"].as_str());
+        if let Some(id) = first {
+            self.stop_unknown(id, context).await;
         }
         let mut result = second.map_err(|mut error| {
             error.message = format!(
@@ -29503,6 +29858,25 @@ impl SessionRouter {
             );
         }
         Ok(result)
+    }
+
+    /// Stops session `id`, which no caller got the ID of and nobody else stops.
+    /// Boxed as [`Self::start_here`] is.
+    fn stop_unknown<'a>(
+        &'a self,
+        id: &'a str,
+        context: ToolContext,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}));
+            let stopped = match stop {
+                Ok(stop) => self.route_tool(stop, context).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = stopped {
+                eprintln!("session_start: stopping {id}: {}", error.message);
+            }
+        })
     }
 
     /// session_start with `host`: starts the desktop on that machine's listener
@@ -29531,20 +29905,36 @@ impl SessionRouter {
         // between would not know the session.
         let (result, _calling) = loop {
             let calling = self.remote.calls.read().await;
-            match listener.call_tool(request.clone()).await {
-                // The connection ended, the listener's restart for one (#960).
-                // A start the listener took ended with the connection too: a
-                // listener stops a peer's sessions when its connection ends.
-                // So the start goes once more on a new connection.
-                Err(error) if connection_ended(&error) && !redialed => {
-                    drop(calling);
-                    eprintln!("remote: the connection to {host} ended ({error}); dialing it again");
-                    self.remote.retire_connection(&host, serial).await;
-                    (listener, serial) = self.remote.connect(&host, client.clone()).await?;
-                    redialed = true;
-                }
+            let error = match listener.call_tool(request.clone()).await {
+                Err(error) if connection_ended(&error) => error,
                 outcome => break (remote_result(outcome, &host), calling),
+            };
+            // The connection ended, the listener's restart for one (#960). The
+            // start goes once more on a new connection. A session the first one
+            // still made is stopped there (`take_up`).
+            self.remote.unanswered().insert(host.clone());
+            drop(calling);
+            let again = if redialed {
+                Err(remote_error(
+                    "remote_connection_failed",
+                    &host,
+                    format!(
+                        "the connection to kwin-mcp listener {host} was lost twice during session_start ({error}). A desktop that was still started is stopped when the connection is back. Call session_start again."
+                    ),
+                ))
+            } else {
+                eprintln!("remote: the connection to {host} ended ({error}); dialing it again");
+                self.remote.retire_connection(&host, serial).await;
+                self.remote.connect(&host, client.clone()).await
+            };
+            match again {
+                Ok(connection) => (listener, serial) = connection,
+                Err(error) => {
+                    self.remote.clear_unanswered(&host, serial, client);
+                    return Err(error);
+                }
             }
+            redialed = true;
         };
         // A failed start can leave a handle too; its error names the ID.
         let id = match &result {
@@ -29559,10 +29949,7 @@ impl SessionRouter {
         let taken = self.entries()?.contains_key(&id)
             || self.remote.host_of(&id).is_some_and(|owner| owner != host);
         if taken {
-            let stop = serde_json::from_value(serde_json::json!({
-                "name": "session_stop", "arguments": {"session_id": id},
-            }))
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            let stop = tool_request("session_stop", serde_json::json!({"session_id": id}))?;
             let _ = remote_call(&listener, &host, stop).await;
             return Err(remote_error(
                 "remote_session_id_collision",
@@ -29572,7 +29959,7 @@ impl SessionRouter {
                 ),
             ));
         }
-        // A session of an ended connection that had this ID is gone.
+        // An ended session that had this ID is gone.
         self.remote.lost().remove(&id);
         self.remote.sessions().insert(id, host);
         result
@@ -29586,24 +29973,52 @@ impl SessionRouter {
         peer: &rmcp::Peer<rmcp::RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let stop = request.name == "session_stop";
-        // A session of an ended connection is not the business of a newer one.
-        let listener = if self.remote.is_lost(id) {
-            None
-        } else {
-            self.remote.connected(host).await
+        let listener = match self.remote.carrier(id, host).await {
+            Carrier::Open(listener) => Some(listener),
+            Carrier::Lost => None,
+            Carrier::Reconnecting(since) => {
+                return Err(McpError::internal_error(
+                    format!(
+                        "The connection to {host}, where session {id} runs, was lost {} s ago and is being opened again. This request was not sent. The session is kept for {} minutes; call again.",
+                        since.as_secs(),
+                        remote_keep().as_secs() / 60
+                    ),
+                    Some(serde_json::json!({
+                        "reason": "remote_connection_reconnecting", "host": host,
+                        "lost_seconds": since.as_secs(), "retry_safe": true,
+                    })),
+                ));
+            }
         };
         let Some(listener) = listener else {
-            // The listener stopped the session when the connection ended.
             if stop {
+                // The listener can still have it: this server gave it up when
+                // it could not reach the listener in time.
+                let client = peer.peer_info().cloned();
+                let told = match self.remote.connect(host, client).await {
+                    Ok((listener, _)) => {
+                        // An answer that it knows no such session is as good.
+                        let _ = self.remote.call(&listener, host, request).await;
+                        true
+                    }
+                    Err(_) => false,
+                };
                 self.remote.forget(id);
                 self.remote.discard_viewer(id).await;
+                let left = if told {
+                    "its listener was told to stop what may be left of it".to_owned()
+                } else {
+                    format!(
+                        "its listener cannot be reached, and stops the session itself {} minutes after its last connection",
+                        remote_keep().as_secs() / 60
+                    )
+                };
                 return Ok(structured_result(
                     peer,
-                    format!(
-                        "session {id} already ended: the connection to {host} dropped, and its listener stops a peer's sessions when that happens"
-                    ),
+                    format!("session {id} ended with the connection to {host}; {left}"),
                     serde_json::json!({
-                        "status": "already_cleared", "session_status": "connection_lost", "host": host,
+                        "status": "already_cleared", "session_status": "connection_lost",
+                        "host": host, "listener_told": told,
                     }),
                 )
                 .await);
@@ -29612,7 +30027,7 @@ impl SessionRouter {
                 "remote_connection_lost",
                 host,
                 format!(
-                    "session {id} ran on {host}, and the connection to its listener dropped, which stops the session there. Call session_stop to clear the handle, then session_start with host again and relaunch your applications."
+                    "session {id} ran on {host}. The connection to its listener was lost, and the session with it. Call session_stop to clear the handle, then session_start with host again and relaunch your applications."
                 ),
             ));
         };
@@ -30017,14 +30432,26 @@ impl SessionRouter {
                         }
                         record
                     }));
-                    // Those of an earlier connection, which this one does not list.
+                    // Those that ended with their connection.
                     records.extend(
                         of_host
                             .filter(|(id, _)| lost.contains(*id))
                             .map(|(id, _)| connection_lost_record(id, host)),
                     );
                 }
-                None => records.extend(of_host.map(|(id, _)| connection_lost_record(id, host))),
+                None => {
+                    let since = self.remote.lost_for(host).as_secs();
+                    records.extend(of_host.map(|(id, _)| {
+                        if lost.contains(id) {
+                            connection_lost_record(id, host)
+                        } else {
+                            serde_json::json!({
+                                "session_id": id, "host": host,
+                                "status": "reconnecting", "lost_seconds": since,
+                            })
+                        }
+                    }));
+                }
             }
         }
         records
@@ -30387,6 +30814,14 @@ impl SessionRouter {
             .await;
         }
     }
+    /// Stops every desktop, and `keeper`, the task that runs [`Self::look_after`],
+    /// after them. One that the keeper is ending by itself has its lifecycle gate
+    /// taken, so `shutdown` waits until that stop is finished; ending the keeper
+    /// first would cut it before it saves the browsers' cookies.
+    async fn end(&self, keeper: tokio::task::JoinHandle<()>) {
+        self.shutdown().await;
+        keeper.abort();
+    }
     /// Once a second, make room for the host with this server's idle desktops (see
     /// memory_pressure).
     async fn relieve_host(&self) {
@@ -30631,6 +31066,18 @@ impl rmcp::ServerHandler for SessionRouter {
     }
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.tools().into_iter().find(|tool| tool.name == name)
+    }
+    async fn on_custom_notification(
+        &self,
+        notification: rmcp::model::CustomNotification,
+        _: rmcp::service::NotificationContext<rmcp::RoleServer>,
+    ) {
+        if self.listener_peer && notification.method == remote::GOODBYE {
+            let ends = notification
+                .params
+                .is_none_or(|params| params["ends"] != false);
+            self.goodbye.send_replace(ends);
+        }
     }
     /// Every tool call, from the client or forwarded by another server. Once
     /// this server has begun to exit, a call gets that as its answer: the
@@ -32094,6 +32541,8 @@ fn restore_state() -> anyhow::Result<Option<ServerRestore>> {
 }
 impl SessionRouter {
     async fn reattach(&self, state: ServerRestore) -> anyhow::Result<Vec<u8>> {
+        // First, so that the listeners get a goodbye when the rest fails.
+        self.remote.restore(state.remote, state.client).await;
         self.next
             .store(state.next, std::sync::atomic::Ordering::Relaxed);
         NEXT_BROWSER_LAUNCH.store(state.next_launch, std::sync::atomic::Ordering::Relaxed);
@@ -32260,7 +32709,6 @@ impl SessionRouter {
             self.entries()?.len(),
             std::process::id()
         );
-        self.remote.restore(state.remote, state.client).await;
         Ok(state.input)
     }
     async fn reexecute(
@@ -32270,6 +32718,7 @@ impl SessionRouter {
         executable: &Path,
     ) -> anyhow::Result<()> {
         use std::os::fd::AsRawFd;
+        ensure_program(executable)?;
         wire.freeze().await;
         if !self.control_calls.pause(REMOTE_HOLD_WAIT).await {
             eprintln!(
@@ -32374,6 +32823,7 @@ impl SessionRouter {
         }
         // Last, so the connections to other machines stand still only for the
         // exec itself.
+        let stamp = binary_stamp(executable);
         let (remote, _remote_hold) = self.remote.hold(executable).await;
         let remote_sockets: Vec<i32> = remote.hosts.iter().map(|host| host.fd).collect();
         let input = wire
@@ -32443,6 +32893,9 @@ impl SessionRouter {
                 Ok(())
             });
         }
+        if binary_stamp(executable) != stamp {
+            anyhow::bail!("{} changed once more meanwhile", executable.display());
+        }
         let error = exec_on_main(command).await?;
         wire.thaw();
         Err(error.into())
@@ -32468,6 +32921,20 @@ fn source_stamp(root: &Path) -> Option<std::time::SystemTime> {
 fn binary_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.len(), metadata.modified().ok()?))
+}
+/// Refuses a file that the kernel does not execute itself, such as one that is
+/// still being written: `execvp` hands it to a shell, and the shell would take the
+/// place of this server and end.
+fn ensure_program(path: &Path) -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut magic = [0; 4];
+    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    anyhow::ensure!(
+        magic == *b"\x7fELF" || magic.starts_with(b"#!"),
+        "{} is not a program",
+        path.display()
+    );
+    Ok(())
 }
 async fn watch_reload(
     router: SessionRouter,
@@ -32550,6 +33017,7 @@ async fn watch_reload(
                 router.control_calls.resume();
                 eprintln!("reload: re-execution failed: {error}");
             }
+            // A file that has changed since then is another one, for the next look.
             binary = next;
         }
     }
@@ -32606,18 +33074,103 @@ fn sweep_at_startup(display: DisplayConfig) {
     }
 }
 
-/// One peer of a `--listen` server, from handshake to the end of its
-/// connection. The peer's sessions end with the connection, as a stdio
-/// server's sessions end with its client.
+/// How long a listener keeps the sessions of a caller whose connection was
+/// lost, and how long that caller tries to come back (#1082).
+const REMOTE_KEEP: Duration = Duration::from_secs(600);
+
+fn remote_keep() -> Duration {
+    test_seconds("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS").unwrap_or(REMOTE_KEEP)
+}
+
+fn remote_reconnect_interval() -> Duration {
+    test_seconds("KWIN_MCP_TEST_REMOTE_RECONNECT_SECONDS").unwrap_or(REMOTE_RECONNECT_INTERVAL)
+}
+
+/// Seconds that a test gives in the environment of a debug build.
+fn test_seconds(name: &str) -> Option<Duration> {
+    cfg!(debug_assertions)
+        .then(|| std::env::var(name).ok())
+        .flatten()
+        .and_then(|seconds| seconds.parse().ok())
+        .map(Duration::from_secs)
+}
+
+/// The callers of a `--listen` server by their token, each with its sessions.
+#[derive(Clone, Default)]
+struct Callers(Arc<std::sync::Mutex<std::collections::BTreeMap<String, Caller>>>);
+
+struct Caller {
+    router: SessionRouter,
+    /// Expires the sessions and makes room with them, whether the caller is
+    /// connected or waited for.
+    keeper: tokio::task::JoinHandle<()>,
+    /// Ends the connection that has the sessions: the latest one.
+    connection: CancellationToken,
+}
+
+/// One connection of a caller.
+struct CallerConnection {
+    callers: Callers,
+    token: String,
+    router: SessionRouter,
+    /// Cancelled once a later connection of the caller has the sessions: it can
+    /// notice a loss first and come back before this side does.
+    replaced: CancellationToken,
+}
+
+impl Callers {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Caller>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// A new connection of the caller with `token`. It gets the caller's router
+    /// with its sessions, or `fresh` when the caller is not known here. The
+    /// connection before it ends first, so what still runs on it is known to
+    /// have no reader before this one asks what is there.
+    fn connected(&self, token: String, fresh: SessionRouter) -> CallerConnection {
+        let replaced = CancellationToken::new();
+        let mut callers = self.map();
+        let caller = callers.entry(token.clone()).or_insert_with(|| Caller {
+            keeper: tokio::spawn(fresh.clone().look_after()),
+            router: fresh,
+            connection: CancellationToken::new(),
+        });
+        std::mem::replace(&mut caller.connection, replaced.clone()).cancel();
+        CallerConnection {
+            callers: self.clone(),
+            token,
+            router: caller.router.clone(),
+            replaced,
+        }
+    }
+}
+
+impl CallerConnection {
+    /// Takes the caller out, unless a later connection has its sessions.
+    fn leave(&self) -> Option<Caller> {
+        let mut callers = self.callers.map();
+        // `connected` cancels it under the same lock.
+        if self.replaced.is_cancelled() {
+            return None;
+        }
+        callers.remove(&self.token)
+    }
+}
+
+/// One connection of a peer of a `--listen` server. A peer that says goodbye,
+/// or has no token, takes its sessions along. Those of a peer whose connection
+/// was lost wait for it, for [`REMOTE_KEEP`].
 async fn serve_listener_peer(
     router: SessionRouter,
+    callers: Callers,
     stream: tokio::net::TcpStream,
     address: std::net::SocketAddr,
     secret: Arc<remote::Secret>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    let transport = match remote::accept(stream, &secret).await {
-        Ok(remote::Accepted::Control(sink, stream)) => (sink, stream),
+    let (transport, token) = match remote::accept(stream, &secret).await {
+        Ok(remote::Accepted::Control(sink, stream, token)) => ((sink, stream), token),
         // A viewer's frame socket: the viewer_open call that carries the same
         // ticket on a control socket hands it to that session's frame sender.
         Ok(remote::Accepted::Frames { ticket, socket }) => {
@@ -32647,25 +33200,58 @@ async fn serve_listener_peer(
             return;
         }
     };
-    eprintln!("listen: {address} connected");
-    let reaper = tokio::spawn(router.clone().look_after());
+    // A caller of an older build has no token, and nobody comes back for its sessions.
+    let returns = token.is_some();
+    let connection = callers.connected(token.unwrap_or_else(remote::new_ticket), router);
+    // A goodbye counts for the connection it came on.
+    let router = SessionRouter {
+        goodbye: Arc::default(),
+        ..connection.router.clone()
+    };
+    let mut goodbye = router.goodbye.subscribe();
+    let held = || router.entries().map_or(0, |sessions| sessions.len());
+    match held() {
+        0 => eprintln!("listen: {address} connected"),
+        held => eprintln!("listen: {address} came back for its {held} sessions"),
+    }
+    // Its requests learn from this token that the connection has ended.
+    let ended = connection.replaced.child_token();
     let served = tokio::select! {
-        served = router.clone().serve(transport) => Some(served),
+        served = router.clone().serve_with_ct(transport, ended) => Some(served),
         _ = stop.changed() => None,
     };
     match served {
         Some(Ok(service)) => tokio::select! {
-            _ = service.waiting() => {
-                eprintln!("listen: {address} disconnected; stopping the sessions it started");
-            }
+            () = connection.replaced.cancelled() => {}
+            _ = service.waiting() => {}
             _ = stop.changed() => {}
         },
         Some(Err(error)) => eprintln!("listen: MCP handshake with {address} failed: {error}"),
         None => {}
     }
-    reaper.abort();
-    let _ = reaper.await;
-    router.shutdown().await;
+    let mut why = "disconnected";
+    let waits =
+        returns && !*goodbye.borrow() && !*stop.borrow() && !connection.replaced.is_cancelled();
+    if waits && held() > 0 {
+        let keep = remote_keep();
+        eprintln!(
+            "listen: {address} disconnected; its {} sessions wait for it, {} s at most",
+            held(),
+            keep.as_secs()
+        );
+        tokio::select! {
+            () = connection.replaced.cancelled() => {}
+            // It can be read after the end of the connection it came on.
+            _ = goodbye.wait_for(|ends| *ends) => {}
+            () = tokio::time::sleep(keep) => why = "did not come back",
+            _ = stop.changed() => {}
+        }
+    }
+    let Some(caller) = connection.leave() else {
+        return;
+    };
+    eprintln!("listen: {address} {why}; stopping the sessions it started");
+    caller.router.end(caller.keeper).await;
 }
 
 /// How often a listener on a network looks whether its address is still there.
@@ -32697,7 +33283,7 @@ async fn accept_peer(
 }
 
 /// `--listen`: serve other machines' kwin-mcp servers over WebSocket. Every
-/// session belongs to the connection that started it; none outlives it.
+/// session belongs to the caller that started it.
 async fn run_listener(
     display: DisplayConfig,
     listen: remote::Listen,
@@ -32719,6 +33305,7 @@ async fn run_listener(
         eprintln!("listen: this machine has no address in {listen} yet; waiting for one");
     }
     let routers = SessionRouter::new(display);
+    let callers = Callers::default();
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut peers = tokio::task::JoinSet::new();
     signal_sender::watch();
@@ -32734,7 +33321,7 @@ async fn run_listener(
                     .and_then(|listener| listener.local_addr().ok())
                     .is_some_and(|address| listen.addresses().contains(&address));
                 // The connections over an address that is gone end by their
-                // keepalive, and their sessions with them.
+                // keepalive, and their callers come back over the new one.
                 if !held {
                     match bind_listener(&listen).await {
                         Ok(Some(new)) => listener = Some(new),
@@ -32747,6 +33334,7 @@ async fn run_listener(
                 Ok((stream, peer)) => {
                     peers.spawn(serve_listener_peer(
                         routers.for_listener_peer(),
+                        callers.clone(),
                         stream,
                         peer,
                         secret.clone(),
@@ -32798,12 +33386,10 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
     unsafe {
         nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_IGN);
     }
-    let (process_requests, mut process_commands) = tokio::sync::mpsc::unbounded_channel();
+    let (process_requests, process_commands) = tokio::sync::mpsc::unbounded_channel();
     PROCESS_REQUESTS
         .set(process_requests)
         .map_err(|_| "session process owner already exists")?;
-    let resumed = restored.is_some();
-    let resumed_client = restored.as_ref().and_then(|state| state.client.clone());
     sweep_at_startup(display);
     eprintln!(
         "kwin-mcp: display default {}x{}{}; viewer on demand",
@@ -32815,8 +33401,27 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
             ""
         },
     );
-    let keep_sessions = display.keep_sessions;
     let router = SessionRouter::new(display);
+    let served = serve_client(router.clone(), restored, client, process_commands).await;
+    if let Err(error) = &served {
+        // It ended before its regular end, which leaves nothing behind either.
+        begin_shutdown(format!("the server could not go on: {error}"));
+        router.remote.close().await;
+        router.shutdown().await;
+    }
+    served
+}
+
+/// Serves the client of a stdio server until one of the two ends.
+async fn serve_client(
+    router: SessionRouter,
+    restored: Option<ServerRestore>,
+    client: std::os::fd::OwnedFd,
+    mut process_commands: tokio::sync::mpsc::UnboundedReceiver<ProcessRequest>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let keep_sessions = router.display.keep_sessions;
+    let resumed = restored.is_some();
+    let resumed_client = restored.as_ref().and_then(|state| state.client.clone());
     let shutdown = router.clone();
     let input = match restored {
         Some(state) => router.reattach(state).await?,
@@ -32843,8 +33448,9 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
             },
         },
     };
-    if resumed {
-        service.peer().notify_tool_list_changed().await?;
+    if resumed && let Err(error) = service.peer().notify_tool_list_changed().await {
+        // A client that has gone ends this server below, as it does at any time.
+        eprintln!("reload: the client was not told of the new tools: {error}");
     }
     tokio::spawn(shutdown.clone().tell_client(service.peer().clone()));
     let reload = tokio::spawn(watch_reload(
@@ -32966,9 +33572,7 @@ async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::
     }
     reload.abort();
     let _ = reload.await;
-    reaper.abort();
-    let _ = reaper.await;
-    shutdown.shutdown().await;
+    shutdown.end(reaper).await;
     if let Some(session_control) = session_control {
         session_control.abort();
         let _ = session_control.await;
