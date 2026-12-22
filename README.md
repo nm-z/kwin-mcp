@@ -896,8 +896,9 @@ host clipboard remains separate.
 
 The call reads the field before and after the paste, and `delivery.status` is
 `verified` when the text is there. In a rich-text editor line breaks and
-spaces are not compared, because the page changes them. A box with more than 20,000
-elements is not read; the result says so at once. With `verify: false` the call
+spaces are not compared, because the page changes them. A box that
+holds more than 5,000 elements before the paste, or 20,000 after it, is not read;
+the result says so at once. With `verify: false` the call
 returns once KWin has acknowledged the shortcut, for a caller that checks the
 field itself ([#1077](https://github.com/nm-z/kwin-mcp/issues/1077)).
 

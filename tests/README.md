@@ -42,8 +42,10 @@ whether it holds every line in order. With `verify: false` the call returns
 without reading the field.
 `a_paste_into_a_long_rich_text_box_is_verified_without_a_wait`
 fills an editor with 1,000 paragraphs (about 42,000 characters): pieces of 3,000
-characters are verified, each within 5 seconds. In an editor with 21,000
-paragraphs the result is unverified and says why, without the 10 seconds of waiting. `KWIN_MCP_E2E_SERVER` runs it against another server.
+characters are verified, and one check asks the application at most three times per
+paragraph. In an editor with 21,000
+paragraphs the result is unverified and says why, after one read at most. The
+counts come from the server's log; the times are printed and are no condition. `KWIN_MCP_E2E_SERVER` runs it against another server.
 
 `remote_session_e2e::a_listener_on_a_network_follows_the_address_of_its_machine`
 starts `--listen 10.78.0.0/24` in a network namespace of its own, without an

@@ -23998,8 +23998,10 @@ impl KwinMcp {
         drop(guard);
         self.mark_input().await;
         eprintln!(
-            "keyboard_paste: {length} characters, {}, each done after: {}",
+            "keyboard_paste: {length} characters, {}, field read {} times, {} calls, each done after: {}",
             delivery.status,
+            delivery.field_reads.reads,
+            delivery.field_reads.calls,
             stages
                 .iter()
                 .map(|(name, done)| format!("{name} {} ms", done.as_millis()))
@@ -26180,6 +26182,7 @@ fn unverified_paste_delivery(
         expected_field_characters: None,
         observed_field_characters: None,
         observed_text: None,
+        field_reads: input_bridge::FieldReads::default(),
         warning: Some(warning.to_owned()),
     }
 }
