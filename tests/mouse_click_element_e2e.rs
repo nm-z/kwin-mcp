@@ -23,7 +23,7 @@
 //!   an_entry_of_chromes_menu_is_clicked_by_name   (#1131) refused as covered by the menu
 //!   a_button_of_a_window_on_half_the_screen_is_clicked_by_name   (#1132) Chrome counts
 //!       the shadow of a window that is not maximized
-//!   each_control_of_a_page_is_listed_once_and_clicked_at_its_bounds   (#NUMBER) the page's
+//!   each_control_of_a_page_is_listed_once_and_clicked_at_its_bounds   (#1084) the page's
 //!       own search and accessibility both find it
 //!
 //! Run an ignored case with `systemd-run --user --wait --pipe --collect env
