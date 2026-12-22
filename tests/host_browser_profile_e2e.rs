@@ -413,8 +413,9 @@ fn the_host_profile_stays_out_of_a_session_that_did_not_ask() {
             "{round}: the session's sign-in was saved"
         );
     }
-    drop(database);
+    // Before the database closes: that writes its log into the file.
     assert_unchanged(&host, &desk.files(HOST_PROFILES));
+    drop(database);
 }
 
 #[test]
