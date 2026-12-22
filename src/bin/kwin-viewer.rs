@@ -1749,8 +1749,10 @@ fn window_loop(
     let staged_capture = Cell::new(None::<(u64, bool)>);
     // The swapchain format the stream's counters already name.
     let noted_surface = Cell::new(None::<vk::SurfaceFormatKHR>);
-    // When the window last drew, and whether the draw now running is one the
-    // idle callback asked for because the compositor asks for none.
+    // When the window last handed a picture over, and whether the draw now
+    // running is one the idle callback asked for because the compositor asks for
+    // none. A draw can take long, the first one waits for the session's first
+    // picture, and that time is no silence of the compositor (#1134).
     let last_draw = Cell::new(Instant::now());
     let unshown_draw = Cell::new(false);
     let mut draw_frame = |mut frame: FrameContext<'_>| {
@@ -1760,7 +1762,6 @@ fn window_loop(
             frame.exit();
             return;
         }
-        last_draw.set(Instant::now());
         let unshown = unshown_draw.take();
         report_size(frame.window.inner_size());
 
@@ -1879,6 +1880,7 @@ fn window_loop(
     window.run_with_submission_idle_and_event_callbacks(
         &mut draw_frame,
         || {
+            last_draw.set(Instant::now());
             if let Some((captured, unshown)) = staged_capture.take()
                 && let Some(stream) = stream
             {
