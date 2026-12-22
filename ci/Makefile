@@ -92,6 +92,7 @@ RAM = 6G
 # needs sync objects. vgem has none.
 GRAPHICS := -device virtio-gpu-pci -device virtio-gpu-pci
 MODULES := uinput,fuse
+ran/session_one_offs_e2e+mdns_names: KERNEL = systemd.wants=avahi-daemon.service
 ran/unit/kwin_mcp: LIMIT = 1200
 $(filter ran/memory_pressure_e2e+%,$(mine)): LIMIT = 600
 $(filter ran/memory_pressure_e2e+%,$(mine)): RAM = 2432M
@@ -102,11 +103,11 @@ $(mine):
 	@printf 'LIMIT=$(LIMIT)\n$(start)\n' > $@/case
 	@timeout --kill-after=10 $$(($(LIMIT) + 120)) qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m $(RAM) -nographic -vga none -no-reboot \
 		-kernel machine/kernel -initrd machine/initramfs \
-		-append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=false mitigations=off panic=-1 modules_load=$(MODULES)' \
+		-append 'root=/dev/vda rw console=ttyS0 quiet systemd.show_status=false mitigations=off panic=-1 modules_load=$(MODULES) $(KERNEL)' \
 		-drive file=disk,if=virtio,format=raw,snapshot=on \
 		-drive file=swap,if=virtio,format=raw,snapshot=on,throttling.bps-total=200000000 \
 		-virtfs local,path=$@,mount_tag=share,security_model=none \
-		$(GRAPHICS) -nic user,model=virtio-net-pci -device virtio-rng-pci > $@/console 2>&1 < /dev/null \
+		$(GRAPHICS) -nic user,model=virtio-net-pci,ipv6=off -device virtio-rng-pci > $@/console 2>&1 < /dev/null \
 		|| echo "$(case): the machine ended with $$?"
 	@touch $@/log $@/result
 	@awk -v name='$(case)' -f source/ci/judge.awk $@/result $@/log > $@/line
