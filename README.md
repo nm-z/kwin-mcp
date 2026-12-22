@@ -207,33 +207,15 @@ install -d -m 700 ~/.config/kwin-mcp
 kwin-mcp --listen 192.168.1.20 --autoclean --ttl 120
 ```
 
-To keep the listener running across reboots, install [`systemd/kwin-mcp-listen.service`](systemd/kwin-mcp-listen.service) as a user unit, put the address in `~/.config/kwin-mcp/listen.env` as `KWIN_MCP_LISTEN=192.168.1.20`, then run `systemctl --user enable --now kwin-mcp-listen` and, on a machine nobody logs in to, `loginctl enable-linger`. The unit holds no session alive: each session still ends with its owner's connection or its `--ttl`.
+To keep the listener running across reboots, install [`systemd/kwin-mcp-listen.service`](systemd/kwin-mcp-listen.service) as a user unit, put the address in `~/.config/kwin-mcp/listen.env` as `KWIN_MCP_LISTEN=192.168.1.20`, or the network as `KWIN_MCP_LISTEN=192.168.1.0/24` when a router gives the machine its address, then run `systemctl --user enable --now kwin-mcp-listen` and, on a machine nobody logs in to, `loginctl enable-linger`. The unit holds no session alive: each session still ends with its owner's connection or its `--ttl`.
 
-`--listen ADDRESS[:PORT]` takes the IP address to bind (default port 47913) and serves kwin-mcp peers instead of an MCP client on stdio; the other options (`--ttl`, `--autoclean`, `--width`/`--height`, memory limits) apply to the sessions it starts. Without `--width`/`--height` they are 1920x1080, as on a stdio server. `--keep-sessions` is rejected with it. `--link-mbps N` sets the link speed its viewer frames are budgeted against (see **Viewer** below).
+`--listen ADDRESS[:PORT]` takes the IP address to bind (default port 47913), or a network such as `192.168.1.0/24`, and serves kwin-mcp peers instead of an MCP client on stdio; the other options (`--ttl`, `--autoclean`, `--width`/`--height`, memory limits) apply to the sessions it starts. Without `--width`/`--height` they are 1920x1080, as on a stdio server. `--keep-sessions` is rejected with it. `--link-mbps N` sets the link speed its viewer frames are budgeted against (see **Viewer** below).
+
+With a network the listener binds the address this machine has in it and no other, so on another network the port stays closed ([#1078](https://github.com/nm-z/kwin-mcp/issues/1078)). While the machine has no address there, the listener waits. It looks every 5 seconds: when its address is gone and there is a new one, it listens on that. The sessions of connections over the old address end with those connections.
 
 Then pass `host` to `session_start` on the local server: a hostname or IP address with an optional `:port`, for example `{"host": "sentry"}` or `{"host": "192.168.1.20:47913"}`. The local server connects to that listener (one connection per host, reused by later starts), and the listener starts the desktop as its own child process exactly as a local `session_start` does. The returned `session_id` is the listener's; every later call with it is routed over the socket and its result returned unchanged. `session_list` gives each session a `host`: this machine's hostname for local sessions, the `name:port` passed to `session_start` for remote ones.
 
-**Choosing the machine.** Without `host` a session runs on this machine, unless the server has a list of machines. `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/session-hosts.json` names them and the command that knows how much room they have ([#1075](https://github.com/nm-z/kwin-mcp/issues/1075)):
-
-```json
-{"place": ["rank-machines"],
- "hosts": {"desk": "local", "rack": "rack.lan", "attic": "192.168.1.20:47913"}}
-```
-
-`hosts` maps the command's name of each machine to `local`, this machine, or to the `host` of its listener. kwin-mcp has no ranking of its own. It runs two calls of the command:
-
-- `COMMAND --json --take --among NAME,NAME` takes a place on the best of these machines and prints one JSON object: `machines`, best first, each with `name`, `room`, `available_mib`, `idle_cpu_percent`, `free_disk_mib`, `pending` (starts that do not run yet) and `reason`; `host`, the chosen name; and `place`, an ID. Exit status 3 means no machine has room and no place was taken. An answer that takes longer than 10 seconds counts as a failure.
-- `COMMAND --free ID` gives the place back, once the session runs or its start failed.
-
-Then `session_start` behaves as follows:
-
-- Without `host` it starts on the chosen machine. When that machine's listener does not answer, the next one is taken.
-- `host: "local"` keeps the session on this machine, and a hostname names the machine. Both start even when the machine has no room.
-- A session with `host_secrets`, `host_write_paths`, `writable_paths` or `security_keys` stays on this machine, since it asks for something only this machine has, and so does the session `launch_app` starts by itself. The server cannot see that a later command needs a file or a login of this machine: pass `host: "local"` for that.
-- When no machine has room, or this one has none for a session that must stay, it is refused with the reason `no_machine_has_room` and the numbers of each machine.
-- When the list or the command fails, the session runs on this machine and the result says why.
-
-The result's `placement` names the `host` by the command's name, says `why`, and has the numbers behind the choice; `passed_over` lists the machines whose listener did not answer.
+Without `host`, or with `host: "local"`, the session runs on this machine.
 
 **Shared secret.** Both sides read `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/remote-secret`: one line of printable ASCII, in a regular file owned by the user with mode 0600. Copy the same file to every machine. The listener refuses to start when the file is missing, empty, or readable by group or others; it accepts only peers whose WebSocket handshake presents the secret (`Authorization: Bearer`, compared in constant time) and answers others with 401. The secret is never logged. The connection is plain `ws://`, so the secret and all session traffic cross the network unencrypted: bind a LAN address and do not expose the port beyond a trusted network.
 

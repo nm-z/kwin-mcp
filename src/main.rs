@@ -7273,7 +7273,7 @@ struct DisplayConfig {
     keep_sessions: Option<Duration>,
     /// Serve other machines' kwin-mcp servers over WebSocket at this address
     /// instead of an MCP client on stdio.
-    listen: Option<std::net::SocketAddr>,
+    listen: Option<remote::Listen>,
     /// Speed in Mb/s of the link to remote viewers, in place of the speed the
     /// routing interface reports; a listener passes it to its frame senders.
     link_mbps: Option<u64>,
@@ -24932,7 +24932,8 @@ Options:\n\
   --listen ADDRESS[:PORT]  Serve other machines' kwin-mcp servers over WebSocket instead of\n\
                          stdio (default port: {}); peers must present the shared secret in\n\
                          ~/.config/kwin-mcp/remote-secret (mode 0600). A peer's sessions\n\
-                         stop when its connection drops\n\
+                         stop when its connection drops. A network such as 192.168.1.0/24\n\
+                         in place of ADDRESS means the address this machine has in it\n\
   --link-mbps N          With --listen: speed in Mb/s of the link to remote viewers, in\n\
                          place of the routing interface's own (loopback: unlimited). Frames\n\
                          are paced to 90% of it, which the viewers on one interface\n\
@@ -24989,9 +24990,9 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> Result<Display
                 cfg.keep_sessions = Some(parse_minutes_arg(&mut args, "--keep-sessions")?)
             }
             "--listen" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--listen requires ADDRESS[:PORT]".to_owned())?;
+                let value = args.next().ok_or_else(|| {
+                    "--listen requires ADDRESS[:PORT] or NETWORK/PREFIX[:PORT]".to_owned()
+                })?;
                 cfg.listen = Some(remote::parse_listen(&value)?);
             }
             "--link-mbps" => {
@@ -30365,11 +30366,39 @@ async fn serve_listener_peer(
     router.shutdown().await;
 }
 
+/// How often a listener on a network looks whether its address is still there.
+const LISTEN_ADDRESS_CHECK: Duration = Duration::from_secs(5);
+
+/// Binds the first address `listen` has now, if it has one.
+async fn bind_listener(
+    listen: &remote::Listen,
+) -> std::io::Result<Option<tokio::net::TcpListener>> {
+    let Some(address) = listen.addresses().first().copied() else {
+        return Ok(None);
+    };
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    eprintln!(
+        "listen: accepting kwin-mcp peers on ws://{}",
+        listener.local_addr()?
+    );
+    Ok(Some(listener))
+}
+
+/// The next peer; without a listener nobody comes.
+async fn accept_peer(
+    listener: Option<&tokio::net::TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// `--listen`: serve other machines' kwin-mcp servers over WebSocket. Every
 /// session belongs to the connection that started it; none outlives it.
 async fn run_listener(
     display: DisplayConfig,
-    address: std::net::SocketAddr,
+    listen: remote::Listen,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Without the secret every peer would be refused, so do not listen at all.
     let secret = Arc::new(
@@ -30383,11 +30412,10 @@ async fn run_listener(
         .set(process_requests)
         .map_err(|_| "session process owner already exists")?;
     sweep_at_startup(display);
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    eprintln!(
-        "listen: accepting kwin-mcp peers on ws://{}",
-        listener.local_addr()?
-    );
+    let mut listener = bind_listener(&listen).await?;
+    if listener.is_none() {
+        eprintln!("listen: this machine has no address in {listen} yet; waiting for one");
+    }
     let routers = SessionRouter::new(display);
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut peers = tokio::task::JoinSet::new();
@@ -30395,9 +30423,25 @@ async fn run_listener(
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut look = tokio::time::interval(LISTEN_ADDRESS_CHECK);
     let cause = loop {
         tokio::select! {
-            accepted = listener.accept() => match accepted {
+            _ = look.tick(), if matches!(listen, remote::Listen::Network { .. }) => {
+                let held = listener
+                    .as_ref()
+                    .and_then(|listener| listener.local_addr().ok())
+                    .is_some_and(|address| listen.addresses().contains(&address));
+                // The connections over an address that is gone end by their
+                // keepalive, and their sessions with them.
+                if !held {
+                    match bind_listener(&listen).await {
+                        Ok(Some(new)) => listener = Some(new),
+                        Ok(None) => {}
+                        Err(error) => eprintln!("listen: {listen}: {error}"),
+                    }
+                }
+            }
+            accepted = accept_peer(listener.as_ref()) => match accepted {
                 Ok((stream, peer)) => {
                     peers.spawn(serve_listener_peer(
                         routers.for_listener_peer(),
@@ -30442,8 +30486,8 @@ async fn run_listener(
 
 async fn run_server(restored: Option<ServerRestore>) -> Result<(), Box<dyn std::error::Error>> {
     let display = parse_cli_args()?;
-    if let Some(address) = display.listen {
-        return run_listener(display, address).await;
+    if let Some(listen) = display.listen {
+        return run_listener(display, listen).await;
     }
     let client = match restored.as_ref().and_then(|state| state.client_fd) {
         Some(descriptor) => adopt_descriptor(descriptor)?,
