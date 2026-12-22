@@ -301,6 +301,148 @@ fn chrome_fields_that_are_focused_and_editable_take_typing() {
     );
 }
 
+/// A page that puts each key it gets outside its input into its title.
+const KEYS_PAGE: &str = "<!doctype html><title>keys:</title>\
+    <input aria-label=\"name\" style=\"position:absolute;left:20px;top:20px;width:400px;height:60px\">\
+    <script>document.addEventListener('keydown',event=>{\
+    if(event.target===document.body)document.title+=event.key})</script>";
+/// The input of `KEYS_PAGE`, and a place beside it, in a window without a toolbar.
+const KEYS_INPUT: (i64, i64) = (220, 50);
+const KEYS_BESIDE: (i64, i64) = (600, 400);
+
+impl Desktop {
+    /// Launches `command`, a program that takes the CDP port and shows
+    /// `KEYS_PAGE`, and returns the class of its window.
+    fn show_keys_page(&mut self, command: &str) -> String {
+        let launched = self.tool(
+            "launch_app",
+            json!({"command":command, "window_timeout_seconds":60}),
+        );
+        assert_eq!(
+            launched["result"]["structuredContent"]["cdp"],
+            json!(true),
+            "{launched}"
+        );
+        let window = self.titled("keys:");
+        eprintln!("window: {window}");
+        window["resourceClass"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The window with exactly this title, once it is there.
+    fn titled(&mut self, title: &str) -> Value {
+        let mut listed = Value::Null;
+        for _ in 0..50 {
+            listed = self.tool("window_list", json!({}));
+            let window = listed["result"]["structuredContent"]["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|window| window["title"] == title);
+            if let Some(window) = window {
+                return window.clone();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("no window is titled {title:?}: {listed}");
+    }
+}
+
+/// An `--app` window's class is made from its address, so `keyboard_type` took
+/// it for any application and typed without a field in focus (#1088).
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn an_app_window_takes_typing_like_a_browser_window() {
+    let mut desktop = Desktop::start("typing-app-window-e2e");
+    let workdir = desktop.workdir.clone();
+    std::fs::write(format!("{workdir}/keys.html"), KEYS_PAGE).expect("write page");
+    let class = desktop.show_keys_page(&format!(
+        "google-chrome-stable --user-data-dir=/tmp/profile --app=file://{workdir}/keys.html"
+    ));
+    assert!(class.starts_with("chrome-"), "{class}");
+
+    desktop.click(KEYS_BESIDE.0, KEYS_BESIDE.1);
+    let nowhere = desktop.type_text("abc");
+    desktop.titled("keys:");
+    desktop.click(KEYS_INPUT.0, KEYS_INPUT.1);
+    let field = desktop.type_text("abc");
+    desktop.evidence("app-window-input");
+
+    assert_eq!(
+        nowhere["error"]["data"]["reason"], "text_target_unavailable",
+        "{nowhere}"
+    );
+    assert_eq!(status(&field), "verified", "{field}");
+    assert_eq!(
+        field["result"]["structuredContent"]["value_after"], "abc",
+        "{field}"
+    );
+}
+
+/// `launch_app` gives an Electron program the port as well. Its page is the
+/// program itself: the page tools leave it alone, also when it reports the user
+/// agent of Chrome, and it takes keys like any application (#1089).
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Electron, and input devices"]
+fn an_electron_app_with_the_port_is_no_browser() {
+    let on_path = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join("electron").is_file())
+    });
+    if !on_path {
+        eprintln!("skipped: no electron on PATH");
+        return;
+    }
+    let mut desktop = Desktop::start("electron-port-e2e");
+    let workdir = desktop.workdir.clone();
+    let app = PathBuf::from(&workdir).join("app");
+    std::fs::create_dir_all(&app).expect("create the app");
+    for (name, content) in [
+        (
+            "package.json",
+            r#"{"name":"keys-fixture","main":"main.js"}"#,
+        ),
+        (
+            "main.js",
+            "const {app, BrowserWindow} = require('electron');\n\
+             app.userAgentFallback = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';\n\
+             app.whenReady().then(() => new BrowserWindow({width: 900, height: 600}).loadFile('index.html'));\n",
+        ),
+        ("index.html", KEYS_PAGE),
+    ] {
+        std::fs::write(app.join(name), content).expect("write the app");
+    }
+    std::fs::write(format!("{workdir}/other.html"), "<title>other</title>").expect("write page");
+    desktop.show_keys_page(&format!(
+        "electron --user-data-dir=/tmp/profile {}",
+        app.display()
+    ));
+
+    for (tool, arguments) in [
+        ("browser_eval", json!({"expression":"document.title"})),
+        ("browser_read", json!({})),
+        (
+            "browser_navigate",
+            json!({"url":format!("file://{workdir}/other.html")}),
+        ),
+    ] {
+        let refused = desktop.tool(tool, arguments);
+        assert_eq!(
+            refused["error"]["data"]["reason"], "not_a_browser",
+            "{tool}: {refused}"
+        );
+    }
+
+    // In a browser window this is refused, as no field has the focus, and the
+    // first key ends it, as the title changes.
+    desktop.click(KEYS_BESIDE.0, KEYS_BESIDE.1);
+    let typed = desktop.type_text("abc");
+    desktop.evidence("electron-app");
+    assert!(typed["error"].is_null(), "{typed}");
+    desktop.titled("keys:abc");
+}
+
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, Konsole, and input devices"]
 fn konsole_paste_waits_for_the_window_and_names_its_confirmation_dialog() {
