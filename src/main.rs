@@ -22491,9 +22491,20 @@ impl KwinMcp {
                 requested,
             ));
             }
-            check_typing_window(&typing_window)
-                .await
-                .map_err(|error| refuse(error.reason(), error.to_string()))?;
+            check_typing_window(&typing_window).await.map_err(|error| {
+                if attempts == 1 {
+                    return refuse(error.reason(), error.to_string());
+                }
+                navigation_error(
+                    error.reason(),
+                    format!(
+                        "{error}, before {shown_target} was entered a second time. Some of it may be in the address bar. Return was not pressed, and the tab keeps its page."
+                    ),
+                    false,
+                    false,
+                    requested.clone(),
+                )
+            })?;
             navigation_key(&sess.eis, "ctrl+a", pace).await?;
             let entered = if typed {
                 type_with_profile(&sess.eis, &target, &keys, pace, None, &typing_window)
