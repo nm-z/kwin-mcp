@@ -59,7 +59,10 @@ and three kinds of second launch that all reach the one running browser),
 `--profile-directory`, the profile picker, the host shape the issue came from
 (`CHROME_CONFIG_HOME` already set and a launcher flags file that names the data
 directory), `cdp: false`, and a stand-in for a Chrome that resolves the linked
-default, which the session answers by unlinking it. Two cases open a page as an
+default, which the session answers by unlinking it. Two cases navigate a Chrome
+without a port through accessibility (#1109): one whose session has 15 % of a
+processor, set as `CPUQuota` on its scope, has to land; one that is stopped with
+SIGSTOP is given up after 10 s, and at once when it is killed. Two cases open a page as an
 `--app` window (#1069): one reads and navigates it through CDP, also after the
 time in which an old Chrome opens its update notice (#1079); the other opens
 the same page as an `--app` window of a second browser that has no port, and
@@ -172,17 +175,20 @@ the session's files; run it by name. `startup_handshake_e2e.rs` needs no
 desktop: it seeds an orphaned workdir with 150,000 files and checks that
 `initialize` is answered before the startup sweep has removed them.
 
-## Startup stderr without autoclean (#852)
+## Startup with a stand-in bwrap (#852, #1102)
 
 ```bash
 cargo test --test startup_uid_map_e2e -- --ignored --test-threads=1 --nocapture
 ```
 
 These production-stdio cases run the real server and pasta with a stand-in
-`bwrap` that prints the refusal the real one prints where nested user
-namespaces are forbidden (`NoNewPrivs` alone no longer causes one). They
-require uinput access and the host's systemd user D-Bus. Both leave `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` unset to
-exercise the validated host fallback from the issue.
+`bwrap`. They require uinput access and the host's systemd user D-Bus. In two of
+them it prints the refusal the real one prints where nested user namespaces are
+forbidden (`NoNewPrivs` alone no longer causes one), with `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` unset to exercise the validated host fallback from
+#852. In the other two it removes a folder with host sockets or with a live
+database, as another program may while a desktop starts, and then runs the real
+bwrap: the desktop starts without the folder. Those two need KWin.
 
 The default mode must return the actual UID-map refusal, structured stderr and
 namespace guidance while retaining its workdir. The `--autoclean` mode must
