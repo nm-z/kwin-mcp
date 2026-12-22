@@ -5252,11 +5252,11 @@ fn session_kwallet_is_session_local_and_never_opens_host_handles() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600,"host_secrets":true}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     assert_eq!(
         started["result"]["structuredContent"]["wallet"]["mode"],
-        json!("session-local copy"),
+        json!("browser keys only"),
         "{started}"
     );
     let workdir = workdir(&started);
