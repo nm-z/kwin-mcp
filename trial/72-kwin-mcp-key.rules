@@ -3,13 +3,17 @@
 #
 # Install, as root:
 #	sed 's/@USER@/NAME/' 72-kwin-mcp-key.rules > /etc/udev/rules.d/72-kwin-mcp-key.rules
+#	echo uhid > /etc/modules-load.d/kwin-mcp-key.conf
 #	udevadm control --reload && modprobe uhid && udevadm trigger --settle /dev/uhid
 # Back, as root:
-#	rm /etc/udev/rules.d/72-kwin-mcp-key.rules
-#	udevadm control --reload && udevadm trigger --settle /dev/uhid
+#	rm /etc/udev/rules.d/72-kwin-mcp-key.rules /etc/modules-load.d/kwin-mcp-key.conf
+#	udevadm control --reload && setfacl --remove-all /dev/uhid
+# Without its last command the user keeps /dev/uhid until the next start: udev leaves
+# the rights of a node alone when no rule names them.
 #
-# With /dev/uhid a program can make any input device, as with /dev/uinput.
-KERNEL=="uhid", SUBSYSTEM=="misc", OWNER="@USER@", GROUP="root", MODE="0600", OPTIONS+="static_node=uhid"
+# With /dev/uhid a program can make any input device, as with /dev/uinput. An entry in the
+# ACL and not OWNER, because systemd drops nodes that belong to an account of a person.
+KERNEL=="uhid", SUBSYSTEM=="misc", OWNER="root", GROUP="root", MODE="0600", RUN+="/usr/bin/setfacl --modify user:@USER@:rw $devnode"
 # The node of such a key is for that user alone, not for whoever sits at the screen:
 # the number of this file is after 70-uaccess and before 73-seat-late.
-SUBSYSTEM=="hidraw", KERNELS=="0003:1209:000F.*", OWNER="@USER@", GROUP="root", MODE="0600", TAG-="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="0003:1209:000F.*", OWNER="root", GROUP="root", MODE="0600", TAG-="uaccess", RUN+="/usr/bin/setfacl --modify user:@USER@:rw $devnode"

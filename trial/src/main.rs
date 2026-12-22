@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 const EVIDENCE: &str = "/var/case/evidence";
 const RULES: &str = "/etc/udev/rules.d/72-kwin-mcp-key.rules";
+const MODULE: &str = "/etc/modules-load.d/kwin-mcp-key.conf";
 const CREDENTIAL: [u8; 32] = [0x5a; 32];
 const DESCRIPTOR: [u8; 34] = [
     0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x20, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
@@ -392,6 +393,7 @@ fn run_key(mut device: Device, shared: &Mutex<Shared>) {
                     End::HidError(code) => device.send(done.channel, 0x3f, &[code]),
                     End::Removed => {
                         device.destroy();
+                        say(&shell("sleep 0.3; ls -l /dev/hidraw*"));
                         back = Some(Instant::now() + Duration::from_secs(3));
                     }
                 }
@@ -605,6 +607,8 @@ fn browser(name: &str, address: &str) -> std::io::Result<Child> {
         chrome.arg(format!("--user-data-dir={profile}"));
         chrome
     } else {
+        // A browser that was killed asks about its last pages at the next start.
+        let _ = std::fs::remove_dir_all(&profile);
         std::fs::create_dir_all(&profile)?;
         std::fs::write(
             format!("{profile}/user.js"),
@@ -656,7 +660,14 @@ fn run_browser(name: &str, port: u16, shared: &Mutex<Shared>) -> usize {
             failed += 1;
         }
         match result {
-            Some(result) => say(&format!("RESULT\t{name}\t{}\t{result}", case.name)),
+            Some(result) => {
+                say(&format!("RESULT\t{name}\t{}\t{result}", case.name));
+                // Without a click Firefox takes one request from a page, and refuses the
+                // next at once. Each start gives it one.
+                if name == "firefox" {
+                    stop(child.take(), name);
+                }
+            }
             None => {
                 picture(&format!("{name}-{number}-end"));
                 say(&format!("RESULT\t{name}\t{}\tno answer in 50 s", case.name));
@@ -683,7 +694,7 @@ fn main() {
     say("== the rule");
     say(&format!("before: {}open: {}", shell("ls -l /dev/uhid"), try_open("/dev/uhid")));
     say(&shell(&format!(
-        "sed 's/@USER@/tester/' /build/source/72-kwin-mcp-key.rules | sudo tee {RULES} > /dev/null; sudo udevadm verify {RULES}; sudo udevadm control --reload && sudo modprobe uhid && sudo udevadm trigger --settle /dev/uhid; ls -l /dev/uhid"
+        "sed 's/@USER@/tester/' /build/source/72-kwin-mcp-key.rules | sudo tee {RULES} > /dev/null; echo uhid | sudo tee {MODULE} > /dev/null; sudo udevadm verify {RULES}; sudo udevadm control --reload && sudo modprobe uhid && sudo udevadm trigger --settle /dev/uhid; ls -l /dev/uhid; getfacl -p /dev/uhid"
     )));
     let mut device = Device::open().unwrap_or_else(|error| panic!("open /dev/uhid: {error}"));
     device.create();
@@ -712,7 +723,7 @@ fn main() {
     let failed = run_browser(name, port, &shared);
 
     say("== the way back");
-    say(&shell(&format!("sudo rm {RULES}; sudo udevadm control --reload && sudo udevadm trigger --settle /dev/uhid; ls -l /dev/uhid")));
+    say(&shell(&format!("sudo rm {RULES} {MODULE}; sudo udevadm control --reload && sudo setfacl --remove-all /dev/uhid; ls -l /dev/uhid; getfacl -p /dev/uhid")));
     say(&format!("open: {}", try_open("/dev/uhid")));
     say(&format!("{failed} sign-ins failed"));
     println!("finished in 0.0s");
