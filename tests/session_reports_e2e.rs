@@ -812,7 +812,7 @@ fn ui_name_whitespace() {
     let tree = wait_until(30, "the accessible Sign in button", || {
         let response = server.call(
             "accessibility_tree",
-            json!({"show_elements":true, "max_depth":8, "timeout_seconds":10}),
+            json!({"show_elements":true, "timeout_seconds":10}),
         );
         let text = response["result"]["content"]
             .as_array()?
