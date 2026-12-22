@@ -8,7 +8,7 @@ MCP server for KWin Wayland GUI automation. Single-binary Rust using `rmcp` + `r
 |---|---|
 | `session_start` | Start an isolated KDE Wayland session without opening a host viewer. Must be called first. Returns `host_shared_dir`, the one `/tmp` directory shared with the host. |
 | `session_stop` | Tear down the session and all container processes. |
-| `viewer_open` | Open the live host viewer for the current session (reports ready, starting, or unavailable with the reason). |
+| `viewer_open` | Open the live host viewer for the current session, after a screenshot the agent has looked at (reports ready, starting, not_opened, or unavailable with the reason). |
 | `viewer_close` | Close the host viewer without stopping the isolated session. |
 | `screenshot` | Capture the active window as PNG. |
 | `window_list` | List all isolated-session windows, including hidden prompts and modal relationships. `showing_desktop: true` (with `hidden: true` on each window) means KDE show desktop (`super+d`) hides them without minimizing them; `screenshot` and `keyboard_type` warn about the same state. |
@@ -16,7 +16,7 @@ MCP server for KWin Wayland GUI automation. Single-binary Rust using `rmcp` + `r
 | `accessibility_tree` | Traverse the AT-SPI2 accessibility tree with configurable depth/filters, subtree continuation, and a bounded per-call time budget (5 seconds by default, up to 30 seconds). `show_links: true` adds each link's absolute target to its row; a level too large for one reply is returned a page of rows at a time (`offset`). |
 | `find_ui_elements` | Search UI elements by name/role with bounding boxes. A link carries its absolute target as `href`. |
 | `browser_read` | Read the page in the active tab of the focused Chromium-family window through CDP: its text, its outer HTML, or its links with their absolute targets, optionally scoped by a CSS selector, at most 30,000 characters per call with `next_offset` to continue. Never returns cookies, storage or the values of fields. |
-| `browser_eval` | Run JavaScript in the page of the active tab of the focused Chromium-family window through CDP and return its value: a string as it is, anything else as JSON, paged like `browser_read`. It runs in an isolated world that sees the page's DOM but not its scripts' variables, and that the page's scripts do not see; there `document.cookie` reads empty, Web Storage, IndexedDB and Cache Storage are absent, and password fields read empty. For compact rows from a long listing page (#959). An `--app` window, whose class comes from its address, counts as a browser window when its process is the browser the CDP connection reaches; `browser_read` and `browser_navigate` do the same (#1069). |
+| `browser_eval` | Run JavaScript in the page of the active tab of the focused Chromium-family window through CDP and return its value: a string as it is, anything else as JSON, paged like `browser_read`. It runs in an isolated world that sees the page's DOM but not its scripts' variables, and that the page's scripts do not see; there `document.cookie` reads empty, Web Storage, IndexedDB and Cache Storage are absent, and password fields read empty. For compact rows from a long listing page (#959). An `--app` window, whose class comes from its address, counts as a browser window when its process is the browser the CDP connection reaches; `browser_read` and `browser_navigate` do the same (#1069), and `keyboard_type` asks there for a focused field, as in any browser window (#1088). An Electron app is no browser, also with the CDP port: its page is the program itself (#1089). |
 | `mouse_click` | Click at window-relative coordinates. |
 | `browser_navigate` | Open a URL in the active tab of the focused Chromium-family window and verify where the tab landed. With CDP the tab is navigated directly. Without it, or with `method: address_bar`, the address bar is focused through accessibility, the URL is typed (pasted when longer than 128 characters, restoring the session clipboard), and Return is pressed only once the bar holds exactly the URL. Returns `title`, `url` and `method`, with `redirected: true` after a redirect. A download, Chrome's error page, a tab that kept its page, a tab switch or a search is an error with a `reason`. A URL without a scheme is opened as `http://`. Up to 2097152 characters with CDP, 512000 without. A bot-protected shop answered navigations through CDP with its error page and the same addresses typed with the page, although Chrome sends the same request headers either way (#958): `method: address_bar` types the address as a person does also when CDP is there. |
 | `mouse_click_element` | Find an element by name/role at click time (as `find_ui_elements`) and click the center of its bounds; `index` picks among several. For pages whose layout shifts between steps. Activates another window of the session when the match is only there; a refusal says why and the next step. |
@@ -183,7 +183,7 @@ KWin's own menus have no accessibility tree, but each menu and submenu is a `pop
 
 A successful `org.kde.kwin.Script.run` response does not verify the resulting window geometry. Check `window_list` or screenshot metadata before reporting a resize as successful.
 
-`session_start` leaves the host viewer closed. Work without a viewer unless the user must act on the session (for example, Duo, OTP, CAPTCHA, or approval) or asks to watch. Before asking for information, put the relevant form or empty entry on screen, then call `viewer_open` with a short `reason` explaining what the user should do. Never assume the viewer is already open. You can keep your turn open and poll screenshots for completion instead of requiring a chat confirmation. Continue when the screen shows that the step is complete. Viewer input is forwarded immediately. If it arrives during an agent mouse or keyboard operation, the remaining agent operation is cancelled and reports `retry_safe: false` because partial input may already have arrived; inspect the target before retrying. Agent mouse and keyboard calls return a retry-safe error for one second after the latest viewer input; retry after one second without viewer input. The viewer may remain open while agent input resumes, and the user can close it directly. Use `viewer_close` when the user asks. If a Duo push expires, tell the user in one line and leave the page on the resend option so they can retry; continue when the page advances. `session_start` reports the viewer as `closed`; `viewer_open` reports `ready` after the host renderer successfully submits the first PipeWire frame for presentation, or `unavailable` with a reason (for example, no active host Wayland session when serving over SSH). This reports renderer submission, not compositor acknowledgement. The old `--no-viewer` argument remains accepted for existing server commands.
+`session_start` leaves the host viewer closed. Work without a viewer unless the user must act on the session (for example, Duo, OTP, CAPTCHA, or approval) or asks to watch. Before asking for information, put the relevant form or empty entry on screen, take a screenshot and look at it, then call `viewer_open` with a short `reason` explaining what the user should do. A new viewer opens only when the last call to the session was a successful `screenshot` whose result was sent at least one second before `viewer_open` arrived; a call sent together with the screenshot was written before its image could be read. Otherwise the result is `not_opened` with `retry_safe: true` and the reason, and no window opens. A refused call does not count as the last one, so it can be repeated after looking at the image. A viewer that is already open stays open. Never assume the viewer is already open. You can keep your turn open and poll screenshots for completion instead of requiring a chat confirmation. Continue when the screen shows that the step is complete. Viewer input is forwarded immediately. If it arrives during an agent mouse or keyboard operation, the remaining agent operation is cancelled and reports `retry_safe: false` because partial input may already have arrived; inspect the target before retrying. Agent mouse and keyboard calls return a retry-safe error for one second after the latest viewer input; retry after one second without viewer input. The viewer may remain open while agent input resumes, and the user can close it directly. Use `viewer_close` when the user asks. If a Duo push expires, tell the user in one line and leave the page on the resend option so they can retry; continue when the page advances. `session_start` reports the viewer as `closed`; `viewer_open` reports `ready` after the host renderer successfully submits the first PipeWire frame for presentation, or `unavailable` with a reason (for example, no active host Wayland session when serving over SSH). This reports renderer submission, not compositor acknowledgement. The old `--no-viewer` argument remains accepted for existing server commands.
 
 **Starting kwin-mcp from a sandboxed client.** A client that runs inside its own sandbox (for example a Codex worker under `bwrap`) starts the server with `NoNewPrivs=1`, as does anything that client starts in turn (a mux, its shims, a test runner). `session_start` works there: the server starts the session's namespaces in an order that needs no privilege from `exec` (see `src/netns_holder.rs`), inside the client's sandbox, with the same scope, limits and teardown. The session is built on what that sandbox sees, not on the host outside it. `session_start` still fails with `setting up uid map: Operation not permitted` or `cannot create the session's user and network namespaces` when the client's sandbox forbids nested user namespaces altogether (`bwrap --disable-userns`, a seccomp filter, `user.max_user_namespaces=0`); the error reports the settings it saw. Start the server outside such a sandbox: set the client's server command to `systemd-run --user --quiet --wait --pipe --collect /path/to/kwin-mcp --width 1920 --height 1080 …` (`--pipe` keeps the stdio transport; the unit runs from the user manager).
 
@@ -207,33 +207,15 @@ install -d -m 700 ~/.config/kwin-mcp
 kwin-mcp --listen 192.168.1.20 --autoclean --ttl 120
 ```
 
-To keep the listener running across reboots, install [`systemd/kwin-mcp-listen.service`](systemd/kwin-mcp-listen.service) as a user unit, put the address in `~/.config/kwin-mcp/listen.env` as `KWIN_MCP_LISTEN=192.168.1.20`, then run `systemctl --user enable --now kwin-mcp-listen` and, on a machine nobody logs in to, `loginctl enable-linger`. The unit holds no session alive: each session still ends with its owner's connection or its `--ttl`.
+To keep the listener running across reboots, install [`systemd/kwin-mcp-listen.service`](systemd/kwin-mcp-listen.service) as a user unit, put the address in `~/.config/kwin-mcp/listen.env` as `KWIN_MCP_LISTEN=192.168.1.20`, or the network as `KWIN_MCP_LISTEN=192.168.1.0/24` when a router gives the machine its address, then run `systemctl --user enable --now kwin-mcp-listen` and, on a machine nobody logs in to, `loginctl enable-linger`. The unit holds no session alive: each session still ends with its owner's connection or its `--ttl`.
 
-`--listen ADDRESS[:PORT]` takes the IP address to bind (default port 47913) and serves kwin-mcp peers instead of an MCP client on stdio; the other options (`--ttl`, `--autoclean`, `--width`/`--height`, memory limits) apply to the sessions it starts. Without `--width`/`--height` they are 1920x1080, as on a stdio server. `--keep-sessions` is rejected with it. `--link-mbps N` sets the link speed its viewer frames are budgeted against (see **Viewer** below).
+`--listen ADDRESS[:PORT]` takes the IP address to bind (default port 47913), or a network such as `192.168.1.0/24`, and serves kwin-mcp peers instead of an MCP client on stdio; the other options (`--ttl`, `--autoclean`, `--width`/`--height`, memory limits) apply to the sessions it starts. Without `--width`/`--height` they are 1920x1080, as on a stdio server. `--keep-sessions` is rejected with it. `--link-mbps N` sets the link speed its viewer frames are budgeted against (see **Viewer** below).
+
+With a network the listener binds the address this machine has in it and no other, so on another network the port stays closed ([#1078](https://github.com/nm-z/kwin-mcp/issues/1078)). While the machine has no address there, the listener waits. It looks every 5 seconds: when its address is gone and there is a new one, it listens on that. The sessions of connections over the old address end with those connections.
 
 Then pass `host` to `session_start` on the local server: a hostname or IP address with an optional `:port`, for example `{"host": "sentry"}` or `{"host": "192.168.1.20:47913"}`. The local server connects to that listener (one connection per host, reused by later starts), and the listener starts the desktop as its own child process exactly as a local `session_start` does. The returned `session_id` is the listener's; every later call with it is routed over the socket and its result returned unchanged. `session_list` gives each session a `host`: this machine's hostname for local sessions, the `name:port` passed to `session_start` for remote ones.
 
-**Choosing the machine.** Without `host` a session runs on this machine, unless the server has a list of machines. `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/session-hosts.json` names them and the command that knows how much room they have ([#1075](https://github.com/nm-z/kwin-mcp/issues/1075)):
-
-```json
-{"place": ["rank-machines"],
- "hosts": {"desk": "local", "rack": "rack.lan", "attic": "192.168.1.20:47913"}}
-```
-
-`hosts` maps the command's name of each machine to `local`, this machine, or to the `host` of its listener. kwin-mcp has no ranking of its own. It runs two calls of the command:
-
-- `COMMAND --json --take --among NAME,NAME` takes a place on the best of these machines and prints one JSON object: `machines`, best first, each with `name`, `room`, `available_mib`, `idle_cpu_percent`, `free_disk_mib`, `pending` (starts that do not run yet) and `reason`; `host`, the chosen name; and `place`, an ID. Exit status 3 means no machine has room and no place was taken. An answer that takes longer than 10 seconds counts as a failure.
-- `COMMAND --free ID` gives the place back, once the session runs or its start failed.
-
-Then `session_start` behaves as follows:
-
-- Without `host` it starts on the chosen machine. When that machine's listener does not answer, the next one is taken.
-- `host: "local"` keeps the session on this machine, and a hostname names the machine. Both start even when the machine has no room.
-- A session with `host_secrets`, `host_write_paths`, `writable_paths` or `security_keys` stays on this machine, since it asks for something only this machine has, and so does the session `launch_app` starts by itself. The server cannot see that a later command needs a file or a login of this machine: pass `host: "local"` for that.
-- When no machine has room, or this one has none for a session that must stay, it is refused with the reason `no_machine_has_room` and the numbers of each machine.
-- When the list or the command fails, the session runs on this machine and the result says why.
-
-The result's `placement` names the `host` by the command's name, says `why`, and has the numbers behind the choice; `passed_over` lists the machines whose listener did not answer.
+Without `host`, or with `host: "local"`, the session runs on this machine.
 
 **Shared secret.** Both sides read `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/remote-secret`: one line of printable ASCII, in a regular file owned by the user with mode 0600. Copy the same file to every machine. The listener refuses to start when the file is missing, empty, or readable by group or others; it accepts only peers whose WebSocket handshake presents the secret (`Authorization: Bearer`, compared in constant time) and answers others with 401. The secret is never logged. The connection is plain `ws://`, so the secret and all session traffic cross the network unencrypted: bind a LAN address and do not expose the port beyond a trusted network.
 
@@ -912,6 +894,13 @@ the session clipboard and PRIMARY selection, sends Shift+Insert, and waits for
 KWin to acknowledge the shortcut. Both selections retain the pasted text; the
 host clipboard remains separate.
 
+The call reads the field before and after the paste, and `delivery.status` is
+`verified` when the text is there. In a rich-text editor line breaks and
+spaces are not compared, because the page changes them. A box with more than 20,000
+elements is not read; the result says so at once. With `verify: false` the call
+returns once KWin has acknowledged the shortcut, for a caller that checks the
+field itself ([#1077](https://github.com/nm-z/kwin-mcp/issues/1077)).
+
 For a terminal command, paste without a trailing newline, inspect the terminal,
 and use `keyboard_key({"key":"Return"})` when you intend to execute it. Pasted
 newlines are clipboard content, but applications can interpret them as
@@ -1524,8 +1513,7 @@ host disk or change a user quota.
 `launch_app` without `session_id` on a server that has no session starts a
 default desktop first and launches in it. The result then carries `session_id`,
 `session_started: true`, a `session_note` and the new session's
-`host_shared_dir`, size and wallet state under `session`; `viewer: true` also
-opens the viewer once the launch has its window. The implicit start happens only
+`host_shared_dir`, size and wallet state under `session`. The implicit start happens only
 when the server uses no session at all: with a live session the call runs there
 as before, an unknown `session_id` is still an error, and a server whose only
 sessions are on another machine or attached answers `session_id_required` with
