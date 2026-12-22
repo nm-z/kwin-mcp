@@ -13,6 +13,8 @@ Environment=KWIN_MCP_E2E=1 KWIN_MCP_E2E_EVIDENCE=/var/case/evidence
 Environment=KWIN_MCP_E2E_SERVER=/build/target/debug/kwin-mcp KWIN_MCP_TEST_BINARY=/build/target/debug/kwin-mcp
 Environment=KWIN_MCP_TEST_DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/filtered-bus
 Environment=KWIN_MCP_E2E_EDGE=/opt/edge/opt/microsoft/msedge/microsoft-edge
+# For the case that compiles kwin-mcp. It waits 300 seconds for a release build.
+Environment=RUSTUP_HOME=/opt/rustup RUSTUP_TOOLCHAIN=nightly-2026-08-12 CARGO_HOME=/build/cargo CARGO_PROFILE_RELEASE_OPT_LEVEL=0
 StandardOutput=append:/var/case/log
 StandardError=append:/var/case/log
 ExecStart=/usr/bin/timeout --kill-after=10 ${LIMIT} ${PROGRAM} --nocapture $WORDS

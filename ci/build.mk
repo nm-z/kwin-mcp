@@ -21,6 +21,9 @@ programs:
 	jq -r 'select(.reason == "compiler-artifact" and .executable != null) | [.executable, (if .target.kind == ["test"] then "tests/" elif .profile.test then "unit/" else "target/debug/" end) + .target.name] | @tsv' /build/built.json \
 		| while read -r program name; do cp "$$program" "$(to)/$$name"; done
 	git archive HEAD | tar -x -C $(to)/source
+	mkdir -p $(to)/cargo/registry $(to)/cargo/git
+	cp -r $(CARGO_HOME)/registry/cache $(CARGO_HOME)/registry/index $(to)/cargo/registry/
+	cp -r $(CARGO_HOME)/git/db $(to)/cargo/git/
 	cd $(to) && for program in tests/* unit/*; do \
 		case $$program in unit/*) "./$$program" --list --format terse | grep ": test$$" > /dev/null || continue; echo "$$program"; words=--ignored;; *) words=--include-ignored;; esac; \
 		"./$$program" --list --format terse $$words | sed -n "s|^\(.*\): test$$|$${program#tests/}::\1|p"; \

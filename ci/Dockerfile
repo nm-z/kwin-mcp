@@ -17,14 +17,15 @@ RUN CARGO_HOME=/tmp/cargo rustup toolchain install nightly-2026-08-12 --profile 
 FROM archlinux/archlinux:base-20261122.0.629676 AS desktop
 RUN echo 'Server = https://archive.archlinux.org/repos/2026/11/22/$repo/os/$arch' > /etc/pacman.d/mirrorlist
 COPY guest/initramfs.conf /etc/mkinitcpio.conf.d/guest.conf
-# The first two lines are the machine and a session's own needs, the others are what
-# the cases start.
+# The first two lines are the machine and the needs of a session itself, the others are
+# what the cases start. One of them compiles kwin-mcp, with the toolchain of the builder.
 RUN for try in 1 2 3 4 5; do \
 		pacman -Syyuu --noconfirm --needed linux mkinitcpio dbus-broker-units sudo iproute2 \
 			kwin xorg-xwayland pipewire wireplumber xdg-dbus-proxy bubblewrap passt mesa vulkan-swrast at-spi2-core fuse3 libei \
 			konsole kdialog kate gwenview plasma-systemmonitor spectacle xterm electron wl-clipboard ttf-dejavu ttf-liberation \
 			gcc pkgconf gtk3 nss alsa-lib libcups xdg-utils xorg-server-xvfb gnome-keyring libsecret kwallet \
 			sqlite jq python ruby curl openssh sshfs squashfs-tools squashfuse avahi nss-mdns libfido2 \
+			git clang cmake rustup librsvg \
 		&& exit 0; done; exit 1
 RUN rm -rf /var/cache/pacman/pkg
 # Google keeps a version for some months only. When this one is gone, a newer one takes
@@ -39,6 +40,7 @@ ADD --checksum=sha256:2079cc1d492b6e83e04def4d9376e34fcb36a4e3bdc637c8c2ee6fa547
 # kdotool works only where this variable names the version of Plasma.
 RUN tar -xf /tmp/kdotool.tar.gz -C /usr/local/lib kdotool && rm /tmp/kdotool.tar.gz \
 	&& printf '#!/bin/sh\nKDE_SESSION_VERSION=6 exec /usr/local/lib/kdotool "$@"\n' > /usr/local/bin/kdotool && chmod 755 /usr/local/bin/kdotool
+COPY --from=builder /opt/rustup /opt/rustup
 COPY guest/fstab guest/locale.conf /etc/
 COPY guest/uinput.rules /etc/udev/rules.d/60-uinput.rules
 COPY guest/any.network /etc/systemd/network/
