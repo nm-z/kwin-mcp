@@ -37203,6 +37203,7 @@ mod session_reach_tests {
             &[],
             std::slice::from_ref(&shared),
             &[],
+            &[],
         )?;
         let desktop = runtime.join("desktop.sock");
         plan.graphical_socket_paths = vec![desktop.clone(), shared.join("app.sock")];
