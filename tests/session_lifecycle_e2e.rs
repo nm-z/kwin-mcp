@@ -461,6 +461,19 @@ fn initialize(client: &mut RpcClient) {
     client.notify("notifications/initialized", json!({}));
 }
 
+/// Takes a screenshot and waits as long as an agent needs to look at it:
+/// viewer_open opens a new viewer only then (#1063). The whole screen, since a
+/// session without a window has no other.
+fn look(client: &mut RpcClient, mut arguments: Value) {
+    arguments["full"] = json!(true);
+    let shot = call_tool(client, LOOK_REQUEST, "screenshot", arguments);
+    assert!(shot["error"].is_null(), "{shot}");
+    thread::sleep(Duration::from_millis(1200));
+}
+
+/// Apart from the request numbers the tests count themselves.
+const LOOK_REQUEST: u64 = 1_063_000;
+
 fn call_tool(client: &mut RpcClient, id: u64, name: &str, arguments: Value) -> Value {
     let selected = arguments["session_id"].as_str().map(str::to_owned);
     client.send(
@@ -2095,6 +2108,7 @@ fn viewer_input_only_pauses_agent_input_for_the_recent_quiet_period() {
         .as_str()
         .expect("session id");
     let session_dir = workdir(&started);
+    look(&mut client, json!({"session_id":session_id}));
     let opened = call_tool(
         &mut client,
         3,
@@ -2914,6 +2928,7 @@ fn viewer_opens_on_demand_and_closes_without_stopping_session() {
         !captured["result"]["isError"].as_bool().unwrap_or(false),
         "session screenshot before viewer_open failed: {captured}"
     );
+    thread::sleep(Duration::from_millis(1200));
     let opened = call_tool(&mut client, 5, "viewer_open", json!({}));
     let viewer = &opened["result"]["structuredContent"]["viewer"];
     let log_path = opened["result"]["structuredContent"]["viewer"]["log"]
@@ -2985,6 +3000,7 @@ fn viewer_opens_on_demand_and_closes_without_stopping_session() {
         "host window close left the viewer window visible"
     );
 
+    look(&mut client, json!({}));
     let reopened = call_tool(&mut client, 7, "viewer_open", json!({}));
     assert_eq!(
         reopened["result"]["structuredContent"]["status"],
@@ -3060,6 +3076,7 @@ fn viewer_opens_on_demand_and_closes_without_stopping_session() {
     let content = &started["result"]["structuredContent"];
     assert_eq!(content["status"], json!("started"), "{started}");
     assert_eq!(content["viewer"]["state"], json!("closed"), "{started}");
+    look(&mut client, json!({}));
     let opened = call_tool(&mut client, 3, "viewer_open", json!({}));
     let content = &opened["result"]["structuredContent"];
     assert_eq!(content["status"], json!("unavailable"), "{opened}");
@@ -7075,6 +7092,7 @@ fn live_session_tools_are_forwarded_to_the_owner_process() {
             .is_some_and(|windows| windows.iter().any(|window| window["id"] == window_id)),
         "{windows}"
     );
+    look(&mut caller, json!({"session_id":session_id}));
     let opened = call_tool(
         &mut caller,
         4,
@@ -9849,6 +9867,7 @@ fn viewer_displays_current_pixels_after_a_second_fresh_session() {
             thread::sleep(FRAME_POLL_INTERVAL);
         }
 
+        thread::sleep(Duration::from_millis(1200));
         let open_request = request;
         request += 1;
         client.send(
@@ -10032,6 +10051,7 @@ fn viewer_titles_identify_sessions_and_update_reasons_in_private_desktop() {
         );
     }
     let reason = "tick \"I am human\", then Continue shopping";
+    look(&mut client, json!({"session_id":a_id}));
     let first = call_tool(
         &mut client,
         6,
@@ -10042,6 +10062,7 @@ fn viewer_titles_identify_sessions_and_update_reasons_in_private_desktop() {
         first["result"]["structuredContent"]["viewer"]["state"], "unavailable",
         "{first}"
     );
+    look(&mut client, json!({"session_id":b_id}));
     let second = call_tool(&mut client, 7, "viewer_open", json!({"session_id":b_id}));
     assert_ne!(
         second["result"]["structuredContent"]["viewer"]["state"], "unavailable",
@@ -10227,6 +10248,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+    look(&mut client, json!({"session_id":session}));
     let policy = child_named_process(client.child.id(), "wireplumber");
     let resume = ResumeProcess(nix::unistd::Pid::from_raw(policy));
     nix::sys::signal::kill(resume.0, nix::sys::signal::Signal::SIGSTOP)
@@ -10333,6 +10355,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
             .contains(stage)
     );
     drop(resume);
+    look(&mut client, json!({"session_id":session}));
     let ready = call_tool(
         &mut client,
         5,
@@ -10520,6 +10543,7 @@ fn clipboard_tools_separate_desktops_and_keep_generated_values_out_of_responses(
         "launch_app",
         json!({"session_id":id,"command":format!("kdialog --title 'Viewer clipboard' --inputbox 'Paste through viewer' > {}/viewer.txt",dir.display())}),
     );
+    look(&mut client, json!({"session_id":id}));
     let viewer = run(
         &mut client,
         "viewer_open",
@@ -11038,6 +11062,7 @@ fn viewer_reuses_and_reopens_after_presenting_a_frame() {
             thread::sleep(POLL_INTERVAL);
         }
 
+        thread::sleep(Duration::from_millis(1200));
         let opened = tool(
             &mut client,
             &mut request,
