@@ -7,6 +7,7 @@
 //! ends at a NUL; the title of a PDF can hold both.
 //!   a_pdf_is_read_whatever_invisible_characters_its_title_has
 //!   an_x11_window_shows_its_pdf_whatever_invisible_characters_its_title_has
+//!   a_pdf_is_read_whatever_the_length_of_its_title (#1072)
 //!   the_showing_tab_is_read_beside_a_tab_with_the_same_caption
 //!   two_windows_with_one_caption_stay_ambiguous
 //!   the_address_bar_is_found_under_a_title_that_starts_with_a_byte_order_mark
@@ -317,6 +318,7 @@ fn a_pdf_is_read_whatever_invisible_characters_its_title_has() {
     }
     desk.reads_pdf("Alpha\nlines", "Alphalines - Google Chrome");
     desk.reads_pdf("Alpha nul\0", "Alpha nul");
+    desk.reads_pdf("\u{feff}", "- Google Chrome");
 }
 
 #[test]
@@ -334,6 +336,21 @@ fn an_x11_window_shows_its_pdf_whatever_invisible_characters_its_title_has() {
             &format!("{TITLE} {n} - Google Chrome"),
         );
     }
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome, and input devices"]
+fn a_pdf_is_read_whatever_the_length_of_its_title() {
+    // #1072: Chrome cuts the title of a Wayland window, its own suffix included.
+    let mut desk = Desk::start("long", "");
+    desk.reads_pdf(&"x".repeat(5000), &"x".repeat(4000));
+    let title = "y".repeat(3998);
+    desk.reads_pdf(&title, &format!("{title} -"));
+    // Three bytes a character: the cut is inside the 1334th.
+    desk.reads_pdf(
+        &"\u{6f22}".repeat(1500),
+        &format!("{}\u{fffd}", "\u{6f22}".repeat(1333)),
+    );
 }
 
 #[test]

@@ -19,6 +19,10 @@ pub const TYPED_MAX_CHARS: usize = 128;
 /// so a caller can open it again.
 const SHOWN_URL_CHARS: usize = 2000;
 
+/// Chrome cuts the UTF-8 text of a Wayland window's title, the browser's own
+/// segments included, to this many bytes (#1072).
+const WINDOW_TITLE_BYTES: usize = 4000;
+
 /// Chromium's Views class of the address bar; its accessible name is translated.
 pub const ADDRESS_BAR_CLASS: &str = "OmniboxViewViews";
 /// The address of the page Chrome shows when an address did not load.
@@ -189,21 +193,29 @@ pub fn shown_url(url: &str) -> String {
 /// Whether a KWin caption is that of a window whose active tab has `title`:
 /// the title alone, or followed by the browser's own segments. Both compare as
 /// `caption_text`, so tabs whose titles differ in invisible characters alone
-/// share a caption.
+/// share a caption, as do tabs whose titles differ after `WINDOW_TITLE_BYTES`.
 pub fn caption_names_tab(caption: &str, title: &str) -> bool {
-    // Chrome joins the lines of a title in its window's, which ends at a NUL.
-    // The title of a PDF can hold both (#1068).
-    let title = title
-        .split('\0')
-        .next()
-        .unwrap_or_default()
-        .replace('\n', "");
-    let caption = crate::input_bridge::caption_text(caption);
-    let title = crate::input_bridge::caption_text(&title);
-    !title.is_empty()
-        && caption
-            .strip_prefix(&title)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" - "))
+    use crate::input_bridge::{caption_text, uncut_caption};
+    if title.is_empty() {
+        return false;
+    }
+    // The window's title as Chrome makes it: the lines of the tab's joined, and
+    // the browser's segments behind it. It ends at a NUL. The title of a PDF can
+    // hold both (#1068).
+    let lines = title.replace('\n', "");
+    let (title, window) = match lines.split_once('\0') {
+        Some((title, _)) => (title, title.to_owned()),
+        None => (lines.as_str(), format!("{lines} - ")),
+    };
+    let caption = caption_text(caption);
+    let cut = &window[..window.floor_char_boundary(WINDOW_TITLE_BYTES)];
+    caption == caption_text(title)
+        || (window.len() > title.len()
+            && caption
+                .strip_prefix(&caption_text(&window))
+                .is_some_and(|segments| segments.starts_with(' ')))
+        || (window.len() >= WINDOW_TITLE_BYTES
+            && uncut_caption(&caption) == uncut_caption(&caption_text(cut)))
 }
 
 /// The page a browser window shows.
@@ -730,8 +742,10 @@ mod tests {
             ));
             assert!(caption_names_tab("Alpha report - Google Chrome", &title));
             assert!(!caption_names_tab("Alpha report 2 - Google Chrome", &title));
+            // KWin trims the space in front when nothing else is left of a title.
+            assert!(caption_names_tab("- Google Chrome", &invisible.to_string()));
             assert!(!caption_names_tab(
-                "- Google Chrome",
+                "Alpha - Google Chrome",
                 &invisible.to_string()
             ));
         }
@@ -744,5 +758,36 @@ mod tests {
             "Alpha report - Google Chrome",
             "\0Alpha"
         ));
+    }
+
+    #[test]
+    fn a_caption_names_its_tab_whatever_the_length_of_the_title() {
+        // #1072: Chrome sends the first 4000 bytes of "TITLE - Google Chrome".
+        for length in 3970..=4010 {
+            let title = "x".repeat(length);
+            let window = format!("{title} - Google Chrome");
+            let caption = window[..window.len().min(4000)].trim_end();
+            assert!(caption_names_tab(caption, &title), "{length}");
+            // An app window has the title alone, an X11 window all of it.
+            assert!(caption_names_tab(&title[..length.min(4000)], &title));
+            assert!(caption_names_tab(&window, &title));
+            assert!(
+                !caption_names_tab(caption, &format!("y{title}")),
+                "{length}"
+            );
+        }
+        // The cut counts bytes: here it is inside the 1334th character.
+        let title = "\u{6f22}".repeat(1500);
+        for cut in ["", "\u{fffd}", "\u{fffd}\u{fffd}"] {
+            let caption = format!("{}{cut}", "\u{6f22}".repeat(1333));
+            assert!(caption_names_tab(&caption, &title));
+        }
+        assert!(!caption_names_tab(&"\u{6f22}".repeat(1332), &title));
+        // The caption lacks characters that count for the cut.
+        assert!(caption_names_tab(
+            &"x".repeat(3997),
+            &format!("\u{feff}{}", "x".repeat(5000))
+        ));
+        assert!(!caption_names_tab("page -", "page"));
     }
 }

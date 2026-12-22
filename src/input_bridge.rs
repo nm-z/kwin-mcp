@@ -1260,6 +1260,13 @@ pub fn caption_text(text: &str) -> String {
     }
 }
 
+/// `caption` without the U+FFFD that KWin shows at its end when Chrome cut a long
+/// title inside a character (#1072). A caption of nothing else stays as it is.
+pub fn uncut_caption(caption: &str) -> &str {
+    let whole = caption.trim_end_matches([char::REPLACEMENT_CHARACTER, ' ']);
+    if whole.is_empty() { caption } else { whole }
+}
+
 /// Whether an accessibility frame name starts with a KWin window caption.
 /// The two can space the same caption differently (Okular's frame is named
 /// "doc.pdf  — Okular" with two spaces), and KWin leaves characters out, so
@@ -1271,7 +1278,7 @@ pub fn caption_text(text: &str) -> String {
 pub fn caption_starts_with(name: &str, caption: &str) -> bool {
     const SEGMENT_SEPARATOR: &str = " - ";
     let (name, caption) = (caption_text(name), caption_text(caption));
-    if name.starts_with(&caption) {
+    if name.starts_with(uncut_caption(&caption)) {
         return true;
     }
     let Some((page, application)) = caption.rsplit_once(SEGMENT_SEPARATOR) else {
@@ -2264,6 +2271,15 @@ mod text_receipt_tests {
         assert!(!caption_starts_with(
             "Alpha report - Google Chrome",
             "\u{feff}"
+        ));
+        // #1072: the caption of a long title ends inside a character.
+        assert!(caption_starts_with(
+            &format!("{} - Google Chrome", "\u{6f22}".repeat(1500)),
+            &format!("{}\u{fffd}", "\u{6f22}".repeat(1333))
+        ));
+        assert!(!caption_starts_with(
+            "Alpha report - Google Chrome",
+            "\u{fffd}"
         ));
     }
 
