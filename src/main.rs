@@ -15084,7 +15084,8 @@ async fn cdp_is_process(browser: &chromiumoxide::Browser, pid: i32) -> bool {
 
 /// The tab of the CDP browser that its window `caption` shows, out of the
 /// browser's `targets`: exactly one tab has the caption's title (the showing
-/// one, if several do). None leaves the address bar to do it.
+/// one, if several do; two windows can each show one, and then neither is
+/// taken). None leaves the address bar to do it.
 async fn cdp_active_tab(
     browser: &chromiumoxide::Browser,
     targets: &[chromiumoxide::cdp::browser_protocol::target::TargetInfo],
@@ -15333,6 +15334,9 @@ struct KeyboardTypeParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct KeyboardPasteParams {
     text: String,
+    /// Set false to return once KWin acknowledges the shortcut, without reading
+    /// the field, when you check the result yourself.
+    verify: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -23343,9 +23347,7 @@ impl KwinMcp {
         let verification_started = std::time::Instant::now();
         let mut delivery = tokio::time::timeout(TYPING_VERIFICATION_TIMEOUT, async {
             if params.verify == Some(false) {
-                return input_bridge::TextDelivery::unavailable(
-                    "field read-back was disabled by the caller".to_owned(),
-                );
+                return input_bridge::TextDelivery::not_requested();
             }
             match receipt {
                 Ok(receipt) => receipt.confirm().await,
@@ -23483,6 +23485,9 @@ impl KwinMcp {
         let (mods, main) = parse_combo(KEYBOARD_PASTE_SHORTCUT)?;
         self.touch_activity().await;
         let started = std::time::Instant::now();
+        // Where the time of a slow paste went, for the server's log (#1077).
+        let mut stages: Vec<(&str, std::time::Duration)> = Vec::new();
+        let mut stage = |name| stages.push((name, started.elapsed()));
         let guard = self.session.read().await;
         let sess = guard.as_ref().ok_or_else(|| {
             McpError::internal_error("no session — call session_start first", None)
@@ -23513,6 +23518,7 @@ impl KwinMcp {
             }
             Err(_) => None,
         };
+        stage("window");
         let socket = sess.host_xdg_dir.join("wayland-0");
         let store = self.clipboards.clone();
         let text = params.text;
@@ -23526,10 +23532,13 @@ impl KwinMcp {
         .await
         .map_err(|error| KwinError::Msg(format!("clipboard task failed: {error}")))?
         .map_err(KwinError::from)?;
+        stage("clipboard");
         // Read the focused field before pasting, as the paste shortcut of keyboard_key
         // does, so the field can be read again afterwards and a paste that did not
         // land is told apart from one that did.
+        let verify = params.verify != Some(false);
         let preparation = match &active {
+            _ if !verify => PreparedPaste::NotRequested,
             Some(geometry) => {
                 prepare_paste_text(
                     kwin_mcp::clipboard::ClipboardText::Text(pasted.into_bytes()),
@@ -23543,6 +23552,7 @@ impl KwinMcp {
                 warning: "The active window could not be observed for paste verification. The native shortcut was still submitted.",
             },
         };
+        stage("field read before");
         let mut shortcut_submitted = false;
         let mut submission_complete = false;
         let sent: anyhow::Result<()> = async {
@@ -23580,9 +23590,11 @@ impl KwinMcp {
                 })),
             ));
         }
+        stage("shortcut");
         let mut delivery = finish_prepared_paste(preparation).await;
+        stage("confirmation");
         let dialog = match &active {
-            Some(target) if delivery.status != "verified" => {
+            Some(target) if verify && delivery.status != "verified" => {
                 paste_dialog(
                     &sess.kwin_conn,
                     &sess.kwin_unique_name,
@@ -23598,6 +23610,15 @@ impl KwinMcp {
         }
         drop(guard);
         self.mark_input().await;
+        eprintln!(
+            "keyboard_paste: {length} characters, {}, each done after: {}",
+            delivery.status,
+            stages
+                .iter()
+                .map(|(name, done)| format!("{name} {} ms", done.as_millis()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let mut pasted = serde_json::json!({
                 "action": "paste", "clipboard_characters": length,
                 "shortcut": KEYBOARD_PASTE_SHORTCUT,
@@ -25709,6 +25730,7 @@ const PASTE_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum PreparedPaste {
     Ready(Box<input_bridge::TextReceipt>),
+    NotRequested,
     Unavailable {
         method: &'static str,
         warning: &'static str,
@@ -25880,6 +25902,7 @@ async fn finish_prepared_paste(preparation: PreparedPaste) -> input_bridge::Text
                 ),
             }
         }
+        PreparedPaste::NotRequested => input_bridge::TextDelivery::not_requested(),
         PreparedPaste::Unavailable { method, warning } => {
             unverified_paste_delivery(method, warning)
         }

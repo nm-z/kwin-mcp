@@ -26,6 +26,17 @@ where each session runs, what `placement` says, that every place taken is given
 back, that nothing starts when no machine has room, and that a server without the
 list never runs the command.
 
+`tests/paste_verification_e2e.rs` pastes into Chrome.
+`a_paste_of_any_size_arrives_whole_and_is_verified_without_a_wait` pastes 100,
+10,000 and 100,000 characters of numbered lines at once into a textarea, a
+rich-text box and an editor that makes a paragraph of each line, and the page says
+whether it holds every line in order. With `verify: false` the call returns
+without reading the field.
+`a_paste_into_a_long_rich_text_box_is_verified_without_a_wait`
+fills an editor with 1,000 paragraphs (about 42,000 characters): pieces of 3,000
+characters are verified, each within 5 seconds. In an editor with 21,000
+paragraphs the result is unverified and says why, without the 10 seconds of waiting. `KWIN_MCP_E2E_SERVER` runs it against another server.
+
 `remote_session_e2e::a_listener_on_a_network_follows_the_address_of_its_machine`
 starts `--listen 10.78.0.0/24` in a network namespace of its own, without an
 address first, then with one, then with another. It needs no desktop.
@@ -47,6 +58,13 @@ Edge case runs when `microsoft-edge-stable` is on PATH or `KWIN_MCP_E2E_EDGE`
 names an Edge launcher (an unpacked `.deb`'s `opt/microsoft/msedge/microsoft-edge`
 on a path a session sees, such as under `/var/tmp`), and reports itself skipped
 otherwise.
+
+`tests/caption_titles_e2e.rs` opens made-up PDFs and pages from 127.0.0.1 whose
+titles hold characters that KWin's caption lacks (#1068) or are longer than the
+caption (#1072), in a Wayland and in an X11 Chrome window, and checks that
+`browser_eval`, `browser_read` and the address bar route of `browser_navigate`
+reach the showing tab, and that two windows with one caption are refused. It is
+run the same way.
 
 `ruby tests/native_paste_e2e.rb /path/to/kwin-mcp /absolute/evidence` exercises
 native Ctrl+V and Shift+Insert through a fresh stdio/KWin/Chrome session. It checks

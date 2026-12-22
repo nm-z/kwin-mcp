@@ -908,6 +908,13 @@ the session clipboard and PRIMARY selection, sends Shift+Insert, and waits for
 KWin to acknowledge the shortcut. Both selections retain the pasted text; the
 host clipboard remains separate.
 
+The call reads the field before and after the paste, and `delivery.status` is
+`verified` when the text is there. In a rich-text editor line breaks and
+spaces are not compared, because the page changes them. A box with more than 20,000
+elements is not read; the result says so at once. With `verify: false` the call
+returns once KWin has acknowledged the shortcut, for a caller that checks the
+field itself ([#1077](https://github.com/nm-z/kwin-mcp/issues/1077)).
+
 For a terminal command, paste without a trailing newline, inspect the terminal,
 and use `keyboard_key({"key":"Return"})` when you intend to execute it. Pasted
 newlines are clipboard content, but applications can interpret them as
