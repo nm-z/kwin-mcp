@@ -1246,9 +1246,9 @@ killed outright records nothing; the later call still names the exited owner.
 A server that re-executes itself for a new binary finishes the calls other
 servers forwarded to it first, and a forwarding server retries for up to
 5 seconds while the owner is running, so such a call is slower, not lost. A
-signal that comes meanwhile ends the server all the same. Before the exec the log
-says that the reload was given up (`reload: given up before the exec`) or that the
-signal came before it, and after the exec the new image stops the sessions.
+signal that comes meanwhile ends the server and its sessions all the same, and the
+log says whether the old image did that (`reload: given up before the exec`, or that
+the signal `came before the exec`) or the new one.
 
 Completed server-shutdown records are also mirrored to the legacy
 `session-lifecycle.jsonl` format for older servers. Explicit stops and expiry

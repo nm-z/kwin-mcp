@@ -1759,10 +1759,15 @@ fn a_signal_during_a_reload_ends_the_server_and_its_desktops() {
     let home = home_with_secret("signal", Some("signal-secret-0123456789"));
     let listener = patient_listener(&home);
     let log = home.join("server.log");
-    // Between the locks and the exec, where the runtime goes on, and where a thread of
-    // it is held, so that the exec is asked for before the server sees the signal. Then
-    // in the next image, before its own handlers are there.
-    for place in ["waiting", "blocking", "reattach"] {
+    // Between the locks and the exec; on the main thread right before the exec, where
+    // nothing but the signal's handler sees it; and in the next image while it waits for
+    // a desktop. The first and the last would stand still for longer than this waits.
+    let images = [
+        ("waiting", "reload: given up before the exec"),
+        ("exec", "came before the exec, so this server ends"),
+        ("reattach", "reload: the new image ends the desktops"),
+    ];
+    for (place, ended_by) in images {
         let pause = [("KWIN_MCP_TEST_RELOAD_PAUSE", place)];
         let (mut server, program) = Server::start_copy_in(&home, &pause);
         let (_, there) = server.start_remote(&listener.address);
@@ -1788,10 +1793,8 @@ fn a_signal_during_a_reload_ends_the_server_and_its_desktops() {
         );
         let said = std::fs::read_to_string(&log).expect("read the server log");
         assert!(said.contains("shutdown: SIGTERM from PID"), "{said}");
-        // The log says which image ended them.
-        let given_up = said.contains("before the exec, ");
-        assert_eq!(given_up, place != "reattach", "{place}: {said}");
-        assert_eq!(said.contains("reload: reattached"), !given_up, "{said}");
+        assert!(said.contains(ended_by), "{place}: {said}");
+        assert!(!said.contains("reload: reattached"), "{place}: {said}");
     }
 
     drop(listener);
