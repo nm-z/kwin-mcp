@@ -1091,11 +1091,11 @@ fn renamed_element() {
     server.start_session();
     let page = server.workdir.join("composer.html");
     std::fs::write(&page, COMPOSER_PAGE).expect("write page");
-    // The default profile has no debugging port, so both tools read AT-SPI,
+    // Without a debugging port both tools read AT-SPI,
     // as in the report.
     server.data(
         "launch_app",
-        json!({"command": format!("google-chrome-stable file://{}", page.display()), "window_timeout_seconds":60}),
+        json!({"command": format!("google-chrome-stable file://{}", page.display()), "cdp":false, "window_timeout_seconds":60}),
     );
     let first = "Ask anything\u{2026}";
     let tree = wait_until(40, "the composer in the accessibility tree", || {

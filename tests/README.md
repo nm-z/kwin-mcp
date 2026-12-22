@@ -59,7 +59,10 @@ and three kinds of second launch that all reach the one running browser),
 `--profile-directory`, the profile picker, the host shape the issue came from
 (`CHROME_CONFIG_HOME` already set and a launcher flags file that names the data
 directory), `cdp: false`, and a stand-in for a Chrome that resolves the linked
-default, which the session answers by unlinking it. Two cases open a page as an
+default, which the session answers by unlinking it. Two cases navigate a Chrome
+without a port through accessibility (#1109): one whose session has 15 % of a
+processor, set as `CPUQuota` on its scope, has to land; one that is stopped with
+SIGSTOP is given up after 10 s, and at once when it is killed. Two cases open a page as an
 `--app` window (#1069): one reads and navigates it through CDP, also after the
 time in which an old Chrome opens its update notice (#1079); the other opens
 the same page as an `--app` window of a second browser that has no port, and
@@ -172,17 +175,19 @@ the session's files; run it by name. `startup_handshake_e2e.rs` needs no
 desktop: it seeds an orphaned workdir with 150,000 files and checks that
 `initialize` is answered before the startup sweep has removed them.
 
-## Startup stderr without autoclean (#852)
+## Startup with a stand-in program (#852, #1102, #1108)
 
 ```bash
 cargo test --test startup_uid_map_e2e -- --ignored --test-threads=1 --nocapture
+cargo test --test host_folders_e2e -- --ignored
 ```
 
-These production-stdio cases run the real server and pasta with a stand-in
-`bwrap` that prints the refusal the real one prints where nested user
-namespaces are forbidden (`NoNewPrivs` alone no longer causes one). They
-require uinput access and the host's systemd user D-Bus. Both leave `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` unset to
-exercise the validated host fallback from the issue.
+These production-stdio cases run the real server with a stand-in `pasta` or
+`bwrap`. They require uinput access and the host's systemd user D-Bus. In two of
+them `bwrap` prints the refusal the real one prints where nested user namespaces
+are forbidden (`NoNewPrivs` alone no longer causes one), with `XDG_RUNTIME_DIR`
+and `DBUS_SESSION_BUS_ADDRESS` unset to exercise the validated host fallback from
+#852.
 
 The default mode must return the actual UID-map refusal, structured stderr and
 namespace guidance while retaining its workdir. The `--autoclean` mode must
@@ -191,9 +196,22 @@ independently read the retained sandbox log, clear the failed session handle,
 and require successful server exit on stdin EOF. All fixture files are private
 and removed afterward; no desktop is started.
 
+In the other three the stand-in waits while the test removes a folder of
+host sockets, the folder of a live database, or a masked socket, as another
+program may while a desktop starts, and then runs the real program: the desktop
+starts without it, and every other socket of the host's desktop keeps its mask.
+Each does so once at `pasta`, before the host's folders are taken, and once at
+`bwrap`, after that. Those three need KWin.
+
+`host_folders_e2e.rs` tests the step that takes the folders alone, in a user
+namespace with the real bwrap and without a desktop: also for the lower layer of
+an overlay, which a session has for each folder of a HOME with mounts below it,
+for a folder shared with `host_write_paths`, and for a HOME that is not HOME.
+
 To show the regression against an older binary, set `KWIN_MCP_E2E_SERVER` to its
-absolute path. Before the fix, the default case fails because its response omits
-the stderr, while the autoclean case passes.
+absolute path. Before the fix of #852, the default case fails because its
+response omits the stderr, while the autoclean case passes. Before the step, the
+cases with a removed folder or socket fail with what bwrap could not find.
 
 ## System Monitor startup and Qt diagnostics
 
