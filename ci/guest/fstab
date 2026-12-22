@@ -1,0 +1,2 @@
+/dev/vda / ext4 rw 0 0
+share /share 9p trans=virtio,version=9p2000.L,msize=262144 0 0

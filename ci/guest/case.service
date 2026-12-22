@@ -1,0 +1,22 @@
+# The machine boots for one case. The case is described in /share/case, runs in the
+# user manager of `tester`, and leaves its files in /share. Then the power goes off.
+[Unit]
+Description=One case of the desktop tests
+RequiresMountsFor=/share
+Requires=user@1000.service
+After=user@1000.service network-online.target
+Wants=network-online.target
+SuccessAction=poweroff-immediate
+FailureAction=poweroff-immediate
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+ExecStartPre=/usr/bin/install -d -o tester -g tester /var/case /var/case/evidence
+ExecStartPre=/usr/bin/install -m 644 /share/case /var/case/case
+ExecStart=/usr/bin/setpriv --reuid=tester --regid=tester --init-groups /usr/bin/env XDG_RUNTIME_DIR=/run/user/1000 /usr/bin/systemctl --user start desktop-case.service
+ExecStopPost=-/usr/bin/sh -c 'journalctl --boot --no-pager > /share/journal'
+ExecStopPost=-/usr/bin/cp -r /var/case/. /share/
+
+[Install]
+WantedBy=multi-user.target
