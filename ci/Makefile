@@ -62,7 +62,7 @@ disk:
 # A case is ran/FILE+NAME here: make has a meaning of its own for colons. A unit program
 # is unit/NAME, and all of its tests are one case.
 # The unit tests of the library code pictures for minutes, and have the job SHARD=library.
-mine := $(if $(SHARD),$(shell awk -F'\t' -v only='$(CASES)' -v shard=$(SHARD) -v shards=$(SHARDS) '$$2 == "" && $$1 ~ only { \
+mine := $(if $(SHARD),$(shell awk -F'\t' -v only='$(value CASES)' -v shard=$(SHARD) -v shards=$(SHARDS) '$$2 == "" && $$1 ~ only { \
 	alone = $$1 == "unit/kwin_mcp"; if (shard == "library" ? !alone : alone || ++n % shards != shard % shards) next; \
 	gsub(/::/, "+", $$1); print "ran/" $$1 }' cases))
 case = $(subst +,::,$(patsubst ran/%,%,$@))
