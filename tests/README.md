@@ -37,6 +37,10 @@ fills an editor with 1,000 paragraphs (about 42,000 characters): pieces of 3,000
 characters are verified, each within 5 seconds. In an editor with 21,000
 paragraphs the result is unverified and says why, without the 10 seconds of waiting. `KWIN_MCP_E2E_SERVER` runs it against another server.
 
+`remote_session_e2e::a_listener_on_a_network_follows_the_address_of_its_machine`
+starts `--listen 10.78.0.0/24` in a network namespace of its own, without an
+address first, then with one, then with another. It needs no desktop.
+
 `tests/default_profile_cdp_e2e.rs` covers the CDP port on the default profile
 of Google Chrome and Microsoft Edge (#948), each case on a synthetic profile in
 a private HOME, so no account data is involved: a launch without
