@@ -26,6 +26,17 @@ where each session runs, what `placement` says, that every place taken is given
 back, that nothing starts when no machine has room, and that a server without the
 list never runs the command.
 
+`tests/paste_verification_e2e.rs` pastes into Chrome.
+`a_paste_of_any_size_arrives_whole_and_is_verified_without_a_wait` pastes 100,
+10,000 and 100,000 characters of numbered lines at once into a textarea, a
+rich-text box and an editor that makes a paragraph of each line, and the page says
+whether it holds every line in order. With `verify: false` the call returns
+without reading the field.
+`a_paste_into_a_long_rich_text_box_is_verified_without_a_wait`
+fills an editor with 1,000 paragraphs (about 42,000 characters): pieces of 3,000
+characters are verified, each within 5 seconds. In an editor with 21,000
+paragraphs the result is unverified and says why, without the 10 seconds of waiting. `KWIN_MCP_E2E_SERVER` runs it against another server.
+
 `tests/default_profile_cdp_e2e.rs` covers the CDP port on the default profile
 of Google Chrome and Microsoft Edge (#948), each case on a synthetic profile in
 a private HOME, so no account data is involved: a launch without

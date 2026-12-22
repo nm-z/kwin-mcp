@@ -15211,6 +15211,9 @@ struct KeyboardTypeParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct KeyboardPasteParams {
     text: String,
+    /// Set false to return once KWin acknowledges the shortcut, without reading
+    /// the field, when you check the result yourself.
+    verify: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -23197,9 +23200,7 @@ impl KwinMcp {
         let verification_started = std::time::Instant::now();
         let mut delivery = tokio::time::timeout(TYPING_VERIFICATION_TIMEOUT, async {
             if params.verify == Some(false) {
-                return input_bridge::TextDelivery::unavailable(
-                    "field read-back was disabled by the caller".to_owned(),
-                );
+                return input_bridge::TextDelivery::not_requested();
             }
             match receipt {
                 Ok(receipt) => receipt.confirm().await,
@@ -23388,7 +23389,9 @@ impl KwinMcp {
         // Read the focused field before pasting, as the paste shortcut of keyboard_key
         // does, so the field can be read again afterwards and a paste that did not
         // land is told apart from one that did.
+        let verify = params.verify != Some(false);
         let preparation = match &active {
+            _ if !verify => PreparedPaste::NotRequested,
             Some(geometry) => {
                 prepare_paste_text(
                     kwin_mcp::clipboard::ClipboardText::Text(pasted.into_bytes()),
@@ -23444,7 +23447,7 @@ impl KwinMcp {
         let mut delivery = finish_prepared_paste(preparation).await;
         stage("confirmation");
         let dialog = match &active {
-            Some(target) if delivery.status != "verified" => {
+            Some(target) if verify && delivery.status != "verified" => {
                 paste_dialog(
                     &sess.kwin_conn,
                     &sess.kwin_unique_name,
@@ -25563,6 +25566,7 @@ const PASTE_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum PreparedPaste {
     Ready(Box<input_bridge::TextReceipt>),
+    NotRequested,
     Unavailable {
         method: &'static str,
         warning: &'static str,
@@ -25734,6 +25738,7 @@ async fn finish_prepared_paste(preparation: PreparedPaste) -> input_bridge::Text
                 ),
             }
         }
+        PreparedPaste::NotRequested => input_bridge::TextDelivery::not_requested(),
         PreparedPaste::Unavailable { method, warning } => {
             unverified_paste_delivery(method, warning)
         }
