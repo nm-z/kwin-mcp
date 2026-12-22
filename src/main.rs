@@ -15471,7 +15471,7 @@ fn session_cdp_ports() -> std::sync::MutexGuard<'static, std::collections::BTree
 /// connection, or when the kept one stops answering (#957). The slot holds
 /// the session's port in [`SESSION_CDP_PORTS`] for as long as it lives.
 struct CdpSlot {
-    timings: tokio::sync::Mutex<Option<network::Interval>>,
+    recording: tokio::sync::Mutex<Option<network::Recording>>,
     link: std::sync::Mutex<Option<CdpLink>>,
     /// Held while a new connection is dialed, so concurrent calls make one.
     dialing: tokio::sync::Mutex<()>,
@@ -15488,7 +15488,7 @@ impl CdpSlot {
     fn new(port: u16) -> Self {
         session_cdp_ports().insert(port);
         Self {
-            timings: tokio::sync::Mutex::new(None),
+            recording: tokio::sync::Mutex::default(),
             link: std::sync::Mutex::default(),
             dialing: tokio::sync::Mutex::default(),
             port,
@@ -22803,37 +22803,49 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "network_start",
-        description = "Start a Resource Timing interval in the active web tab. Optional reload keeps the browser cache enabled. This is a timing summary of the current document, without URL paths, query strings, cookies, headers or payloads. Use network_stop on the same tab."
+        description = "Record all network activity of the session's Chromium-family browser until network_stop: every tab, frame, worker and popup, with raw headers, cookies, complete request and response bodies, WebSocket frames and event streams. The recording changes no request and keeps the cache on. reload=true then reloads the active tab, so its document is recorded too. Needs CDP (launch_app reported cdp_port). The recording holds cookies and login tokens: it stays in a private directory on the session's machine, and closing the session or reloading the server discards it."
     )]
     async fn network_start(
         &self,
         peer: rmcp::Peer<rmcp::RoleServer>,
         Parameters(params): Parameters<network::NetworkStartParams>,
     ) -> Result<CallToolResult, McpError> {
+        let refuse =
+            |detail: String| McpError::invalid_params(format!("Cannot record: {detail}."), None);
         self.touch_activity().await;
         self.settle_input().await?;
-        let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
-        let mut interval = slot.timings.lock().await;
-        let page = self
-            .active_browser_page("Cannot start network timing")
+        let (cdp, port, workdir) = self
+            .with_session(|s| Ok((s.cdp.clone(), s.cdp_forward_port, s.host_xdg_dir.clone())))
             .await?;
-        if let Some(current) = interval.as_ref()
-            && !current.tab_closed(&slot).await
-        {
-            return Err(McpError::invalid_params(
-                "network timing already active",
-                None,
+        let mut recording = cdp.recording.lock().await;
+        if recording.is_some() {
+            return Err(refuse(
+                "a recording is active, end it with network_stop".to_owned(),
             ));
         }
-        *interval = Some(network::start(&page, params.reload).await?);
-        drop(interval);
-        let data = serde_json::json!({"recording": true, "reload": params.reload, "scope": network::SCOPE});
-        Ok(structured_result(&peer, network::SCOPE.to_owned(), data).await)
+        let tab = if params.reload {
+            Some(self.active_browser_page("Cannot record").await?)
+        } else {
+            None
+        };
+        let (link, _) = cdp.answering(port).await.map_err(|trouble| {
+            refuse(match trouble {
+                CdpTrouble::NoBrowser => "this session has no CDP connection to a browser. Start one with launch_app by its command name, without cdp=false".to_owned(),
+                CdpTrouble::Unresponsive(detail) => detail,
+            })
+        })?;
+        let tab = tab.as_ref().map(|page| page.target_id().inner().as_str());
+        let disk = session_disk_path(&workdir);
+        let started = network::Recording::start(link.browser.websocket_address(), &disk, tab);
+        *recording = Some(started.await.map_err(refuse)?);
+        drop(recording);
+        let data = serde_json::json!({"recording": true, "reloaded": params.reload});
+        Ok(structured_result(&peer, "recording the browser's network activity", data).await)
     }
 
     #[rmcp::tool(
         name = "network_stop",
-        description = "Save this tab's completed navigation and resource timing summaries to new capture.har and events.ndjson files in an absolute host directory. Both files are private. Returns coverage limits, counts and byte sizes. No headers, credentials, URL paths or message contents."
+        description = "End the recording of network_start and write capture.har (HAR 1.2 with every body) and events.ndjson (each protocol event with its target) into destination, both readable by their owner only. They hold cookies and login tokens. Returns the paths, bytes, entry_count, response_bodies_saved, the requests still pending, and missing: everything Chrome did not provide, by part and error, with the entry number and address (without its query) of each request. If the files cannot be written, the recording is kept: call again with another destination."
     )]
     async fn network_stop(
         &self,
@@ -22841,25 +22853,19 @@ impl KwinMcp {
         Parameters(params): Parameters<network::NetworkStopParams>,
     ) -> Result<CallToolResult, McpError> {
         self.touch_activity().await;
-        let slot = self.with_session(|s| Ok(s.cdp.clone())).await?;
-        let mut interval = slot.timings.lock().await;
-        let current = interval
-            .as_ref()
-            .ok_or_else(|| McpError::invalid_params("no network timing active", None))?;
-        let page = self
-            .active_browser_page("Cannot finish network timing")
-            .await?;
-        let data = network::finish(&page, current, params.destination).await?;
-        *interval = None;
-        drop(interval);
-        let message = format!(
-            "Saved {} timing entries to {} and {}. {}",
-            data["entry_count"],
-            data["har_path"],
-            data["events_path"],
-            network::SCOPE
-        );
-        Ok(structured_result(&peer, message, data).await)
+        let cdp = self.with_session(|s| Ok(s.cdp.clone())).await?;
+        let mut recording = cdp.recording.lock().await;
+        let current = recording
+            .as_mut()
+            .ok_or_else(|| McpError::invalid_params("No recording is active.", None))?;
+        let data = current
+            .stop(params.destination)
+            .await
+            .map_err(|error| McpError::invalid_params(error, None))?;
+        *recording = None;
+        drop(recording);
+        // A client may show only the text, so it names what is missing as well.
+        Ok(structured_result(&peer, data.to_string(), data).await)
     }
 
     #[rmcp::tool(
