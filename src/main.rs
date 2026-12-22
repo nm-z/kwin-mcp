@@ -16310,6 +16310,22 @@ async fn read_in_isolated_world(
         .map_err(|error| error.to_string())
 }
 
+/// Whether the document of a tab without a committed address holds anything: a script
+/// can open a window without an address and write into it.
+async fn cdp_tab_written(page: &chromiumoxide::Page) -> bool {
+    const HOLDS_ANYTHING: &str =
+        "document.querySelector('head > *, body > *') !== null || !!document.body?.textContent";
+    tokio::time::timeout(
+        CDP_STEP_TIMEOUT,
+        read_in_isolated_world(page, HOLDS_ANYTHING),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|value| value.value().and_then(serde_json::Value::as_bool))
+    .unwrap_or(false)
+}
+
 /// Whether a tab is the one its window shows.
 async fn cdp_tab_visible(page: &chromiumoxide::Page) -> bool {
     tokio::time::timeout(
@@ -16350,24 +16366,29 @@ async fn cdp_is_process(browser: &chromiumoxide::Browser, pid: i32) -> bool {
 /// The tab of the CDP browser that its window `caption` shows, out of the
 /// browser's `targets`: exactly one tab has the caption's title (the showing
 /// one, if several do; two windows can each show one, and then neither is
-/// taken). None leaves the address bar to do it.
+/// taken). A tab has no title until its page arrives, and the caption holds
+/// Chrome's word for that. The tabs behind it can wait for theirs as well,
+/// so such a tab has to be the showing one. None leaves the address bar to do it.
 async fn cdp_active_tab(
     browser: &chromiumoxide::Browser,
     targets: &[chromiumoxide::cdp::browser_protocol::target::TargetInfo],
     caption: &str,
 ) -> Option<chromiumoxide::Page> {
     let mut tabs = Vec::new();
-    for target in targets {
-        if target.r#type == "page"
-            && browser_address::caption_names_tab(caption, &target.title)
+    let mut untitled = false;
+    for target in targets.iter().filter(|target| target.r#type == "page") {
+        let waiting = target.title.is_empty()
+            && browser_address::caption_names_untitled_tab(caption, &target.url);
+        if (waiting || browser_address::caption_names_tab(caption, &target.title))
             && let Ok(Ok(page)) =
                 tokio::time::timeout(CDP_STEP_TIMEOUT, browser.get_page(target.target_id.clone()))
                     .await
         {
+            untitled |= waiting;
             tabs.push(page);
         }
     }
-    if tabs.len() > 1 {
+    if tabs.len() > 1 || untitled {
         let mut showing = Vec::new();
         for tab in tabs {
             if cdp_tab_visible(&tab).await {
@@ -22825,6 +22846,42 @@ impl KwinMcp {
         Ok(page)
     }
 
+    /// `active_browser_page` for a call that reads the page, with the tab's committed
+    /// address and title. A tab that was just opened has neither, and an empty
+    /// document, until its page arrives: that is waited for, and an empty page is
+    /// never reported in its place.
+    async fn arrived_browser_page(
+        &self,
+        prefix: &str,
+    ) -> Result<(chromiumoxide::Page, (String, String)), McpError> {
+        let page = self.active_browser_page(prefix).await?;
+        let deadline = tokio::time::Instant::now() + PAGE_READ_TIMEOUT;
+        loop {
+            // A tab that does not answer is the caller's to report.
+            let Some(entry) = cdp_entry(&page).await else {
+                return Ok((page, Default::default()));
+            };
+            if !entry.0.is_empty() {
+                return Ok((page, entry));
+            }
+            if cdp_tab_written(&page).await {
+                // The page may have arrived since the entry was asked for.
+                let entry = cdp_entry(&page).await.unwrap_or(entry);
+                return Ok((page, entry));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "{prefix}: the tab has no page yet, and none arrived within {} seconds. Call again, or open another address with browser_navigate.",
+                        PAGE_READ_TIMEOUT.as_secs()
+                    ),
+                    Some(serde_json::json!({"reason": "pending"})),
+                ));
+            }
+            tokio::time::sleep(NAVIGATION_POLL).await;
+        }
+    }
+
     async fn accessibility_tree_result(
         &self,
         peer: rmcp::Peer<rmcp::RoleServer>,
@@ -22848,7 +22905,7 @@ impl KwinMcp {
         // tab of the connected browser. Everything else is the window tree.
         let page_root = params.root.as_ref().is_some_and(|root| !root.contains('/'));
         if matches!(params.source, Some(TreeSource::Page)) || page_root {
-            let page = self.active_browser_page("No page tree").await?;
+            let (page, _) = self.arrived_browser_page("No page tree").await?;
             {
                 let page = &page;
                 use chromiumoxide::cdp::browser_protocol::accessibility::{
@@ -23625,7 +23682,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "browser_read",
-        description = "Read the page in the active tab of the focused Chromium-family browser window through CDP, without a save dialog. format=text (default) is the text a reader sees, or the DOM's text when Chrome has rendered under a quarter of it (text_source=dom: a page still revealing its content); html is the outer HTML without the contents of scripts (ld+json metadata stays) and style sheets; links is one line per link: its text, a tab, its absolute href (as find_ui_elements reports it); for links, strip_query=true drops each href's ?query and #fragment and dedupe=true keeps one line per href. selector is a CSS selector: only the elements it matches are read (outermost matches, joined by newlines; matched counts them), else the whole document. One call returns at most max_chars characters (1 to 30000, the default; JavaScript string units) from offset; the result has url, title, offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same arguments. The page is read again on every call, so a page that changed in between shows as a different total_chars. Reads the top document only: an iframe's content, cookies, storage and the values typed into fields are never returned, and the value attribute of a password field is removed from html. Needs CDP (launch_app reported cdp_port; pass cdp=false there to go without): without it the error has reason cdp_unavailable and nothing is read. A connection that stopped answering, or that a server reload dropped, is made again on the same port; cdp_unresponsive means the browser answered on neither in time, so call again. Other reasons: not_a_browser, tab_not_found (the active window is a dialog or shows no page of the connected browser), internal_page (chrome:// and extension pages are not read), invalid_selector, invalid_option, no_match, page_unresponsive.",
+        description = "Read the page in the active tab of the focused Chromium-family browser window through CDP, without a save dialog. format=text (default) is the text a reader sees, or the DOM's text when Chrome has rendered under a quarter of it (text_source=dom: a page still revealing its content); html is the outer HTML without the contents of scripts (ld+json metadata stays) and style sheets; links is one line per link: its text, a tab, its absolute href (as find_ui_elements reports it); for links, strip_query=true drops each href's ?query and #fragment and dedupe=true keeps one line per href. selector is a CSS selector: only the elements it matches are read (outermost matches, joined by newlines; matched counts them), else the whole document. One call returns at most max_chars characters (1 to 30000, the default; JavaScript string units) from offset; the result has url, title, offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same arguments. The page is read again on every call, so a page that changed in between shows as a different total_chars. Reads the top document only: an iframe's content, cookies, storage and the values typed into fields are never returned, and the value attribute of a password field is removed from html. Needs CDP (launch_app reported cdp_port; pass cdp=false there to go without): without it the error has reason cdp_unavailable and nothing is read. A connection that stopped answering, or that a server reload dropped, is made again on the same port; cdp_unresponsive means the browser answered on neither in time, so call again. Other reasons: not_a_browser, tab_not_found (a dialog, or no page of the connected browser), pending (no page yet), internal_page (chrome:// and extension pages are not read), invalid_selector, invalid_option, no_match, page_unresponsive.",
         annotations(read_only_hint = true)
     )]
     async fn browser_read(
@@ -23658,11 +23715,7 @@ impl KwinMcp {
         }
         self.touch_activity().await;
         self.settle_input().await?;
-        let page = self.active_browser_page("Nothing was read").await?;
-        let address = cdp_entry(&page)
-            .await
-            .map(|(url, _)| url)
-            .unwrap_or_default();
+        let (page, (address, _)) = self.arrived_browser_page("Nothing was read").await?;
         if BROWSER_OWN_PAGES
             .iter()
             .any(|scheme| address.starts_with(scheme))
@@ -23782,7 +23835,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "browser_eval",
-        description = "Run JavaScript in the page of the active tab of the focused Chromium-family browser window through CDP and return its value, to turn a long page into compact rows: [...document.querySelectorAll('[data-listingid]')].map(card => card.dataset.listingid + '\\t' + card.querySelector('h3')?.innerText).join('\\n'). The code runs as a script in a world of its own, which sees the page's DOM but not its scripts' variables, and which the page's scripts do not see; the value of its last statement is returned, top-level await works, and a promise is awaited. A string comes back as it is, anything else as JSON (a DOM node has none: return its text or attributes). In that world document.cookie reads empty, Web Storage, IndexedDB and Cache Storage are absent, and a password field's value reads empty. One call returns at most max_chars characters (1 to 30000, the default) from offset; the result has url, title, type (of the value), offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same expression, which runs again. Needs CDP like browser_read and refuses for its reasons (cdp_unavailable, cdp_unresponsive, not_a_browser, tab_not_found, internal_page); also exception (the code threw; its message is given) and page_unresponsive (no value within 10 s; connection_replaced=true when kwin-mcp's own connection to the tab had stalled and a new one took its place, so the next call reaches the page, false when the page's script thread is busy or held, as by a JavaScript dialog)."
+        description = "Run JavaScript in the page of the active tab of the focused Chromium-family browser window through CDP and return its value, to turn a long page into compact rows: [...document.querySelectorAll('[data-listingid]')].map(card => card.dataset.listingid + '\\t' + card.querySelector('h3')?.innerText).join('\\n'). The code runs as a script in a world of its own, which sees the page's DOM but not its scripts' variables, and which the page's scripts do not see; the value of its last statement is returned, top-level await works, and a promise is awaited. A string comes back as it is, anything else as JSON (a DOM node has none: return its text or attributes). In that world document.cookie reads empty, Web Storage, IndexedDB and Cache Storage are absent, and a password field's value reads empty. One call returns at most max_chars characters (1 to 30000, the default) from offset; the result has url, title, type (of the value), offset, chars, total_chars, and next_offset while more remains: call again with offset=next_offset and the same expression, which runs again. Needs CDP like browser_read and refuses for its reasons (cdp_unavailable, cdp_unresponsive, not_a_browser, tab_not_found, pending, internal_page); also exception (the code threw; its message is given) and page_unresponsive (no value within 10 s; connection_replaced=true when kwin-mcp's own connection to the tab had stalled and a new one took its place, so the next call reaches the page, false when the page's script thread is busy or held, as by a JavaScript dialog)."
     )]
     async fn browser_eval(
         &self,
@@ -23812,8 +23865,7 @@ impl KwinMcp {
         }
         self.touch_activity().await;
         self.settle_input().await?;
-        let page = self.active_browser_page("Nothing was evaluated").await?;
-        let (address, title) = cdp_entry(&page).await.unwrap_or_default();
+        let (page, (address, title)) = self.arrived_browser_page("Nothing was evaluated").await?;
         if BROWSER_OWN_PAGES
             .iter()
             .any(|scheme| address.starts_with(scheme))

@@ -1807,6 +1807,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
+ "url",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-plasma",
