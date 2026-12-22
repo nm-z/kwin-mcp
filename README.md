@@ -680,28 +680,43 @@ namespace; they do not restore the hidden host runtime bus, keyring, or p11-kit.
 Startup timeout errors name the active preparation stage: host mounts, HOME
 overlays, host sockets and processes, or browser profiles.
 
-### Web resource timing
+### Recording network activity
 
-`network_start` begins an interval in the focused web tab. Pass `reload=true`
-to include the next document load. Chrome keeps its normal cache settings.
-Finish in the same tab with `network_stop` and an absolute host directory in
-`destination`. The session ID selects the isolated desktop as usual.
+`network_start` records everything Chrome reports about the network until
+`network_stop`: every tab, frame, worker and popup of the session's browser,
+from its first request on. With `reload=true` the active tab is reloaded once
+the recording runs, so its document is recorded too. The recording has a CDP
+connection of its own, changes no request and leaves the cache on. It needs a
+browser that `launch_app` started with a `cdp_port`.
 
-The two new files, `capture.har` and `events.ndjson`, have mode 0600.
-The first contains HAR 1.2 timing entries. The second has one Resource
-Timing summary per entry. If either name already exists, choose another
-directory and retry the stop call. The browser's timeline stays intact.
-The server writes one batch at a time. Closing the recorded tab lets
-you start another interval. Switching tabs alone keeps the interval
-associated with the original tab.
+`network_stop` writes two new files into `destination`, an absolute host
+directory:
 
-This reports completed HTTP(S) loads in the current document's timing
-buffer. Navigation replaces that buffer. Other tabs, previous documents,
-pending loads, headers, cookies, message contents, URL paths and query
-strings are outside this view. Chrome can withhold cross-origin details,
-including status and sizes. The HAR method is `UNKNOWN` because the
-Resource Timing API does not provide it. A null pending count means
-the number is unknown.
+- `capture.har`: HAR 1.2 with the fields of DevTools' "Export HAR (with
+  sensitive data)" and, under names with an underscore, what that export leaves
+  out: the target, blocked cookies and their reasons, security details,
+  certificates and early hints. Bodies that are not UTF-8 text are base64.
+- `events.ndjson`: every protocol event in order, one JSON object on a line,
+  with the ID of its target.
+
+**Both files hold cookies, login tokens and message contents.** They have mode
+0600, as does the private copy on the session's disk while the recording runs.
+Bodies go to that disk as they arrive, not into the server's memory. Nothing is
+sent anywhere, and closing the session or restarting the server discards a
+recording that was not written out. Existing files are not overwritten: the
+call fails, the recording is kept, and another `destination` can be given.
+
+The result has the paths, the sizes, `entry_count`, `response_bodies_saved`,
+the requests still `pending`, and `missing`: each part Chrome did not provide,
+with its error and the entries it concerns. Known limits:
+
+- Chrome discards the body of a redirect and has none for a preflight.
+- Of a request that began before the recording, only the later events are kept.
+- A response that ends before its body can be streamed is read from Chrome's
+  buffer; when Chrome has already removed it, `missing` names it.
+- `_initiator` has the stack Chrome sends, without the parents of asynchronous
+  calls that DevTools looks up.
+- Direct Sockets traffic is in `events.ndjson` only.
 
 ### Two-phase D-Bus startup
 
