@@ -28,7 +28,8 @@ may use `sudo -n` there, load modules and fill `/tmp`. It has six minutes.
   master, too. To read a finished run with one request, summary and all results:
   `gh run download RUN --name summary`.
 - `gh workflow run repeat.yml -f run=RUN -f cases=PATTERN -f times=7` repeats desktop cases
-  with the programs that a run has built, and says how often each passed. Nothing is
+  with the programs that a run has built, and says how often each passed. `-f beside=2` keeps
+  a second machine busy on the same runner. Nothing is
   compiled for it.
 - To run the failed jobs of a run again: `gh run rerun RUN --failed`.
 

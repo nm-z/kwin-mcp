@@ -1,16 +1,19 @@
 # Runs cases several times with the programs that a run of `desktop tests` has built, each
 # time in a job and a virtual machine of its own. The summary says how often each passed.
 #
-#	gh workflow run repeat.yml -f run=RUN -f cases=PATTERN -f times=7
+#	gh workflow run repeat.yml -f run=RUN -f cases=PATTERN -f times=6 -f beside=2
 #
 # PATTERN is a regular expression for the names of desktop cases in the summary of that run.
+# TIMES is the number of jobs. BESIDE machines run the same cases at the same time on the
+# runner of each job, for a fault that shows only on a busy machine.
 name: repeat cases
 on:
   workflow_dispatch:
     inputs:
       run: {description: The run that has built the programs, required: true}
       cases: {description: A pattern for the cases, required: true}
-      times: {description: How often, required: true, default: '7'}
+      times: {description: The number of jobs, required: true, default: '7'}
+      beside: {description: Machines at the same time in each job, required: true, default: '1'}
 permissions:
   contents: read
   actions: read
@@ -22,6 +25,7 @@ jobs:
       run: ${{ steps.plan.outputs.run }}
       cases: ${{ steps.plan.outputs.cases }}
       times: ${{ steps.plan.outputs.times }}
+      beside: ${{ steps.plan.outputs.beside }}
       numbers: ${{ steps.plan.outputs.numbers }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,8 +35,9 @@ jobs:
           RUN: ${{ inputs.run }}
           CASES: ${{ inputs.cases }}
           TIMES: ${{ inputs.times }}
+          BESIDE: ${{ inputs.beside }}
         run: >
-          jq -nr '"run=\(env.RUN|tonumber)", "cases=\(env.CASES|gsub("[\n\r]"; ""))", "times=\(env.TIMES|tonumber)", "numbers=\([range(1; (env.TIMES|tonumber) + 1)]|tojson)"'
+          jq -nr '"run=\(env.RUN|tonumber)", "cases=\(env.CASES|gsub("[\n\r]"; ""))", "times=\(env.TIMES|tonumber)", "beside=\(env.BESIDE|tonumber)", "numbers=\([range(1; (env.TIMES|tonumber) + 1)]|tojson)"'
           | tee -a "$GITHUB_OUTPUT"
       - id: kept
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -68,16 +73,16 @@ jobs:
       - run: make -f source/ci/Makefile disk
       - env:
           CASES: ${{ needs.plan.outputs.cases }}
-        run: make -f source/ci/Makefile --keep-going run SHARD=1 SHARDS=1
+        run: make -f source/ci/Makefile --jobs=${{ needs.plan.outputs.beside }} --keep-going beside BESIDE=${{ needs.plan.outputs.beside }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: results-${{ matrix.number }}
           path: |
-            results-*.tsv
-            failed
-            ran/**/log
-            ran/**/console
+            at-*/results-*.tsv
+            at-*/failed
+            at-*/ran/**/log
+            at-*/ran/**/console
           retention-days: 14
           overwrite: true
 
@@ -93,4 +98,4 @@ jobs:
         with: {pattern: results-*, path: results}
       - run: |
           echo 'With the programs of run ${{ needs.plan.outputs.run }}' >> "$GITHUB_STEP_SUMMARY"
-          awk -v times=${{ needs.plan.outputs.times }} -f source/ci/repeat.awk results/*/results-*.tsv >> "$GITHUB_STEP_SUMMARY"
+          awk -v times=$((${{ needs.plan.outputs.times }} * ${{ needs.plan.outputs.beside }})) -f source/ci/repeat.awk $(find results -name 'results-*.tsv') >> "$GITHUB_STEP_SUMMARY"

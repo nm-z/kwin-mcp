@@ -17,7 +17,7 @@
 # files of those that did not pass. The log of each case stays in ran/.
 SHELL := /usr/bin/bash
 .SHELLFLAGS := -euo pipefail -c
-.PHONY: plan machine builder programs check disk run summary
+.PHONY: plan machine builder programs check disk run summary beside
 IN_BUILDER = zstd -dc builder.tar.zst | docker load && docker run --user "$$(id -u)" -e HOME=/build -v "$$PWD:/build" -w /build/source builder make -f ci/build.mk
 
 # What a run has to do, as outputs of a job: every case for master and for a batch of
@@ -112,6 +112,14 @@ $(mine):
 	@awk -v name='$(case)' -f source/ci/judge.awk $@/result $@/log > $@/line
 	@cat $@/line | tee -a results-$(SHARD).tsv
 	@grep -q '^ok' $@/line || { mkdir -p $(patsubst ran%,failed%,$(@D)); mv $@ $(patsubst ran%,failed%,$@); }
+
+# The same cases on BESIDE machines at the same time, each in a workspace of its own:
+#	CASES=PATTERN make --jobs=2 -f source/ci/Makefile beside BESIDE=2
+beside: $(if $(BESIDE),$(addprefix beside-,$(shell seq $(BESIDE))))
+beside-%:
+	mkdir -p at-$*
+	ln -s ../source ../machine ../disk ../swap ../cases at-$*/
+	$(MAKE) -C at-$* -f source/ci/Makefile run SHARD=1 SHARDS=1
 
 # summary.md and results.tsv of a run, from what its jobs left. ASKED, COMMIT and CHECK
 # come from the environment.
