@@ -973,9 +973,11 @@ const TEXT_RICH_SNAPSHOT_MAX_NODES: usize = 20_000;
 /// Nodes read at the same time. The application answers the calls one after the
 /// other but need not wait for the next.
 const TEXT_RICH_SNAPSHOT_READS: usize = 64;
-/// Reading the field before the input is part of finding it, and must not use
-/// up TEXT_DISCOVERY_TIMEOUT.
-const TEXT_RICH_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+/// The same before the input, which waits for it. The number of elements decides
+/// whether a field is read, so that a busy machine gives the same result (#1077).
+const TEXT_RICH_SNAPSHOT_MAX_NODES_BEFORE: usize = 5_000;
+/// Ends the read before the input when the application stops answering.
+const TEXT_RICH_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const TEXT_SNAPSHOT_MAX_CHARS: i32 = 262_144;
 const TEXT_SNAPSHOT_MAX_CHARS_USIZE: usize = 262_144;
 const TEXT_WINDOW_BOUNDS_TOLERANCE: f64 = 2.0;
@@ -1089,13 +1091,16 @@ struct DescendantTextSnapshot {
 
 /// Reading the field again does not make it smaller.
 #[derive(Debug)]
-struct RichTextTooLarge;
+struct RichTextTooLarge {
+    max_nodes: usize,
+}
 
 impl std::fmt::Display for RichTextTooLarge {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "the field has more than {TEXT_RICH_SNAPSHOT_MAX_NODES} elements or {TEXT_SNAPSHOT_MAX_CHARS} characters"
+            "the field has more than {} elements or {TEXT_SNAPSHOT_MAX_CHARS} characters",
+            self.max_nodes
         )
     }
 }
@@ -1152,6 +1157,7 @@ async fn rich_text_node(
 async fn descendant_text_snapshot(
     object: &atspi::ObjectRefOwned,
     bus: &zbus::Connection,
+    max_nodes: usize,
 ) -> anyhow::Result<DescendantTextSnapshot> {
     use atspi::proxy::accessible::ObjectRefExt;
     use futures::{StreamExt, TryStreamExt};
@@ -1168,8 +1174,8 @@ async fn descendant_text_snapshot(
     let mut nodes: Vec<(String, String, std::ops::Range<usize>)> = Vec::new();
     while !level.is_empty() {
         let read_before = nodes.len();
-        if read_before + level.len() > TEXT_RICH_SNAPSHOT_MAX_NODES {
-            return Err(RichTextTooLarge.into());
+        if read_before + level.len() > max_nodes {
+            return Err(RichTextTooLarge { max_nodes }.into());
         }
         let read: Vec<_> = futures::stream::iter(level)
             .map(|object| rich_text_node(object, bus))
@@ -1200,7 +1206,7 @@ async fn descendant_text_snapshot(
         if children.is_empty() {
             text_characters = text_characters.saturating_add(text.chars().count());
             if text_characters > TEXT_SNAPSHOT_MAX_CHARS_USIZE {
-                return Err(RichTextTooLarge.into());
+                return Err(RichTextTooLarge { max_nodes }.into());
             }
             snapshot.text.push_str(&rich_text_content(text));
         }
@@ -1823,9 +1829,31 @@ impl TextReceipt {
         if window.title.is_empty() {
             anyhow::bail!("there is no active window");
         }
-        tokio::time::timeout(timeout, Self::discover(address, window, pointer, input))
-            .await
-            .map_err(|_| TextDiscoveryTimedOut(timeout))?
+        let mut receipt =
+            tokio::time::timeout(timeout, Self::discover(address, window, pointer, input))
+                .await
+                .map_err(|_| TextDiscoveryTimedOut(timeout))??;
+        receipt.read_descendants().await;
+        Ok(receipt)
+    }
+
+    /// Reads what the elements of the field hold before the input. It has a time
+    /// of its own: finding the field must not use it up, nor the other way round.
+    async fn read_descendants(&mut self) {
+        let read = tokio::time::timeout(
+            TEXT_RICH_SNAPSHOT_TIMEOUT,
+            descendant_text_snapshot(&self.object, &self.bus, TEXT_RICH_SNAPSHOT_MAX_NODES_BEFORE),
+        )
+        .await;
+        match read {
+            Ok(Ok(snapshot)) => self.initial_descendant_snapshot = Some(snapshot),
+            Ok(Err(error)) => self.initial_descendant_snapshot_error = Some(error.to_string()),
+            Err(_) => {
+                self.initial_descendant_snapshot_error = Some(format!(
+                    "reading the field's elements before the input took longer than {TEXT_RICH_SNAPSHOT_TIMEOUT:?}"
+                ));
+            }
+        }
     }
 
     async fn discover(
@@ -2095,22 +2123,6 @@ impl TextReceipt {
         // transformation from missing or delayed input.
         let blank_line_replacement =
             (initial_blank_line && start == end && !input.is_empty()).then(|| input.to_owned());
-        let (initial_descendant_snapshot, initial_descendant_snapshot_error) =
-            match tokio::time::timeout(
-                TEXT_RICH_SNAPSHOT_TIMEOUT,
-                descendant_text_snapshot(object, bus),
-            )
-            .await
-            {
-                Ok(Ok(snapshot)) => (Some(snapshot), None),
-                Ok(Err(error)) => (None, Some(error.to_string())),
-                Err(_) => (
-                    None,
-                    Some(format!(
-                        "reading the field's elements before the input took longer than {TEXT_RICH_SNAPSHOT_TIMEOUT:?}"
-                    )),
-                ),
-            };
         Ok(Self {
             bus: bus.clone(),
             object: object.clone(),
@@ -2123,8 +2135,8 @@ impl TextReceipt {
             blank_line_replacement,
             placeholder_replacement,
             browser_toolbar,
-            initial_descendant_snapshot,
-            initial_descendant_snapshot_error,
+            initial_descendant_snapshot: None,
+            initial_descendant_snapshot_error: None,
         })
     }
 
@@ -2220,7 +2232,13 @@ impl TextReceipt {
                 }
                 if poll_count == 0 || poll_count % 5 == 4 {
                     field_reads.reads += 1;
-                    match descendant_text_snapshot(&self.object, &self.bus).await {
+                    match descendant_text_snapshot(
+                        &self.object,
+                        &self.bus,
+                        TEXT_RICH_SNAPSHOT_MAX_NODES,
+                    )
+                    .await
+                    {
                         Ok(snapshot) => {
                             field_reads.calls = snapshot.calls;
                             has_embedded_object |= snapshot.has_embedded_object;

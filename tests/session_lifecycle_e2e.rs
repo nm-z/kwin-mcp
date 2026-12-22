@@ -3400,7 +3400,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let first_workdir = workdir(&started);
     let created = client.home.join(".config/google-chrome/Default/Cookies");
@@ -3484,7 +3484,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         5,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let second_workdir = workdir(&started);
     let exported = client.home.join("merged-cookies.sqlite");
@@ -3555,7 +3555,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         8,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let third_workdir = workdir(&started);
     let migrate_schema = "ALTER TABLE cookies ADD COLUMN source_scheme INTEGER NOT NULL DEFAULT 0; UPDATE cookies SET source_scheme=1;";
@@ -3605,7 +3605,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         11,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let startup_cookie_errors = started["result"]["structuredContent"]["cookie_errors"]
         .as_array()
@@ -3636,7 +3636,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         13,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let fifth_workdir = workdir(&started);
     let refreshed = client.home.join("refreshed-host-cookie.sqlite");
@@ -3674,7 +3674,7 @@ fn browser_cookies_continue_across_sessions_without_host_writes() {
         &mut client,
         16,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let sixth_workdir = workdir(&started);
     let cookie_state = client.home.join(".local/state/kwin-mcp/browser-cookies");
@@ -3774,7 +3774,7 @@ fn browser_cookies_snapshot_concurrent_wal_commits_and_checkpoints() {
             &mut client,
             10 + cycle * 10,
             "session_start",
-            json!({"width":800,"height":600}),
+            json!({"width":800,"height":600,"host_browser_profile":true}),
         );
         let session_workdir = workdir(&started);
         let exported = client.home.join(format!("wal-snapshot-{cycle}.sqlite"));
@@ -3835,7 +3835,7 @@ fn browser_cookies_snapshot_concurrent_wal_commits_and_checkpoints() {
         &mut client,
         60,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let session_workdir = workdir(&started);
     call_tool(&mut client, 61, "session_stop", json!({}));
@@ -3889,14 +3889,14 @@ fn browser_cookie_deletion_survives_stale_sessions_and_expiry_is_pruned() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let a_id = session_handle(&a);
     let b = call_tool(
         &mut client,
         3,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let b_id = session_handle(&b);
     let quoted_database = shlex::try_quote(&database.display().to_string())
@@ -3973,7 +3973,7 @@ fn browser_cookie_deletion_survives_stale_sessions_and_expiry_is_pruned() {
         &mut client,
         9,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let c_id = session_handle(&c);
     let exported = client.home.join("after-deletion.sqlite");
@@ -4025,7 +4025,7 @@ fn browser_cookie_deletion_survives_stale_sessions_and_expiry_is_pruned() {
         &mut client,
         13,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let d_id = session_handle(&d);
     let recreated_copy = client.home.join("recreated-cookie.sqlite");
@@ -4157,7 +4157,7 @@ fn session_reads_host_live_sqlite_through_read_only_mounts() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     let workdir = workdir(&started);
     let report = workdir.join("sqlite-check.txt");
@@ -5296,11 +5296,11 @@ fn session_kwallet_is_session_local_and_never_opens_host_handles() {
         &mut client,
         2,
         "session_start",
-        json!({"width":800,"height":600}),
+        json!({"width":800,"height":600,"host_browser_profile":true}),
     );
     assert_eq!(
         started["result"]["structuredContent"]["wallet"]["mode"],
-        json!("session-local copy"),
+        json!("browser keys only"),
         "{started}"
     );
     let workdir = workdir(&started);
