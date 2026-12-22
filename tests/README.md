@@ -29,13 +29,25 @@ the same way.
 
 `tests/host_keys_e2e.rs` starts sessions of a user with made-up keys (#1147): a private
 HOME with a file for each name of `host_keys_for`, an SSH agent and an SSH server of
-its own, and a socket and a live database at the top of HOME, for which a session gets
-a bind of all of HOME. A session that names nothing must find no key on any path, and
+its own, and a live database at the top of HOME, for which a session gets a bind of
+all of HOME. A session that names nothing must find no key on any path, and
 `git` over SSH must say that the key is missing; one that names `ssh` must reach the
 repository through the agent and find no other key. One case mounts something below
 HOME in a user namespace, and one looks in a session for the socket of the systemd user
 manager, which the machine must have. A case without a desktop reads the texts. Run
 it the same way.
+
+`tests/host_sockets_e2e.rs` starts sessions of a user with made-up host programs that
+listen at a socket in each kind of place: at the top of HOME, in a folder of it, in a
+folder shared with `host_write_paths`, beside a live database, in the runtime
+directory, and outside of both. A program in the session tries to connect to every
+socket the host lists and to every one that it finds itself, and `SO_PEERCRED` tells
+whether a program of the host answers. A session that names nothing in `host_sockets`
+must reach Avahi and no other, and a program there must be able to listen under the
+name of a hidden socket; one that names a socket, a folder and a socket in a shared
+folder must reach those and no other, also after the program in the folder has started
+again. A third case reads the refusals. Against a server from before `host_sockets`
+the first case fails and lists the sockets that answered. Run it the same way.
 
 `remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
 gives a server a list of three machines (itself, a listener on loopback, and a
@@ -209,7 +221,7 @@ and removed afterward; no desktop is started.
 In the other three the stand-in waits while the test removes a folder of
 host sockets, the folder of a live database, or a masked socket, as another
 program may while a desktop starts, and then runs the real program: the desktop
-starts without it, and every other socket of the host's desktop keeps its mask.
+starts without it, and every other socket of the host keeps its mask.
 Each does so once at `pasta`, before the host's folders are taken, and once at
 `bwrap`, after that. Those three need KWin.
 
@@ -542,6 +554,8 @@ KWIN_MCP_E2E=1 cargo test --release --test viewer_target_e2e -- --ignored --test
 `the_viewer_names_a_screencast_node_that_is_in_another_pipewire_daemon` starts
 two private PipeWire daemons with their own WirePlumber and a bare
 `kwin_wayland --virtual`, so it needs `pipewire`, `wireplumber` and
-`dbus-run-session` on PATH. `a_confined_server_links_no_host_socket_and_its_viewer_opens`
+`dbus-run-session` on PATH. `a_viewer_opens_on_a_session_that_named_no_host_socket`
+has a program of the host listen in the runtime directory, finds no link to it in the
+session, and opens the viewer. `a_confined_server_links_no_host_socket_and_its_viewer_opens`
 runs the server under `unshare --user --map-current-user`, which needs
 unprivileged user namespaces.

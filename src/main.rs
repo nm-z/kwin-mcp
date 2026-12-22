@@ -304,6 +304,7 @@ mod graphics_cards;
 mod host_environment;
 mod host_folders;
 mod host_keys;
+mod host_sockets;
 mod input_bridge;
 mod kwin_discovery;
 mod loopback_forward;
@@ -4464,12 +4465,13 @@ const STAGING_BUDGET_EXEMPT_BYTES: u64 = 4 * 1024 * 1024;
 /// KWallet), gnome-keyring's control and PKCS#11 sockets, and p11-kit's. Through the
 /// others a program starts another one outside the session, with all of the user's
 /// files: systemd's user manager and container engines, whose folders below HOME
-/// are in `host_keys`. Sockets from them are never exposed, and the parent bind that
-/// carries sibling sockets masks them.
+/// are in `host_keys`. `host_sockets` cannot name one of them.
 const HOST_SECRET_ENTRIES: &[&str] = &[
     "bus",
     "keyring",
     "p11-kit",
+    "kwallet5.socket",
+    "kwallet6.socket",
     "systemd",
     "podman",
     "docker",
@@ -4776,6 +4778,7 @@ fn compact_session_result(payload: &mut serde_json::Value) {
             "chrome_profiles",
             "cookie_errors",
             "host_write_paths",
+            "host_sockets",
             "host_loopback_warning",
             "host_access",
             "serial_devices",
@@ -4875,28 +4878,24 @@ struct OverlayPlan {
     staging_root: Option<PathBuf>,
     overlays: Vec<OverlayMount>,
     read_only_binds: Vec<PathBuf>,
-    socket_binds: Vec<PathBuf>,
-    /// Names that must stay hidden through aliases and HOME paths: the sockets of
-    /// the host's desktop, and the user's key files and agents (`host_keys`).
-    graphical_socket_paths: Vec<PathBuf>,
+    /// The sockets and folders of sockets that the session gets under names of
+    /// their own (`HOST_SOCKET_ROOT`), to which its paths are links.
+    socket_binds: Vec<host_sockets::Shown>,
+    /// What no bind of a host folder may show: every other socket of the host
+    /// (`host_sockets`), and the user's key files and agents (`host_keys`).
+    hidden_paths: Vec<PathBuf>,
     /// Those of them that the session sees as absent (see `hide_host_socket`).
     absent_socket_paths: Vec<PathBuf>,
     /// Directory binds preserve SQLite sidecar name lookup across WAL rotation.
     sqlite_binds: Vec<PathBuf>,
     sqlite_access: SqliteAccessReport,
-    sqlite_blocked_sockets: Vec<PathBuf>,
     socket_links: SocketLinks,
-    /// The host user runtime directory, when sockets from it are exposed. Its
-    /// secret-bearing entries (HOST_SECRET_ENTRIES) are masked in the session.
-    host_runtime: Option<PathBuf>,
     /// Directories the session sees as empty tmpfs; the host copies stay hidden.
     empty_dirs: Vec<PathBuf>,
     /// The layers on the session's disk that `empty_dirs` entries of the same
     /// path get instead of a tmpfs: a browser can fill its profile with more
     /// than belongs in memory.
     disk_dirs: Vec<OverlayMount>,
-    /// Key files outside HOME, which no layer of the session covers.
-    masked_files: Vec<PathBuf>,
     /// The SSH agent as the session reaches it, where `host_keys` lends it.
     ssh_agent: Option<PathBuf>,
     oversized_read_only_files: Vec<PathBuf>,
@@ -4970,7 +4969,20 @@ impl OverlayPlan {
     /// `target` is HOME.
     fn host_folders(&self, target: &Path) -> Vec<host_folders::Folder> {
         use host_folders::{Folder, Kind, place};
-        let mut folders = Vec::new();
+        // The host's root shows what no layer and no directory of the session covers.
+        let mut folders = vec![Folder {
+            kind: Kind::Shown,
+            source: PathBuf::from("/"),
+            place: PathBuf::from(host_folders::ROOT),
+            same_as: None,
+            masks: self
+                .hidden_paths
+                .iter()
+                .filter(|path| host_sockets::in_root(path, target))
+                .filter_map(|path| path.strip_prefix("/").ok())
+                .map(Path::to_path_buf)
+                .collect(),
+        }];
         for (index, overlay) in self.overlays.iter().enumerate() {
             folders.push(Folder {
                 kind: Kind::Layer,
@@ -4981,7 +4993,7 @@ impl OverlayPlan {
             });
         }
         for (index, folder) in self.read_only_binds.iter().enumerate() {
-            let masks = entries_in(folder, &[&self.graphical_socket_paths]);
+            let masks = entries_in(folder, &[&self.hidden_paths]);
             if !masks.is_empty() {
                 folders.push(Folder {
                     kind: Kind::Shown,
@@ -4999,10 +5011,7 @@ impl OverlayPlan {
                 place: place(host_folders::SHARED, index),
                 same_as: None,
                 // Sharing state must not also reconnect host application sockets.
-                masks: entries_in(
-                    folder,
-                    &[&self.sqlite_blocked_sockets, &self.graphical_socket_paths],
-                ),
+                masks: entries_in(folder, &[&self.hidden_paths]),
             });
         }
         for (index, folder) in self.sqlite_binds.iter().enumerate() {
@@ -5014,29 +5023,25 @@ impl OverlayPlan {
                     source: folder.clone(),
                     place: place(host_folders::DATABASES, index),
                     same_as: None,
-                    masks: entries_in(folder, &[&self.sqlite_blocked_sockets, &self.empty_dirs]),
+                    masks: entries_in(folder, &[&self.hidden_paths, &self.empty_dirs]),
                 });
             }
         }
-        for (index, folder) in self.socket_binds.iter().enumerate() {
-            if self.hidden(folder) {
-                continue;
-            }
-            let mut masks = entries_in(folder, &[&self.graphical_socket_paths, &self.empty_dirs]);
-            if self.host_runtime.as_ref() == Some(folder) {
-                masks.extend(
-                    HOST_SECRET_ENTRIES
-                        .iter()
-                        .chain(HOST_MEDIA_ENTRIES)
-                        .map(PathBuf::from),
-                );
-            }
+        for (index, shown) in self.socket_binds.iter().enumerate() {
             folders.push(Folder {
-                kind: Kind::Shown,
-                source: folder.clone(),
+                kind: if shown.folder {
+                    Kind::Shown
+                } else {
+                    Kind::Socket
+                },
+                source: shown.source.clone(),
                 place: place(host_folders::SOCKETS, index),
                 same_as: None,
-                masks,
+                masks: if shown.folder {
+                    entries_in(&shown.source, &[&self.hidden_paths, &self.empty_dirs])
+                } else {
+                    Vec::new()
+                },
             });
         }
         folders
@@ -5069,7 +5074,7 @@ impl OverlayPlan {
             overlay.add_bwrap_args(&held(host_folders::LAYERS, index), command);
         }
         for (index, path) in self.read_only_binds.iter().enumerate() {
-            let source = if entries_in(path, &[&self.graphical_socket_paths]).is_empty() {
+            let source = if entries_in(path, &[&self.hidden_paths]).is_empty() {
                 path.clone()
             } else {
                 held(host_folders::MOUNTS, index)
@@ -5103,12 +5108,11 @@ impl OverlayPlan {
         ] {
             command.arg("--ro-bind").arg(stage.join(folders)).arg(alias);
         }
-        // A read-only bind still permits Unix socket IPC. Hide graphical
-        // sockets at their ordinary HOME paths as well as in the aliases
-        // above; in split overlays those paths may come from the lower layer.
-        // The masks in a host folder that no overlay covers come with it.
-        for path in self.graphical_socket_paths.iter().filter(|path| {
+        // What is hidden below HOME and could not be made absent there. The masks
+        // in a host folder that no overlay covers come with it.
+        for path in self.hidden_paths.iter().filter(|path| {
             path.starts_with(target)
+                && !self.hidden(path)
                 && !self.absent_socket_paths.contains(path)
                 && !self
                     .read_only_binds
@@ -5116,9 +5120,6 @@ impl OverlayPlan {
                     .chain(&self.host_write_paths)
                     .any(|folder| path.starts_with(folder))
         }) {
-            command.arg("--ro-bind-try").arg("/dev/null").arg(path);
-        }
-        for path in &self.masked_files {
             command.arg("--ro-bind-try").arg("/dev/null").arg(path);
         }
     }
@@ -5207,162 +5208,151 @@ impl OverlayPlan {
         }
     }
 
-    fn expose_sockets(
+    /// Gives the session the sockets of the host that it asked for, and takes every
+    /// other one that is there now out of its reach (see `host_sockets`).
+    fn share_sockets(
         &mut self,
         target: &Path,
-        host_runtime: &Path,
-        isolated_runtime: &Path,
+        places: &host_sockets::Places,
+        named: &[PathBuf],
         inventory: &HostProcessInventory,
         keys: &host_keys::Hidden,
         service: &KwinMcp,
     ) -> anyhow::Result<()> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let canonical_target = std::fs::canonicalize(target)?;
-        let canonical_runtime = std::fs::canonicalize(host_runtime)?;
-        let current_uid = procfs::process::Process::myself()?.uid()?;
-        self.host_runtime = Some(canonical_runtime.clone());
-        let socket_inventory = procfs::net::unix()?;
-        self.graphical_socket_paths = socket_inventory
-            .iter()
-            .filter(|entry| inventory.graphical(entry.inode))
-            .filter_map(|entry| entry.path.as_ref())
-            // Other servers' control sockets reject peers from another PID
-            // namespace, so they need no mask.
-            .filter(|path| !is_session_control_socket(path) && !keys.lends(path))
-            .flat_map(|path| {
-                let mut names = vec![path.clone()];
-                if let Ok(canonical) = std::fs::canonicalize(path) {
-                    names.push(canonical);
-                }
-                names
-            })
-            .collect();
-        self.graphical_socket_paths.sort();
-        self.graphical_socket_paths.dedup();
-        self.read_only_binds
-            .retain(|mount| !self.graphical_socket_paths.contains(mount));
+        use std::os::unix::fs::MetadataExt;
+        let mut sockets = host_sockets::Sockets::default();
+        for entry in procfs::net::unix()? {
+            let Some(path) = entry.path else {
+                continue;
+            };
+            // The look at the file is the call that stalls on a hung mount, so a
+            // blocked start names the socket it was checking.
+            service.record_start_stage(format!("checking host socket {}", path.display()));
+            let listens = entry.state == procfs::net::UnixState::UNCONNECTED;
+            sockets.add(&path, listens, inventory.graphical(entry.inode));
+        }
+        sockets.add_renamed();
+        let kept_out = |path: &Path| {
+            if places
+                .in_runtime(path)
+                .is_some_and(hidden_host_runtime_entry)
+            {
+                Some(
+                    "is for no session: it leads to the user's bus, keyring or wallet, to the host's sound, or to programs outside the session",
+                )
+            } else if keys.covers(path) {
+                Some(
+                    "belongs to the user's keys, which host_keys_for gives, or to a container engine, which no session gets",
+                )
+            } else if self.hidden(path) {
+                Some("lies in a folder that the session sees empty")
+            } else {
+                None
+            }
+        };
+        let desktop = if inventory.descriptors_hidden {
+            "may be a socket of the host's desktop: this server is not allowed to see which program holds it"
+        } else {
+            "is held by a program of the host's desktop"
+        };
+        let mut shown = sockets
+            .named(named, places, &kept_out, desktop)
+            .map_err(anyhow::Error::msg)?;
+        // The agents of the keys that the session asked for.
+        for (real, desktop) in sockets.listening() {
+            let own = std::fs::metadata(real)
+                .is_ok_and(|file| file.uid() == nix::unistd::geteuid().as_raw());
+            let place = places.in_session(real).filter(|_| {
+                !places
+                    .in_runtime(real)
+                    .is_some_and(hidden_host_runtime_entry)
+            });
+            let agent = own && keys.lends(real);
+            let place = if agent {
+                // One that lies elsewhere has a name in the runtime directory.
+                let place = place.unwrap_or_else(|| places.own_runtime(host_keys::AGENT_LINK));
+                self.ssh_agent = Some(place.clone());
+                Some(place)
+            } else {
+                place.filter(|_| own && keys.gives(real) && !keys.covers(real) && !desktop)
+            };
+            if let Some(place) = place
+                && !shown.iter().any(|one| one.has(real))
+            {
+                shown.push(host_sockets::Shown::one(real.to_path_buf(), place));
+            }
+        }
+        self.hidden_paths = sockets.hidden(&shown, places);
         self.absent_socket_paths = self
-            .graphical_socket_paths
+            .hidden_paths
             .iter()
-            .filter(|path| path.starts_with(target) && self.hide_host_socket(target, path))
+            .filter(|path| {
+                path.starts_with(target)
+                    && !self.hidden(path)
+                    && self.hide_host_socket(target, path)
+            })
             .cloned()
             .collect();
-        // Read-only data mounts still permit socket IPC; hide these names
-        // through SQLite aliases and retain the separate helper socket policy.
-        self.sqlite_blocked_sockets = socket_inventory
-            .iter()
-            .filter_map(|entry| entry.path.as_ref().filter(|path| path.is_absolute()))
-            .flat_map(|path| {
-                let mut names = vec![path.clone()];
-                if let Ok(canonical) = std::fs::canonicalize(path)
-                    && let Ok(relative) = canonical.strip_prefix(&canonical_target)
-                {
-                    names.push(target.join(relative));
-                }
-                names
-            })
-            .collect();
-        self.sqlite_blocked_sockets.sort();
-        self.sqlite_blocked_sockets.dedup();
-        let mut sockets: Vec<(PathBuf, PathBuf, PathBuf)> = socket_inventory
-            .into_iter()
-            .filter_map(|entry| {
-                if entry.state != procfs::net::UnixState::UNCONNECTED {
-                    return None;
-                }
-                let path = entry.path?;
-                // The stat below is the call that stalls on a hung mount, so
-                // a blocked start names the socket it was checking.
-                service.record_start_stage(format!("checking host socket {}", path.display()));
-                let parent = std::fs::canonicalize(path.parent()?).ok()?;
-                let metadata = std::fs::metadata(&path).ok()?;
-                if metadata.uid() != current_uid
-                    || !metadata.file_type().is_socket()
-                    || keys.covers(&path)
-                    || keys.covers(&parent)
-                    || (inventory.graphical(entry.inode) && !keys.lends(&path))
-                {
-                    return None;
-                }
-                if path.starts_with(target) && parent.starts_with(&canonical_target) {
-                    Some((path.clone(), parent, path))
-                } else if path.starts_with(host_runtime)
-                    && parent.starts_with(&canonical_runtime)
-                    && !path
-                        .strip_prefix(host_runtime)
-                        .is_ok_and(hidden_host_runtime_entry)
-                {
-                    Some((
-                        path.clone(),
-                        parent,
-                        isolated_runtime.join(path.strip_prefix(host_runtime).ok()?),
-                    ))
-                } else if keys.lends(&path) {
-                    Some((path, parent, isolated_runtime.join(host_keys::AGENT_LINK)))
-                } else {
-                    None
-                }
-            })
-            .filter(|(path, _, _)| {
-                !self
-                    .host_write_paths
-                    .iter()
-                    .any(|shared| path.starts_with(shared))
-                    && !self
-                        .read_only_binds
-                        .iter()
-                        .any(|mount| path != mount && path.starts_with(mount))
-            })
-            .collect();
-        sockets.sort();
-        sockets.dedup();
-        for (path, parent, destination) in sockets {
-            self.read_only_binds.retain(|mount| mount != &path);
-            let index = self
-                .socket_binds
+        for one in shown {
+            // In a folder shared with the host, and in a mount below HOME, the
+            // session has the socket at its own path.
+            if self
+                .host_write_paths
                 .iter()
-                .position(|bind| bind == &parent)
-                .unwrap_or_else(|| {
-                    let index = self.socket_binds.len();
-                    self.socket_binds.push(parent);
-                    index
-                });
-            if keys.lends(&path) {
-                self.ssh_agent = Some(destination.clone());
+                .chain(&self.read_only_binds)
+                .any(|folder| {
+                    one.links
+                        .iter()
+                        .all(|(_, session)| session.starts_with(folder))
+                })
+            {
+                continue;
             }
-            let link = if path.starts_with(target) {
-                let mount = self
-                    .overlays
-                    .iter()
-                    .filter(|overlay| path.starts_with(&overlay.destination))
-                    .max_by_key(|overlay| overlay.destination.components().count());
-                if let Some(overlay) = mount {
-                    overlay.upper.join(path.strip_prefix(&overlay.destination)?)
+            let bound = Path::new(HOST_SOCKET_ROOT).join(self.socket_binds.len().to_string());
+            for (relative, session) in &one.links {
+                let generated = if one.folder {
+                    bound.join(relative)
                 } else {
-                    self.staging_root
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("no overlay for {}", path.display()))?
-                        .join(path.strip_prefix(target)?)
-                }
-            } else {
-                destination
-            };
-            std::fs::create_dir_all(
-                link.parent()
-                    .ok_or_else(|| anyhow::anyhow!("no parent for {}", link.display()))?,
-            )?;
-            let generated = PathBuf::from(format!("{HOST_SOCKET_ROOT}/{index}")).join(
-                path.file_name()
-                    .ok_or_else(|| anyhow::anyhow!("unnamed socket {}", path.display()))?,
-            );
-            match std::fs::symlink_metadata(&link) {
-                Ok(_) => anyhow::bail!("refusing to replace {}", link.display()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                    bound.clone()
+                };
+                self.link_socket(target, session, generated)?;
             }
-            std::os::unix::fs::symlink(&generated, &link)?;
-            self.socket_links.0.push((link, generated));
+            self.socket_binds.push(one);
         }
+        Ok(())
+    }
+
+    /// Makes `session`, a path in HOME or in the session's runtime directory, a link
+    /// to `generated`.
+    fn link_socket(
+        &mut self,
+        target: &Path,
+        session: &Path,
+        generated: PathBuf,
+    ) -> anyhow::Result<()> {
+        let link = if let Ok(relative) = session.strip_prefix(target) {
+            match self.upper_path(session) {
+                Some((upper, _)) => upper,
+                None => self
+                    .staging_root
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no overlay for {}", session.display()))?
+                    .join(relative),
+            }
+        } else {
+            session.to_path_buf()
+        };
+        std::fs::create_dir_all(
+            link.parent()
+                .ok_or_else(|| anyhow::anyhow!("no parent for {}", link.display()))?,
+        )?;
+        match std::fs::symlink_metadata(&link) {
+            Ok(_) => anyhow::bail!("refusing to replace {}", link.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        std::os::unix::fs::symlink(&generated, &link)?;
+        self.socket_links.0.push((link, generated));
         Ok(())
     }
 }
@@ -5509,7 +5499,7 @@ fn host_process_inventory(
     let descriptors_hidden = descriptors_hidden(readable, refused);
     if descriptors_hidden {
         eprintln!(
-            "session_start: {refused} of the user's processes hide their descriptors from this server and {readable} show them (a confined launcher: a Landlock domain or a user namespace); no host socket can be told from a desktop socket, so the session gets none"
+            "session_start: {refused} of the user's processes hide their descriptors from this server and {readable} show them (a confined launcher: a Landlock domain or a user namespace); no host socket can be told from a desktop socket, so host_sockets can name none"
         );
     }
     Ok(HostProcessInventory {
@@ -5721,7 +5711,8 @@ fn prepare_split_overlay_directory(
                     Err(error) => return Err(error.into()),
                 }
             }
-        } else {
+        } else if !std::os::unix::fs::FileTypeExt::is_socket(&file_type) {
+            // A socket is there only when the session asked for it (`host_sockets`).
             read_only_binds.push(source);
         }
     }
@@ -5761,16 +5752,13 @@ fn prepare_overlay_plan(
             overlays: vec![overlay],
             read_only_binds: excluded_mounts,
             socket_binds: Vec::new(),
-            graphical_socket_paths: Vec::new(),
+            hidden_paths: Vec::new(),
             absent_socket_paths: Vec::new(),
             sqlite_binds: Vec::new(),
             sqlite_access: SqliteAccessReport::default(),
-            sqlite_blocked_sockets: Vec::new(),
             socket_links: SocketLinks::default(),
-            host_runtime: None,
             empty_dirs: Vec::new(),
             disk_dirs: Vec::new(),
-            masked_files: Vec::new(),
             ssh_agent: None,
             oversized_read_only_files: Vec::new(),
         });
@@ -5824,16 +5812,13 @@ fn prepare_overlay_plan(
         overlays,
         read_only_binds,
         socket_binds: Vec::new(),
-        graphical_socket_paths: Vec::new(),
+        hidden_paths: Vec::new(),
         absent_socket_paths: Vec::new(),
         sqlite_binds: Vec::new(),
         sqlite_access: SqliteAccessReport::default(),
-        sqlite_blocked_sockets: Vec::new(),
         socket_links: SocketLinks::default(),
-        host_runtime: None,
         empty_dirs: Vec::new(),
         disk_dirs: Vec::new(),
-        masked_files: Vec::new(),
         ssh_agent: None,
         oversized_read_only_files,
     })
@@ -6753,6 +6738,8 @@ struct HostViewOptions {
     host_browser_profile: bool,
     /// The keys of the user that the session asked for.
     host_keys_for: Vec<host_keys::Keys>,
+    /// The sockets of the host that the session asked for.
+    host_sockets: Vec<PathBuf>,
 }
 
 fn prepare_host_view(
@@ -6768,6 +6755,7 @@ fn prepare_host_view(
         disk_min_free,
         host_browser_profile,
         host_keys_for,
+        host_sockets,
     } = options;
     let hidden_browsers = if host_browser_profile {
         Vec::new()
@@ -6874,16 +6862,9 @@ fn prepare_host_view(
     service.host_step("taking the user's keys out of the session")?;
     keys.hide_directories(&mut overlay_plan, target, &disk)?;
     service.host_step("reading host unix sockets (/proc/net/unix)")?;
-    overlay_plan
-        .expose_sockets(
-            target,
-            host_runtime,
-            host_xdg_dir,
-            &inventory,
-            &keys,
-            service,
-        )
-        .map_err(|e| anyhow::anyhow!("expose host sockets: {e:#}"))?;
+    let places = host_sockets::Places::new(target, host_runtime, host_xdg_dir)
+        .map_err(|e| anyhow::anyhow!("resolve HOME and the runtime directory: {e}"))?;
+    overlay_plan.share_sockets(target, &places, &host_sockets, &inventory, &keys, service)?;
     keys.hide_files(&mut overlay_plan, target);
     service.host_step("preparing live SQLite access modes")?;
     bind_live_sqlite(
@@ -16573,7 +16554,15 @@ fn invisible_launch_path(path_error_file: &Path) -> Option<McpError> {
     // The marker lives in the session workdir, which is host_shared_dir: the
     // one host directory the session sees at the same path.
     let shared = path_error_file.parent();
+    let socket = |path: &str| {
+        !path.starts_with("/tmp/")
+            && std::fs::metadata(path)
+                .is_ok_and(|file| std::os::unix::fs::FileTypeExt::is_socket(&file.file_type()))
+    };
     let detail = match shared {
+        _ if socket(&path) => {
+            "it is a socket of a host program, which a session has only when session_start names it in host_sockets".to_owned()
+        }
         _ if Path::new(&path).starts_with("/dev") => {
             "of the host's device nodes the session shows its serial devices (every tty of a serial driver, and the /dev/serial links) and no others".to_owned()
         }
@@ -17592,6 +17581,12 @@ struct SessionStartParams {
     /// only what the task needs, such as ["ssh"].
     #[serde(default)]
     host_keys_for: Vec<host_keys::Keys>,
+    /// Unix sockets of host programs that the session gets: absolute paths below
+    /// HOME or the runtime directory, each a socket, or a folder of sockets, which
+    /// also follows a program that makes its socket anew. Default []: none. The
+    /// session has a bus, display and sound of its own.
+    #[serde(default)]
+    host_sockets: Vec<PathBuf>,
     /// maximized (default) maximizes every new window when it maps. native
     /// leaves windows at the size their app requests, so a relaunched app
     /// reopens at its own size. Both modes disable window decorations.
@@ -17620,7 +17615,8 @@ struct SessionStartParams {
     /// HOME itself and symlinked paths are rejected. Selections cannot overlap
     /// browser profiles/cache, saved browser cookies, session storage, wallet or
     /// keyring files, or host runtime.
-    /// Existing host Unix sockets in these directories remain blocked.
+    /// Host Unix sockets in these directories stay blocked unless host_sockets
+    /// names them.
     host_write_paths: Option<Vec<PathBuf>>,
     /// true copies every unlocked item of the user's KWallet and Secret Service,
     /// secrets included, for all programs of the session. Only for a program that
@@ -18624,7 +18620,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The user's keyring and keys stay out: host_secrets=true copies the keyring, host_keys_for=[\"ssh\"] gives keys (git push). Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: host-facing sockets and output go there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The user's keyring and keys stay out: host_secrets=true copies the keyring, host_keys_for=[\"ssh\"] gives keys (git push). Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: host-facing sockets and output go there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private. host_sockets names the host Unix sockets a session gets; default none. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
     )]
     async fn session_start(
         &self,
@@ -18962,6 +18958,7 @@ impl KwinMcp {
             }
         }
         let host_write_paths = params.host_write_paths.unwrap_or_default();
+        let host_sockets = params.host_sockets.clone();
         let host_secrets = params.host_secrets;
         let disk_min_free = match params.disk_min_free_mib {
             None => SESSION_DISK_MIN_FREE,
@@ -18991,6 +18988,7 @@ impl KwinMcp {
                             disk_min_free,
                             host_browser_profile,
                             host_keys_for,
+                            host_sockets,
                         },
                     )
                 },
@@ -20257,6 +20255,7 @@ impl KwinMcp {
             "cookie_errors": cookie_errors,
             "host_access": host_access,
             "host_write_paths": host_write_paths,
+            "host_sockets": params.host_sockets,
             "host_loopback_warning": host_loopback_warning,
             "serial_devices": serial_devices::report(&serial),
             "serial_warning": serial_warning,
@@ -37018,6 +37017,7 @@ mod chrome_profile_tests {
 #[cfg(test)]
 mod session_reach_tests {
     use super::host_folders::Kind;
+    use super::host_sockets::Shown;
     use super::{is_home_view, mdns_socket_bind, prepare_overlay_plan};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
@@ -37128,7 +37128,7 @@ mod session_reach_tests {
         // its type, and a build directory can be too long for a socket address.
         std::fs::write(&socket, b"")?;
         let mut plan = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[], &[])?;
-        plan.graphical_socket_paths = vec![socket.clone()];
+        plan.hidden_paths = vec![socket.clone()];
         let mask = |plan: &super::OverlayPlan| {
             let mut command = std::process::Command::new("bwrap");
             plan.add_bwrap_args(&mut command, &home, &[], &root.join("stage"));
@@ -37205,13 +37205,23 @@ mod session_reach_tests {
             &[],
             &[],
         )?;
-        let desktop = runtime.join("desktop.sock");
-        plan.graphical_socket_paths = vec![desktop.clone(), shared.join("app.sock")];
-        plan.sqlite_blocked_sockets = vec![databases.join("a.sock"), desktop];
+        plan.hidden_paths = vec![
+            runtime.join("other.sock"),
+            shared.join("app.sock"),
+            databases.join("a.sock"),
+            PathBuf::from("/var/lib/service/b.sock"),
+        ];
         plan.empty_dirs = vec![databases.join("private"), home.join("hidden")];
         plan.sqlite_binds = vec![databases.clone(), home.join("hidden/program")];
-        plan.socket_binds = vec![runtime.clone()];
-        plan.host_runtime = Some(runtime.clone());
+        let (named, tool) = (runtime.join("named.sock"), runtime.join("tool"));
+        plan.socket_binds = vec![
+            Shown::one(named.clone(), PathBuf::from("/session/named.sock")),
+            Shown {
+                source: tool.clone(),
+                folder: true,
+                links: Vec::new(),
+            },
+        ];
 
         let mut command = std::process::Command::new("bwrap");
         plan.add_bwrap_args(&mut command, &home, &[], &stage);
@@ -37233,16 +37243,15 @@ mod session_reach_tests {
             .into_iter()
             .map(|folder| (folder.kind, folder.source, folder.same_as, folder.masks))
             .collect();
-        let mut hidden_names = vec![PathBuf::from("desktop.sock")];
-        hidden_names.extend(
-            ["bus", "keyring", "p11-kit"]
-                .into_iter()
-                .chain(["pipewire-0", "pipewire-0-manager", "pulse"])
-                .map(PathBuf::from),
-        );
         assert_eq!(
             held,
             [
+                (
+                    Kind::Shown,
+                    PathBuf::from("/"),
+                    None,
+                    vec![PathBuf::from("var/lib/service/b.sock")]
+                ),
                 // An empty HOME would go unnoticed, so this one is checked.
                 (Kind::Layer, home.clone(), Some(home), vec![]),
                 (Kind::Shared, shared, None, vec![PathBuf::from("app.sock")]),
@@ -37252,7 +37261,9 @@ mod session_reach_tests {
                     None,
                     vec![PathBuf::from("a.sock"), PathBuf::from("private")]
                 ),
-                (Kind::Shown, runtime, None, hidden_names),
+                // A named socket is taken without its folder, so it needs no mask.
+                (Kind::Socket, named, None, vec![]),
+                (Kind::Shown, tool, None, vec![]),
             ]
         );
         std::fs::remove_dir_all(root)?;

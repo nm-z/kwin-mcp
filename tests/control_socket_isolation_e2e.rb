@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # Control sockets (#597): sessions start while other kwin-mcp control sockets
 # appear and disappear, and a process inside a session cannot use a server's
-# control socket even though it is no longer masked.
+# control socket, even one that session_start names in host_sockets.
 require 'fileutils'
 require 'json'
 require 'open3'
@@ -62,18 +62,20 @@ Dir.mktmpdir('k597-', ENV.fetch('KWIN_MCP_TEST_TMPDIR', '/var/tmp')) do |home|
   begin
     rpc.call('initialize', {protocolVersion: '2024-11-05', capabilities: {}, clientInfo: {name: 'control-socket', version: '1'}})
     input.puts(JSON.generate(jsonrpc: '2.0', method: 'notifications/initialized')); input.flush
+    own = File.join(runtime, "kwin-mcp-control-#{process.pid}.sock")
+    raise "server control socket missing: #{own}" unless File.socket?(own)
     5.times do |attempt|
-      started = call.('session_start', {width: 800, height: 600})
+      # A session gets the control socket only by name.
+      named = attempt.zero? ? {host_sockets: [own]} : {}
+      started = call.('session_start', {width: 800, height: 600, **named})
       raise "start #{attempt + 1} failed during socket churn: #{started['error'] || started}" if started['error'] || started.dig('result', 'isError')
       sessions << started.dig('result', 'structuredContent', 'session_id')
     end
     churn_stop = true
     churn.join
-    own = File.join(runtime, "kwin-mcp-control-#{process.pid}.sock")
-    raise "server control socket missing: #{own}" unless File.socket?(own)
-    # From inside the session, reach the server's control socket through the
-    # read-only runtime alias and try an MCP initialize.
-    probe = 'for s in /run/kwin-mcp-host-sockets/*/kwin-mcp-control-' + process.pid.to_s + '.sock; do ' \
+    # From inside the session, reach the server's control socket under its name
+    # there and try an MCP initialize.
+    probe = 'for s in "$XDG_RUNTIME_DIR"/kwin-mcp-control-' + process.pid.to_s + '.sock; do ' \
             "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"inside\",\"version\":\"1\"}}}' " \
             "| timeout 5 socat -t2 - UNIX-CONNECT:\"$s\"; echo \"path=$s status=$?\"; done"
     launched = call.('launch_app', {session_id: sessions.first, command: probe, expect_window: false})

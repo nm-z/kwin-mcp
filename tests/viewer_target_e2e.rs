@@ -915,6 +915,36 @@ fn a_confined_server_links_no_host_socket_and_its_viewer_opens() {
     );
 }
 
+// A session has no socket of the host that session_start did not name. The viewer
+// needs none there: it is a program of the host and finds the desktop itself (#25).
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn a_viewer_opens_on_a_session_that_named_no_host_socket() {
+    require_e2e();
+    let fixture = Fixture::new("unnamed");
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR"));
+    let path = runtime.join(format!("kwin-mcp-viewer-{}.sock", std::process::id()));
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("a socket of the host");
+    // Without a display, so that the server does not take it for the desktop.
+    let program = Kill::spawn(
+        Command::new("sleep")
+            .arg("600")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(listener))),
+        "a program of the host",
+    );
+    let (_desk, mut server, session, workdir) = dialog_session(&fixture.home());
+    let links = host_socket_links(&workdir);
+    server.look(&session);
+    let reply = server.tool("viewer_open", json!({"session_id":session}));
+    drop(program);
+    let _ = std::fs::remove_file(&path);
+    assert!(links.is_empty(), "the session has host sockets: {links:?}");
+    opened(&reply);
+}
+
 /// A child that leads its own process group, ended with the whole group:
 /// `dbus-run-session` leaves its bus and the compositor behind when it alone
 /// is killed.

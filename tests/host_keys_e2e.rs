@@ -138,9 +138,7 @@ struct Keys {
     /// Holds the socket of the agent and is neither in HOME nor in /tmp.
     agent_folder: PathBuf,
     programs: Vec<Child>,
-    /// A socket at the top of HOME: a session reaches it through a bind of HOME.
-    _socket: Sockets,
-    /// Open while the test runs, which gives a session a bind of HOME as well.
+    /// Open while the test runs, which gives a session a bind of HOME.
     _database: rusqlite::Connection,
 }
 
@@ -246,7 +244,6 @@ impl Keys {
                 .arg(&key)
                 .env("SSH_AUTH_SOCK", &agent),
         );
-        let socket = Sockets::new(vec![home.join("plain.sock")]);
         let database =
             rusqlite::Connection::open(home.join("live.sqlite")).expect("a database in HOME");
         database
@@ -258,7 +255,6 @@ impl Keys {
             home,
             agent_folder,
             programs,
-            _socket: socket,
             _database: database,
         }
     }
@@ -484,7 +480,7 @@ fn has_no_key(desk: &mut Desk, keys: &Keys) {
         keys.agent_folder.display()
     ));
     assert!(agent.ends_with("exit 2"), "the agent answers: {agent}");
-    // The bind of HOME for a socket or a database is a second way to a key.
+    // The bind of HOME for a database is a second way to a key.
     assert_eq!(
         desk.run("find /run -name id_made_up -o -name id_other 2>/dev/null; echo searched"),
         "searched"
@@ -580,7 +576,7 @@ fn a_session_that_names_ssh_reaches_the_agent_and_nothing_else() {
     assert!(agent.contains("made-up-key"), "no agent: {agent}");
     let git = desk.run(&keys.git());
     assert_eq!(git, "exit 0");
-    // The binds of HOME for its socket and its database show ~/.ssh as well.
+    // The bind of HOME for its database shows ~/.ssh as well.
     let leaks = desk.leaks(&keys);
     assert!(
         !leaks.is_empty() && leaks.lines().all(|path| path.ends_with("/.ssh/id_other")),
@@ -614,21 +610,17 @@ fn no_session_reaches_the_user_manager_or_a_container_engine() {
     );
     let name = format!("kwin-mcp-1147-{}.sock", std::process::id());
     let _sockets = Sockets::new(vec![
-        // This one gives the session a bind of the whole runtime directory.
         runtime.join(&name),
         runtime.join("podman").join(&name),
         keys.home.join(".docker/run/docker.sock"),
         keys.home.join(".local/share/containers/podman/podman.sock"),
     ]);
     let mut desk = Desk::start(&keys, false);
-    desk.session(json!({"host_keys_for": NAMES}));
-    let shown = desk.run(&format!(
-        "find /run/kwin-mcp-host-sockets -name '{name}' -type s"
-    ));
+    // A named socket comes without its neighbours.
+    desk.session(json!({"host_keys_for": NAMES, "host_sockets": [runtime.join(&name)]}));
     assert_eq!(
-        shown.lines().count(),
-        1,
-        "not the one socket at the top of the runtime directory: {shown}"
+        desk.run(&format!("stat -L -c %F \"$XDG_RUNTIME_DIR/{name}\"")),
+        "socket"
     );
     // systemctl is no way to ask: it refuses a manager outside its PID namespace by
     // itself, and other programs do not.

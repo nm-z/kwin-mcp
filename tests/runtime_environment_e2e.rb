@@ -88,7 +88,8 @@ class RuntimeProof
           begin
             result(rpc('initialize', {protocolVersion: '2024-11-05', capabilities: {}, clientInfo: {name: 'runtime-environment-proof', version: '1'}}))
             input.puts(JSON.generate({jsonrpc: '2.0', method: 'notifications/initialized'})); input.flush
-            response = call('session_start')
+            named = expected_error ? {} : {host_sockets: [File.join(@private_home, 'helper')]}
+            response = call('session_start', named)
             session_id = response.dig('result', 'structuredContent', 'session_id') || response.dig('error', 'data', 'session_id')
             if expected_error
               message = response.dig('error', 'message') || response.dig('result', 'content')&.map { |item| item['text'] }.join(' ')
@@ -109,17 +110,17 @@ class RuntimeProof
               raise 'sandbox process not present' unless File.directory?("/proc/#{sandbox_pid}")
               File.write(File.join(@directory, 'system-proof.json'), JSON.pretty_generate(record))
               result(call('window_list', {session_id: session_id}))
-              initial_inode = File.stat(File.join(@private_home, 'nongraphical.sock')).ino
+              initial_inode = File.stat(File.join(@private_home, 'helper', 'nongraphical.sock')).ino
               [1, 2].each do |generation|
                 if generation == 2
                   previous_listener = @nongraphical_socket
                   previous_thread = @nongraphical_thread
-                  replacement_path = File.join(@private_home, 'nongraphical.sock.next')
+                  replacement_path = File.join(@private_home, 'helper', 'nongraphical.sock.next')
                   start_nongraphical_listener(2, replacement_path)
                   previous_listener.close
                   previous_thread.join(2)
-                  File.rename(replacement_path, File.join(@private_home, 'nongraphical.sock'))
-                  replacement_inode = File.stat(File.join(@private_home, 'nongraphical.sock')).ino
+                  File.rename(replacement_path, File.join(@private_home, 'helper', 'nongraphical.sock'))
+                  replacement_inode = File.stat(File.join(@private_home, 'helper', 'nongraphical.sock')).ino
                   raise 'daemon replacement did not create a new inode' if replacement_inode == initial_inode
                   File.write(File.join(@directory, 'replacement-inodes.json'), JSON.pretty_generate({initial: initial_inode, replacement: replacement_inode}))
                 end
@@ -170,7 +171,9 @@ class RuntimeProof
   end
 
   def prepare_socket_proof
-    nongraphical = File.join(@private_home, 'nongraphical.sock')
+    # Named by its folder, so that the session follows a listener that is made anew.
+    nongraphical = File.join(@private_home, 'helper', 'nongraphical.sock')
+    FileUtils.mkdir_p(File.dirname(nongraphical))
     graphical = File.join(@private_home, 'graphical.sock')
     start_nongraphical_listener(1)
     # An allowed socket whose parent is itself a hidden root must not expose
@@ -243,7 +246,7 @@ class RuntimeProof
     RUBY
   end
 
-  def start_nongraphical_listener(generation, path = File.join(@private_home, 'nongraphical.sock'))
+  def start_nongraphical_listener(generation, path = File.join(@private_home, 'helper', 'nongraphical.sock'))
     listener = UNIXServer.new(path)
     listener.close_on_exec = true
     @nongraphical_socket = listener

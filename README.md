@@ -6,7 +6,7 @@ MCP server for KWin Wayland GUI automation. Single-binary Rust using `rmcp` + `r
 
 | Tool | Description |
 |---|---|
-| `session_start` | Start an isolated KDE Wayland session without opening a host viewer. Must be called first. Browsers start on empty profiles; `host_browser_profile: true` gives them copies of the host's (see [Browser profiles](#browser-profiles)). The user's keys and command line sign-ins are absent; `host_keys_for` names those it gets (see [Keys and command line sign-ins](#keys-and-command-line-sign-ins)). Returns `host_shared_dir`, the one `/tmp` directory shared with the host. |
+| `session_start` | Start an isolated KDE Wayland session without opening a host viewer. Must be called first. Browsers start on empty profiles; `host_browser_profile: true` gives them copies of the host's (see [Browser profiles](#browser-profiles)). The user's keys and command line sign-ins are absent; `host_keys_for` names those it gets (see [Keys and command line sign-ins](#keys-and-command-line-sign-ins)). So are the Unix sockets of the host's programs; `host_sockets` names those it gets (see [Host sockets](#host-sockets)). Returns `host_shared_dir`, the one `/tmp` directory shared with the host. |
 | `session_stop` | Tear down the session and all container processes. |
 | `viewer_open` | Open the live host viewer for the current session, after a screenshot the agent has looked at (reports ready, starting, not_opened, or unavailable with the reason). |
 | `viewer_close` | Close the host viewer without stopping the isolated session. |
@@ -424,7 +424,7 @@ Two things no session has, whatever it asks for, because a program can start ano
 - the user's service manager and container engines: `systemd`, `podman`, `docker`, `containerd` and `buildkit` in the runtime directory, and `~/.docker/run`, `~/.docker/desktop` and `docker`, `containers` and `containerd` in `~/.local/share`. A container engine in a session starts with empty storage;
 - kwin-mcp's own `remote-secret`, with which a program starts sessions on other machines. A kwin-mcp in a session therefore reaches no other machine.
 
-Names are hidden when the session starts. An agent whose socket appears in the runtime directory later is seen in a session that has this directory, which is one that was given another socket at its top.
+Names are hidden when the session starts. Where a session reaches a socket that is made later is under [Host sockets](#host-sockets).
 
 A key that lies anywhere else, such as an `.env` file of a project, is an ordinary file of HOME, and a session can read it.
 
@@ -576,7 +576,7 @@ access could not be given, with why. `host_access.report` is a JSON file in the
 session's workdir with the lists themselves: `sqlite_access` (`databases`, at
 most 128, each with its `path` and `mode`, and `total_databases`) and
 `oversized_read_only_files`. Empty results (`cookie_errors`, `host_access`,
-`host_write_paths`, `runtime_root_fallback`) are left out. A `launch_app` result for a window it found
+`host_sockets`, `host_write_paths`, `runtime_root_fallback`) are left out. A `launch_app` result for a window it found
 carries the window, its title and how it was found (`window_outcome`); `cdp_port`,
 `warning`, `extension_warning` and the window-baseline fields appear only when they
 have something to report. If an
@@ -602,8 +602,9 @@ symlinked paths, parent traversal and HOME itself. Selections cannot overlap
 browser profile directories, Chrome's cache, saved browser-cookie state, session
 storage, the wallet's and keyring's files or the host runtime directory, including
 their ancestors and descendants.
-They also cannot overlap private `writable_paths`. Existing host Unix sockets
-within shared directories remain blocked. Other HOME paths retain their private
+They also cannot overlap private `writable_paths`. Host Unix sockets that exist
+in shared directories when the session starts stay blocked unless `host_sockets`
+names them. Other HOME paths retain their private
 overlays. `session_start` and `session_list` report the selected directories; the
 setting survives server reload.
 Omitting the option retains the default isolation.
@@ -760,8 +761,8 @@ still start empty in the private overlay. Cookie jars remain writable in their
 private session overlay; writes cannot reach the host jar.
 Live database directory aliases also expose their siblings read-only under
 `/run/kwin-mcp-host-sqlite/`. Ordinary sibling paths under HOME remain privately
-writable. The aliases mirror hidden session directories and mask known host
-Unix sockets; approved helper sockets use their separate exposure policy.
+writable. The aliases mirror hidden session directories and mask the host
+Unix sockets that `host_sockets` does not name (see [Host sockets](#host-sockets)).
 Symlinks reached through them resolve within the sandbox's mount
 namespace; they do not restore the hidden host runtime bus, keyring, or p11-kit.
 Startup timeout errors name the active preparation stage: host mounts, HOME
@@ -874,9 +875,35 @@ A FIDO security key works in a session as on the host desktop ([#1025](https://g
 
 A key plugged in or switched on while the session runs works in it at once, also for a page that is already waiting at "Insert your security key", and one that re-enumerates (a USB gadget does whenever its function restarts) stays usable: a watcher process per session (log: `security-keys.log` in `host_shared_dir`) binds the key's node into the session and then sends the session's programs the udev event that tells them of it. A browser lists HID devices once and follows those events from then on. An unplugged key's node is removed at once, since a `hidraw` node opens whatever device has its number, and announced as removed. When the watcher cannot start, `security_key_warning` says so and only the keys present at `session_start` are shown.
 
-### Host socket exposure
+### Host sockets
 
-At `session_start`, active pathname sockets beneath `$HOME` and non-graphical user-runtime sockets are exposed automatically. Sockets owned by processes attached to the host display, desktop application scopes, input devices, or the desktop session slice remain isolated. Beneath `$HOME` such a socket is absent in the session, not replaced by a placeholder: a whiteout in the overlay's upper layer hides the name, so an application that looks for its single-instance socket (Zed's `zed-stable.sock`) sees no running instance, starts its own, and creates its own socket in the overlay ([#869](https://github.com/nm-z/kwin-mcp/issues/869)). Only where there is no overlay to hide it in (a `host_write_paths` directory, a read-only bind) is the name masked with `/dev/null`. The agents of the user's keys are left out in the same way (see [Keys and command line sign-ins](#keys-and-command-line-sign-ins)). The host's Avahi socket (`/run/avahi-daemon/socket`) is bound read-only when it exists, so `.local` names resolve in a session as on the host; it answers lookups only. Parent directories are mounted read-only, which prevents host file writes but does not restrict operations offered by each exposed socket protocol. Hidden parent mounts also expose sibling files through their internal `/run/kwin-mcp-host-sockets` paths, except the host session D-Bus socket and the `keyring`, `p11-kit`, `systemd` and container engine entries of the user runtime directory, which are masked and never exposed. Socket replacements at discovered names remain live; new socket names require a new session. A folder or a masked socket that its program removes while the session starts is left out, and the session starts without it.
+A session gets a Unix socket of a host program only when `session_start` names it in `host_sockets`. The default is an empty list: a session then has its own bus, display and sound, the agents of `host_keys_for`, and the host's Avahi socket (`/run/avahi-daemon/socket`), bound read-only when it exists, with which `.local` names resolve as on the host. For example, with HOME `/home/user`:
+
+```json
+{"host_sockets":["/home/user/.local/share/tool/tool.sock", "/run/user/1000/other-tool"]}
+```
+
+Each entry is the absolute path of a socket, or of a folder of sockets, below HOME or in the user's runtime directory. The session has it at the same path below HOME, or under the same name in its own `XDG_RUNTIME_DIR`:
+
+- a socket is bound alone, without the files beside it. It is the one that exists when the session starts: when its program makes it anew, the session needs a new start;
+- a folder is bound read-only with everything in it, so the session also reaches a socket that a program makes in it later.
+
+A read-only bind protects the files. It does not restrict what a program may ask through the socket: a session can do with it what the program that listens there allows.
+
+`session_start` refuses an entry, with the path and the reason, when it is not there, when no program listens on it, when it is neither a socket nor a folder that holds one, when it lies anywhere else or is all of HOME or of the runtime directory, and when it belongs to another user. It also refuses what no session gets: the user's bus, keyring, wallet and sound, `p11-kit`, `systemd` and the container engines, and every socket of a program of the host's desktop, which is one that is attached to the display, an input device, a desktop application scope or the desktop session's slice. The agents of the user's keys come with `host_keys_for` (see [Keys and command line sign-ins](#keys-and-command-line-sign-ins)). The result lists the entries as `host_sockets`, and such a session stays on the machine it was asked for on.
+
+Below HOME a socket that is not named is absent in the session, not replaced by a placeholder: a whiteout in the overlay's upper layer hides the name, so an application that looks for its single-instance socket (Zed's `zed-stable.sock`) sees no running instance, starts its own, and creates its own socket in the overlay ([#869](https://github.com/nm-z/kwin-mcp/issues/869)). Where no overlay can hide it (outside HOME, in a `host_write_paths` directory, in a mount below HOME, beside a live database) `/dev/null` covers the name.
+
+This holds for the sockets that the host's `/proc/net/unix` lists when the session starts. In four places a session reaches one that a program makes later, or that a program in another network namespace, such as a container, listens on:
+
+- outside HOME, `/run` and `/tmp`, which the session sees as the host has them;
+- in a mount below HOME that the session shows without an overlay;
+- in a `host_write_paths` directory;
+- in the folder of a live database, under `/run/kwin-mcp-host-sqlite/`.
+
+Everywhere else below HOME the overlay itself refuses the connection, and `/run` and `/tmp` are the session's own.
+
+`host_sockets` is about Unix sockets; TCP ports on the host's loopback addresses are forwarded to every session (see [System dependencies](#system-dependencies)). A folder or a masked socket that its program removes while the session starts is left out, and the session starts without it; a named socket that goes in that time ends the start.
 
 ### Host visibility
 
@@ -1364,10 +1391,9 @@ directory's existing, user-owned `bus` socket. Explicit invalid overrides fail
 with an error naming the variable before a sandbox is created.
 
 These values are passed to the session setup and wallet snapshot lock without
-changing the server's global environment. Graphical socket filtering uses the
-socket owner's desktop variables, so a launcher with missing variables still
-keeps known host graphical sockets and secret runtime entries isolated. Allowed
-non-graphical sockets retain their existing same-name replacement behavior.
+changing the server's global environment. Whether a socket belongs to the host's
+desktop is told from the desktop variables of its owner, so `host_sockets` refuses
+such a socket under a launcher with missing variables as well.
 
 This requires an existing user login runtime and user bus. The strict launcher
 continues to forward inherited desktop values only to its configured MCP server.

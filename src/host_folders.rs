@@ -1,12 +1,12 @@
 //! The host's folders in a session, taken hold of just before bwrap runs.
 //!
-//! A session shows folders that belong to other programs: the lower layers of
-//! its HOME overlay, the folders of the host's sockets and of its live
-//! databases, and the folders shared with `host_write_paths`. Sockets in them
-//! that a session must not reach are covered by a mask, a mount of /dev/null or
-//! of an empty directory. The server decides on all of it seconds before bwrap
-//! runs, and on a loaded host a minute before. The other programs go on
-//! meanwhile, and bwrap ends when a folder or an entry it was told of is gone:
+//! A session shows folders that belong to other programs: the host's root, the
+//! lower layers of its HOME overlay, the folders of live databases, those shared
+//! with `host_write_paths`, and the sockets and folders that `host_sockets` names.
+//! Every other socket in them (see `host_sockets`) is covered by a mask, a mount of
+//! /dev/null or of an empty directory. The server decides on all of it seconds
+//! before bwrap runs, and on a loaded host a minute before. The other programs go
+//! on meanwhile, and bwrap ends when a folder or an entry it was told of is gone:
 //! `Can't find source path` for a folder (#1102), and for the mask of an entry
 //! `Can't create file: Read-only file system`, because it would have to make
 //! the missing entry in a folder that is mounted read-only (#1108).
@@ -16,9 +16,9 @@
 //! gone, and then executes bwrap. It holds them in a tmpfs, the stage, mounted
 //! on a directory of the session in a mount namespace of its own:
 //!
-//! - a folder the host has removed is an empty directory there. Two kinds may
+//! - a folder the host has removed is an empty directory there. Three kinds may
 //!   not be missed, and a start without them fails: HOME, whose overlay would
-//!   show an empty HOME, and a folder of `host_write_paths`;
+//!   show an empty HOME, a folder of `host_write_paths`, and a named socket;
 //! - an entry that is gone gets no mask, and every entry that is there gets one.
 //!
 //! From then on until bwrap has bound them, a few milliseconds, the host may
@@ -28,16 +28,16 @@
 //! (getdents64 gives ENOENT, which `ls` shows as an empty one), as for a lower
 //! folder that the host removes later. It can no longer be mounted by its own
 //! path, but it is copied with the mounts around it, so bwrap binds the directory
-//! of the stage that holds the folders of sockets, and the one of databases, and
-//! not each folder. Only a folder of
-//! `host_write_paths` and a mount below HOME with a mask in it have to be bound
-//! alone, and bwrap ends when one of them is removed in that time.
+//! of the stage that holds the sockets, and the one of databases, and not each
+//! folder. Only a folder of `host_write_paths` and a mount below HOME with a mask
+//! in it have to be bound alone, and bwrap ends when one of them is removed in that
+//! time.
 //!
 //! bwrap also sets its flags on each mount below a bind, by path, and ends when
 //! one is gone by then. It passes over mounts that have the flags already, and
 //! these have them.
 //!
-//! The host's root is copied before the stage is mounted, and bwrap binds that
+//! The host's root is taken before the stage is mounted, and bwrap binds that
 //! copy and not `/`: the mounts of the stage would otherwise be in the session a
 //! second time, one for each folder of a HOME with mounts below it (#1094), and
 //! would show there what the session hides.
@@ -52,7 +52,7 @@ use nix::mount::{MsFlags, mount};
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -61,7 +61,7 @@ use crate::mount_calls;
 
 /// First argument that makes this binary hold host folders:
 /// `kwin-mcp --hold-host-folders STAGE [FOLDER]... -- COMMAND...`, each folder
-/// being `--layer|--shown|--shared SOURCE PLACE [--same-as PATH] [--mask ENTRY]...`.
+/// being `--layer|--shown|--shared|--socket SOURCE PLACE [--same-as PATH] [--mask ENTRY]...`.
 pub const FLAG: &str = "--hold-host-folders";
 const MASK: &str = "--mask";
 const SAME_AS: &str = "--same-as";
@@ -98,21 +98,24 @@ pub enum Kind {
     Shown,
     /// The folder and the mounts below it, writable.
     Shared,
+    /// One socket, without what lies beside it.
+    Socket,
 }
 
 impl Kind {
-    const ALL: [Self; 3] = [Self::Layer, Self::Shown, Self::Shared];
+    const ALL: [Self; 4] = [Self::Layer, Self::Shown, Self::Shared, Self::Socket];
 
     fn option(self) -> &'static str {
         match self {
             Self::Layer => "--layer",
             Self::Shown => "--shown",
             Self::Shared => "--shared",
+            Self::Socket => "--socket",
         }
     }
 }
 
-/// A host folder and its place in the stage.
+/// A host folder, or a socket, and its place in the stage.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Folder {
     pub kind: Kind,
@@ -128,9 +131,9 @@ pub struct Folder {
 }
 
 impl Folder {
-    /// Whether the session is wrong with an empty directory in its place.
+    /// Whether the session is wrong without it.
     fn required(&self) -> bool {
-        self.kind == Kind::Shared || self.same_as.is_some()
+        matches!(self.kind, Kind::Shared | Kind::Socket) || self.same_as.is_some()
     }
 }
 
@@ -166,7 +169,7 @@ impl Invocation {
     pub fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Self, String> {
         let usage = || {
             format!(
-                "usage: kwin-mcp {FLAG} STAGE [--layer|--shown|--shared SOURCE PLACE [{SAME_AS} PATH] [{MASK} ENTRY]...]... -- COMMAND..."
+                "usage: kwin-mcp {FLAG} STAGE [--layer|--shown|--shared|--socket SOURCE PLACE [{SAME_AS} PATH] [{MASK} ENTRY]...]... -- COMMAND..."
             )
         };
         let stage = arguments.next().map(PathBuf::from).ok_or_else(usage)?;
@@ -237,8 +240,8 @@ fn hold(invocation: &Invocation) -> anyhow::Result<()> {
         None::<&str>,
     )
     .context("detach the mounts from the host's")?;
-    // The root and all folders before the stage is mounted, which lies in them.
-    let root = mount_calls::detached(Path::new("/"), true).context("copy the host's root")?;
+    // All of them before the stage is mounted, which lies in the root and may lie
+    // in others.
     let mut held = Vec::new();
     for folder in &invocation.folders {
         held.push((folder, take(folder)?));
@@ -251,18 +254,20 @@ fn hold(invocation: &Invocation) -> anyhow::Result<()> {
         Some("mode=0755"),
     )
     .with_context(|| format!("mount a tmpfs on {}", stage.display()))?;
-    for name in [EMPTY, ROOT, DATABASES, SOCKETS] {
+    for name in [EMPTY, DATABASES, SOCKETS] {
         let directory = stage.join(name);
         std::fs::create_dir(&directory).with_context(|| format!("make {}", directory.display()))?;
     }
     let empty = stage.join(EMPTY);
-    restrict(&root, true);
-    mount_calls::handle(&stage.join(ROOT))
-        .and_then(|target| mount_calls::attach(&root, &target))
-        .context("mount the copy of the host's root")?;
     for (folder, tree) in held {
         let place = stage.join(&folder.place);
-        std::fs::create_dir_all(&place).with_context(|| format!("make {}", place.display()))?;
+        // A socket is mounted on a file, in the directory of its kind.
+        if folder.kind == Kind::Socket {
+            std::fs::File::create(&place).map(drop)
+        } else {
+            std::fs::create_dir_all(&place)
+        }
+        .with_context(|| format!("make {}", place.display()))?;
         if let Some(tree) = tree {
             show(folder, &tree, &place, &empty)?;
         }
@@ -284,18 +289,27 @@ fn identity(metadata: &std::fs::Metadata) -> (u64, u64) {
 /// A copy of the folder's mount, or None when the host has removed the folder
 /// and the session does without it.
 fn take(folder: &Folder) -> anyhow::Result<Option<OwnedFd>> {
-    // With a slash at its end the path leads to a directory or to nothing.
-    let path = folder.source.join("");
-    let taken = mount_calls::detached(&path, folder.kind != Kind::Layer);
+    let taken = if folder.kind == Kind::Socket {
+        mount_calls::detached(&folder.source, false)
+    } else {
+        // With a slash at its end the path leads to a directory or to nothing.
+        let path = folder.source.join("");
+        mount_calls::detached(&path, folder.kind != Kind::Layer)
+    };
     if !folder.required() && taken.as_ref().is_err_and(gone) {
         return Ok(None);
     }
     let tree =
         taken.with_context(|| format!("take the host's folder {}", folder.source.display()))?;
-    let Some(other) = &folder.same_as else {
-        return Ok(Some(tree));
-    };
     let tree = std::fs::File::from(tree);
+    anyhow::ensure!(
+        folder.kind != Kind::Socket || tree.metadata()?.file_type().is_socket(),
+        "{} is no socket any more; start the session again",
+        folder.source.display()
+    );
+    let Some(other) = &folder.same_as else {
+        return Ok(Some(OwnedFd::from(tree)));
+    };
     let expected = std::fs::metadata(other).with_context(|| format!("read {}", other.display()))?;
     anyhow::ensure!(
         identity(&tree.metadata()?) == identity(&expected),

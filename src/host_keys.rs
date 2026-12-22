@@ -68,8 +68,6 @@ const RUNTIME_AGENTS: &[&str] = &[
 const GPG_SOCKETS: &str = "gnupg";
 /// gpg-agent in the place of an SSH agent.
 const GPG_SSH_AGENT: &str = "gnupg/S.gpg-agent.ssh";
-/// Directories of the host that a session has its own of, without any host file.
-const PRIVATE_IN_SESSION: &[&str] = &["/run", "/tmp"];
 /// Where container engines keep their sockets below HOME. Whoever reaches one can
 /// start a program that sees all of this machine, so no session has them. Those in
 /// the runtime directory are in HOST_SECRET_ENTRIES of `main.rs`.
@@ -337,6 +335,8 @@ pub struct Hidden {
     vacant: Vec<PathBuf>,
     /// The names of the user's SSH agent, for a session that asks for `ssh`.
     agent: Vec<PathBuf>,
+    /// What this host has of the keys that the session asked for.
+    given: Vec<PathBuf>,
     /// The names of which this host has something.
     names: Vec<&'static str>,
     variables: Vec<&'static str>,
@@ -365,7 +365,14 @@ impl Hidden {
     fn on(wanted: &[Keys], host: &Host) -> Self {
         let mut hidden = Self::default();
         if wanted.contains(&Keys::Ssh) {
-            hidden.lend_agent(host, wanted.contains(&Keys::Gpg));
+            hidden.lend_agent(host);
+        }
+        for keys in wanted {
+            let places = host.places(*keys);
+            let places = places.directories.iter().chain(&places.files);
+            hidden
+                .given
+                .extend(places.flat_map(|place| host.seen(place)));
         }
         for keys in ALL.into_iter().filter(|keys| !wanted.contains(keys)) {
             let given = |name: &&str| (host.variable)(name).is_some();
@@ -403,39 +410,15 @@ impl Hidden {
         hidden
     }
 
-    /// Gives the session the user's SSH agent. A session reaches a socket through
-    /// the directory that holds it, so what else lies there is hidden, unless the
-    /// session has that directory anyway: one in HOME, the runtime directory, and
-    /// that of gpg-agent, which can be the SSH agent, with `gpg`.
-    fn lend_agent(&mut self, host: &Host, gpg: bool) {
+    /// Gives the session the user's SSH agent, wherever it is.
+    fn lend_agent(&mut self, host: &Host) {
         let Some(named) = host.path(SSH_AGENT) else {
             return;
         };
-        let names = host.seen(&named);
-        let Some(folder) = names.first().and_then(|real| real.parent()) else {
-            return;
-        };
-        let shown = names.iter().filter_map(|name| name.parent()).any(|folder| {
-            folder.starts_with(host.home)
-                || folder == host.runtime
-                || (gpg && folder == host.runtime.join(GPG_SOCKETS))
-        });
-        if !shown {
-            // Others can add to a directory such as /tmp at any time.
-            let private = std::fs::metadata(folder)
-                .is_ok_and(|folder| folder.permissions().mode() & 0o022 == 0);
-            if !private {
-                return;
-            }
-            let siblings = std::fs::read_dir(folder).into_iter().flatten().flatten();
-            self.files.extend(
-                siblings
-                    .flat_map(|entry| host.seen(&entry.path()))
-                    .filter(|name| !names.contains(name)),
-            );
+        self.agent = host.seen(&named);
+        if !self.agent.is_empty() {
+            self.agent.push(named);
         }
-        self.agent = names;
-        self.agent.push(named);
     }
 
     /// Hides what this host has at `places`, and says whether it has anything.
@@ -492,6 +475,11 @@ impl Hidden {
         hidden.any(|hidden| path.starts_with(hidden))
     }
 
+    /// Whether what is at `path` belongs to a key that the session asked for.
+    pub fn gives(&self, path: &Path) -> bool {
+        self.given.iter().any(|given| path.starts_with(given))
+    }
+
     /// Whether the socket at `path` is the SSH agent that the session asked for.
     pub fn lends(&self, path: &Path) -> bool {
         self.agent.iter().any(|agent| agent == path)
@@ -519,19 +507,14 @@ impl Hidden {
     }
 
     /// Takes the names of key files and agents out of the session. This comes after
-    /// `OverlayPlan::expose_sockets`, which makes the lists of hidden names.
+    /// `OverlayPlan::share_sockets`, which makes the list of hidden names.
     pub fn hide_files(&self, plan: &mut OverlayPlan, target: &Path) {
         for path in &self.files {
-            plan.graphical_socket_paths.push(path.clone());
-            plan.sqlite_blocked_sockets.push(path.clone());
+            plan.hidden_paths.push(path.clone());
             // One file can be a mount of its own, which would be bound over the mask.
             plan.read_only_binds.retain(|mount| mount != path);
-            if path.starts_with(target) {
-                if plan.hide_host_socket(target, path) {
-                    plan.absent_socket_paths.push(path.clone());
-                }
-            } else if !PRIVATE_IN_SESSION.iter().any(|own| path.starts_with(own)) {
-                plan.masked_files.push(path.clone());
+            if path.starts_with(target) && plan.hide_host_socket(target, path) {
+                plan.absent_socket_paths.push(path.clone());
             }
         }
         // The session sees HOME live, so a key that the host gets later would show.
@@ -750,25 +733,24 @@ mod tests {
         let hidden = made.hidden(&[Keys::Ssh]);
         assert!(hidden.lends(&agent) && !hidden.covers(&agent));
         assert!(hidden.covers(&signer), "gpg was not asked for");
-        assert!(!hidden.covers(&wallet));
+        assert!(!hidden.gives(&signer));
+        assert!(!hidden.covers(&wallet) && hidden.gives(&wallet));
         let hidden = made.hidden(&[Keys::Ssh, Keys::Gpg]);
         assert!(!hidden.covers(&agent) && !hidden.covers(&signer));
+        assert!(hidden.gives(&signer));
         Ok(())
     }
 
     #[test]
-    fn an_agent_beside_other_users_files_is_not_lent() -> std::io::Result<()> {
+    fn an_agent_is_lent_wherever_it_is_and_an_absent_one_is_not() -> std::io::Result<()> {
         let mut made = Made::new()?;
         let agent = made.path("other/agent");
-        let _socket = UnixListener::bind(&agent)?;
         made.variables.push(("SSH_AUTH_SOCK", agent.clone()));
-        let beside = made.file("other/beside")?;
-        for (mode, lent) in [(0o700, true), (0o1777, false)] {
-            std::fs::set_permissions(made.path("other"), std::fs::Permissions::from_mode(mode))?;
-            let hidden = made.hidden(&[Keys::Ssh]);
-            assert_eq!(hidden.lends(&agent), lent, "{mode:o}");
-            assert_eq!(hidden.covers(&beside), lent, "{mode:o}");
-        }
+        assert!(!made.hidden(&[Keys::Ssh]).lends(&agent));
+        let _socket = UnixListener::bind(&agent)?;
+        let hidden = made.hidden(&[Keys::Ssh]);
+        assert!(hidden.lends(&agent) && hidden.gives(&agent));
+        assert!(!made.hidden(&[Keys::Gpg]).lends(&agent));
         Ok(())
     }
 

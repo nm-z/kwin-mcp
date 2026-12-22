@@ -78,6 +78,7 @@ impl Lab {
             .arg(server)
             .arg("--hold-host-folders")
             .arg(self.twin("stage"))
+            .args(["--shown", "/", "root"])
             .args(folders.iter().map(place))
             .args(["--", "sh", "-c", &wait, "sh", "bwrap"])
             .args(["--unshare-user", "--unshare-pid", "--die-with-parent"])
@@ -299,5 +300,40 @@ fn a_home_that_is_gone_or_another_folder_ends_the_start() {
         assert!(!output.status.success(), "{source}: {stderr}");
         assert!(stderr.contains(reason), "{source}: {stderr}");
         assert!(output.stdout.is_empty(), "{source}: bwrap ran");
+    }
+}
+
+#[test]
+#[ignore = "requires user namespaces and bubblewrap"]
+fn a_socket_is_shown_without_its_neighbours() {
+    use std::os::unix::net::UnixListener;
+    let lab = Lab::new("one");
+    std::fs::create_dir(lab.path("run")).expect("make a folder of sockets");
+    let named = lab.path("run/named");
+    let _named = UnixListener::bind(&named).expect("listen at the named socket");
+    let _beside = UnixListener::bind(lab.path("run/beside")).expect("listen beside it");
+    let folders = ["--socket", "{lab}/run/named", "sockets/0"];
+    let binds = ["--ro-bind", "{stage}/sockets", "/run/sockets"];
+    let script = "stat -c '%F, %n' /run/sockets/*";
+    let output = lab.run(&folders, &binds, script, false, || {});
+    let stderr = text(&output.stderr);
+    assert!(output.status.success(), "{}: {stderr}", output.status);
+    assert_eq!(text(&output.stdout), "socket, /run/sockets/0\n", "{stderr}");
+
+    // The session asked for this one, so it does not start without it.
+    for (file, reason) in [(false, "No such file"), (true, "is no socket any more")] {
+        let output = lab.run(&folders, &binds, script, false, || {
+            std::fs::remove_file(&named).expect("remove the named socket");
+            if file {
+                std::fs::write(&named, "").expect("put a file in its place");
+            }
+        });
+        let stderr = text(&output.stderr);
+        assert!(!output.status.success(), "{}", text(&output.stdout));
+        assert!(
+            stderr.contains(&named.display().to_string()) && stderr.contains(reason),
+            "the reason must name the socket: {stderr}"
+        );
+        std::fs::write(&named, "").expect("something for the next case to remove");
     }
 }

@@ -322,11 +322,11 @@ fn installed(program: &str) -> PathBuf {
 /// What the host removes while a desktop starts.
 #[derive(Clone, Copy, PartialEq)]
 enum Goes {
-    /// A folder of sockets, one of them the desktop's.
+    /// A folder of sockets, which a session sees with the root and masked.
     SocketFolder,
-    /// The folder of a live database.
+    /// The folder of a live database, with a masked socket in it.
     DatabaseFolder,
-    /// The desktop's socket in a folder that stays.
+    /// A masked socket in a folder that stays.
     MaskedSocket,
 }
 
@@ -335,31 +335,23 @@ enum Goes {
 /// after the folders were taken hold of for it.
 fn starts_while_the_host_removes(goes: Goes, program: &str) {
     let mut run = start_server(program, true, |_| {});
-    let host_runtime =
-        PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("user runtime directory"));
-    let own = |name: &str| host_runtime.join(format!("k1102-{}-{name}", std::process::id()));
+    // Neither below HOME nor in a directory that a session has for itself.
     let folder = |name: &str| {
-        let folder = own(name);
+        let folder = run.home.with_file_name(name);
         std::fs::create_dir(&folder).expect("create the other program's folder");
-        Fixture(folder)
+        folder
     };
     let (first, second) = (folder("first"), folder("second"));
-    // A socket that no process of the desktop holds makes the server show its
-    // folder, and one that such a process holds gets a mask there. The runtime
-    // directory is shown for a socket of its own, so each of the desktop's
-    // sockets gets a second mask below that.
-    let direct = Fixture(own("direct"));
-    let _holders = [
-        HostSocket::listen(&direct.0, false),
-        HostSocket::listen(&first.0.join("plain.k1102"), false),
-        HostSocket::listen(&first.0.join("desktop.k1102"), true),
-        HostSocket::listen(&second.0.join("plain.k1102"), false),
-        HostSocket::listen(&second.0.join("desktop.k1102"), true),
-        HostSocket::listen(&second.0.join("other-desktop.k1102"), true),
-    ];
-    // An open database in WAL mode makes the server show its folder.
     let database = run.home.join("program");
     std::fs::create_dir(&database).expect("create the other program's folder");
+    let _holders = [
+        HostSocket::listen(&first.join("plain.k1102"), false),
+        HostSocket::listen(&first.join("desktop.k1102"), true),
+        HostSocket::listen(&second.join("plain.k1102"), false),
+        HostSocket::listen(&second.join("other.k1102"), false),
+        HostSocket::listen(&database.join("program.k1102"), false),
+    ];
+    // An open database in WAL mode makes the server show its folder.
     let connection = rusqlite::Connection::open(database.join("state.sqlite")).expect("database");
     connection
         .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE state (value TEXT);")
@@ -390,9 +382,9 @@ fn starts_while_the_host_removes(goes: Goes, program: &str) {
         std::thread::sleep(Duration::from_millis(20));
     }
     match goes {
-        Goes::SocketFolder => std::fs::remove_dir_all(&first.0),
+        Goes::SocketFolder => std::fs::remove_dir_all(&first),
         Goes::DatabaseFolder => std::fs::remove_dir_all(&database),
-        Goes::MaskedSocket => std::fs::remove_file(second.0.join("other-desktop.k1102")),
+        Goes::MaskedSocket => std::fs::remove_file(second.join("other.k1102")),
     }
     .expect("remove what goes");
     std::fs::write(&removed, "").expect("let the start go on");
@@ -402,15 +394,21 @@ fn starts_while_the_host_removes(goes: Goes, program: &str) {
         // Its arguments hold the ones that name the host's folders and masks.
         let arguments = std::fs::read_to_string(&reached).expect("the stand-in's arguments");
         let arguments: Vec<&str> = arguments.lines().collect();
-        for folder in [&host_runtime, &first.0, &second.0, &database] {
+        let in_root = |path: PathBuf| {
+            let relative = path.strip_prefix("/").expect("an absolute path");
+            relative.display().to_string()
+        };
+        for planned in [
+            database.display().to_string(),
+            "program.k1102".to_owned(),
+            in_root(first.join("plain.k1102")),
+            in_root(first.join("desktop.k1102")),
+            in_root(second.join("other.k1102")),
+        ] {
             assert!(
-                arguments.contains(&folder.display().to_string().as_str()),
-                "the server did not plan {}: {arguments:?}",
-                folder.display()
+                arguments.contains(&planned.as_str()),
+                "the server did not plan {planned}: {arguments:?}"
             );
-        }
-        for mask in ["other-desktop.k1102", "desktop.k1102"] {
-            assert!(arguments.contains(&mask), "{mask}: {arguments:?}");
         }
     }
     let content = &started["result"]["structuredContent"];
@@ -419,16 +417,21 @@ fn starts_while_the_host_removes(goes: Goes, program: &str) {
         .expect("the desktop must start without what is gone");
 
     let workdir = PathBuf::from(content["workdir"].as_str().expect("workdir"));
+    // As a file, because launch_app refuses a command that names a missing path.
+    let script = format!(
+        "cd \"$XDG_RUNTIME_DIR\" && stat -c '%F, %n' '{}'/*.k1102 '{}'/*.k1102 \
+         /run/kwin-mcp-host-sqlite/*/*.k1102 > looked.part 2>/dev/null; mv looked.part looked",
+        first.display(),
+        second.display()
+    );
+    std::fs::write(workdir.join("look.sh"), script).expect("write the script");
     let launched = run.server.call(
         3,
         "launch_app",
         json!({
             "session_id": session,
             "expect_window": false,
-            "command": "cd /run/kwin-mcp-host-sockets && \
-                stat -c '%F, %n' */*.k1102 */k1102-*/*.k1102 \
-                > \"$XDG_RUNTIME_DIR/looked.part\" 2>&1; \
-                mv \"$XDG_RUNTIME_DIR/looked.part\" \"$XDG_RUNTIME_DIR/looked\"",
+            "command": "sh \"$XDG_RUNTIME_DIR/look.sh\"",
         }),
     );
     let looked = workdir.join("looked");
@@ -446,17 +449,22 @@ fn starts_while_the_host_removes(goes: Goes, program: &str) {
         })
         .collect();
     seen.sort_unstable();
-    let (socket, mask) = ("socket", "character special file");
-    let mut expected = vec![("plain.k1102", socket), ("desktop.k1102", mask)];
+    // Every socket that is still there has a mask, whoever listens on it.
+    let mut expected = vec!["plain.k1102"];
     if goes != Goes::SocketFolder {
-        expected.extend([("plain.k1102", socket), ("desktop.k1102", mask)]);
+        expected.extend(["plain.k1102", "desktop.k1102"]);
+    }
+    if goes != Goes::DatabaseFolder {
+        expected.push("program.k1102");
     }
     if goes != Goes::MaskedSocket {
-        expected.push(("other-desktop.k1102", mask));
+        expected.push("other.k1102");
     }
-    // Each folder is seen by itself and in the runtime directory.
-    let mut expected = expected.repeat(2);
     expected.sort_unstable();
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|name| (name, "character special file"))
+        .collect();
     assert_eq!(seen, expected, "{looked}");
 
     let stopped = run

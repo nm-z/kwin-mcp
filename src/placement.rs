@@ -40,6 +40,7 @@ const NEEDS_THIS_MACHINE: &[&str] = &[
     "host_browser_profile",
     "host_keys_for",
     "host_secrets",
+    "host_sockets",
     "host_write_paths",
     "writable_paths",
     "security_keys",
@@ -306,7 +307,7 @@ mod tests {
         assert_eq!(needs(serde_json::json!({"width": 800})), None);
         assert_eq!(
             needs(
-                serde_json::json!({"host_secrets": false, "security_keys": [], "host_keys_for": []})
+                serde_json::json!({"host_secrets": false, "security_keys": [], "host_keys_for": [], "host_sockets": []})
             ),
             None
         );
@@ -317,6 +318,10 @@ mod tests {
         assert_eq!(
             needs(serde_json::json!({"host_secrets": true})),
             Some("host_secrets")
+        );
+        assert_eq!(
+            needs(serde_json::json!({"host_sockets": ["/run/user/1000/tool.sock"]})),
+            Some("host_sockets")
         );
         assert_eq!(
             needs(serde_json::json!({"host_keys_for": ["ssh"]})),
