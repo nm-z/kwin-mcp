@@ -1247,7 +1247,10 @@ exited, what ended it, and to call `session_start` again. A server that is
 killed outright records nothing; the later call still names the exited owner.
 A server that re-executes itself for a new binary finishes the calls other
 servers forwarded to it first, and a forwarding server retries for up to
-5 seconds while the owner is running, so such a call is slower, not lost.
+87 seconds while the owner is running, so such a call is slower, not lost. That is
+longer than a re-execution takes when everything it waits for uses its whole time. An
+owner that takes the connection and answers nothing for 5 seconds hangs, and the caller
+is told that it could not be reached.
 
 <a id="compositor-does-not-answer"></a>
 Before it re-executes itself, a server resumes the desktops it froze to save RAM and
@@ -1256,7 +1259,8 @@ then connects to all compositors at once and serves after at most 10 seconds. A 
 whose compositor has not answered by then is listed as `unreachable` with the reason in
 `diagnostic.exit_summary`, and calls to it return that reason. Nothing of it is stopped or
 removed, because its programs may still run. The server goes on trying: the session is
-`running` again, under the same ID, once its compositor answers. `session_stop` ends it
+`running` again, under the same ID, once its compositor answers. `session_stop` ends it,
+and so does the end of the server; `--ttl` does not
 ([#1150](https://github.com/nm-z/kwin-mcp/issues/1150)).
 
 Completed server-shutdown records are also mirrored to the legacy

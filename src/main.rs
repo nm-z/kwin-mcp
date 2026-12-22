@@ -8321,15 +8321,23 @@ impl KwinMcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    /// The handle's registry phase. The desktop is read before the terminal
-    /// status: a stop, expiry, or death records its status before it releases the
-    /// desktop, so a missing desktop always comes with its status.
+    /// The handle's registry phase. A stop, expiry, or death records its status before it
+    /// releases the desktop, so a missing desktop always comes with its status. The desktop
+    /// stays locked until the status is read: one that comes back after a re-execution is
+    /// published and loses its status under the same lock.
     async fn registry_phase(&self) -> session_registry::Phase {
-        let has_desktop = self.session.read().await.is_some();
+        let desktop = self.session.read().await;
         session_registry::phase(
-            has_desktop,
+            desktop.is_some(),
             self.death_record().as_ref().and_then(terminal_status),
         )
+    }
+
+    /// What was copied in a desktop is dropped with it, and not kept or handed on.
+    fn forget_clipboard(&self, workdir: &Path) {
+        if let Ok(mut clipboards) = self.clipboards.lock() {
+            clipboards.entries.remove(&workdir.join("wayland-0"));
+        }
     }
 
     /// Records how a failed session_start left its handle, after the start's own
@@ -8443,6 +8451,7 @@ impl KwinMcp {
         let ended = desktop.take();
         drop(desktop);
         if let Some(session) = ended {
+            self.forget_clipboard(&session.host_xdg_dir);
             if killed {
                 let _ = tokio::task::spawn_blocking(move || {
                     teardown(session, &StopProgress::default())
@@ -8548,6 +8557,7 @@ impl KwinMcp {
             };
             self.set_death(diagnostic.clone());
             let remains = desktop.give_up();
+            self.forget_clipboard(&remains.host_xdg_dir);
             let _ = tokio::task::spawn_blocking(move || {
                 clear_remains(remains, &StopProgress::default())
             })
@@ -8577,6 +8587,7 @@ impl KwinMcp {
         let stopped = guard.take();
         drop(guard);
         if let Some(session) = stopped {
+            self.forget_clipboard(&session.host_xdg_dir);
             // The sandbox is already gone. No browser can flush to the
             // mediator, and this cleanup must survive cancellation of a tool
             // or of the reaper itself during transport shutdown.
@@ -9157,15 +9168,12 @@ impl KwinMcp {
         let unreached = self.unreached().take();
         let session_was_live = stopped.is_some() || unreached.is_some();
         if let Some(sess) = stopped {
-            if let Ok(mut clipboards) = self.clipboards.lock() {
-                clipboards
-                    .entries
-                    .remove(&sess.host_xdg_dir.join("wayland-0"));
-            }
+            self.forget_clipboard(&sess.host_xdg_dir);
             teardown_blocking(sess).await;
         }
         if let Some(desktop) = unreached {
             let remains = desktop.give_up();
+            self.forget_clipboard(&remains.host_xdg_dir);
             let _ = tokio::task::spawn_blocking(move || {
                 clear_remains(remains, &StopProgress::default())
             })
@@ -20880,11 +20888,7 @@ impl KwinMcp {
                 let stopped = guard.take();
                 drop(guard);
                 if let Some(mut sess) = stopped {
-                    if let Ok(mut clipboards) = self.clipboards.lock() {
-                        clipboards
-                            .entries
-                            .remove(&sess.host_xdg_dir.join("wayland-0"));
-                    }
+                    self.forget_clipboard(&sess.host_xdg_dir);
                     let graceful_until = deadline
                         .checked_sub(STOP_FORCED_RESERVE)
                         .unwrap_or(deadline);
@@ -20910,7 +20914,9 @@ impl KwinMcp {
                         session_registry::STATUS_STOPPED,
                         SESSION_LIFECYCLE_REASON_SESSION_STOP,
                     ));
-                    remains = Some(desktop.give_up());
+                    let left = desktop.give_up();
+                    self.forget_clipboard(&left.host_xdg_dir);
+                    remains = Some(left);
                 }
             }
             session_registry::StopPlan::Abandon => self.set_death(terminal_record(
@@ -26983,17 +26989,33 @@ impl LastCalls {
 }
 
 const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other agents' sessions. Use IDs from your own session_start calls, or explicitly attach to a specific existing session authorized by the user with session_attach. Attachment transfers no lifecycle ownership.";
-const SESSION_RESUME_GUIDANCE: &str = "Call session_list to inspect sessions owned by this kwin-mcp process. Use session_stop with an ID listed as dead, stopped, expired, or start_blocked to clear it. If the original process is no longer running and the saved ID is absent, call session_start without session_id to create a new desktop, relaunch the applications, and restore your task. The old desktop cannot be resumed here.";
+const SESSION_RESUME_GUIDANCE: &str = "Call session_list to inspect sessions owned by this kwin-mcp process. Use session_stop with an ID listed as dead, stopped, expired, or start_blocked to clear it; one listed as unreachable can still come back by itself. If the original process is no longer running and the saved ID is absent, call session_start without session_id to create a new desktop, relaunch the applications, and restore your task. The old desktop cannot be resumed here.";
 const SESSION_CONTROL_SOCKET_PREFIX: &str = "kwin-mcp-control-";
 const SESSION_CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The longest a server that re-executes itself refuses forwarded calls: the old image
+/// waits for those under way, for the requests to other machines, for the listeners it
+/// dials again and tells that it ends, and for the connections to stand still; the new one
+/// waits for its compositors. A wait that is added between the two control sockets counts
+/// here.
+const REEXECUTION_SILENCE: Duration = Duration::from_secs(
+    2 * REMOTE_HOLD_WAIT.as_secs()
+        + 2 * GOODBYE_WAIT.as_secs()
+        + remote::HANDOVER_WAIT.as_secs()
+        + REATTACH_LIMIT.as_secs(),
+);
 /// How long a forwarded call keeps trying to reach an owner that is running
-/// but not answering on its control socket, and how often it tries.
-const SESSION_CONTROL_RETRY_WAIT: Duration = Duration::from_secs(5);
+/// but refuses it, and how often it tries: longer than a re-execution takes, with
+/// some seconds for the start of the new image.
+const SESSION_CONTROL_RETRY_WAIT: Duration = Duration::from_secs(REEXECUTION_SILENCE.as_secs() + 5);
 const SESSION_CONTROL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// How long an owner may take the connection of a forwarded call and answer nothing. One
+/// that re-executes itself refuses it, so this one hangs, and the caller is told.
+const SESSION_CONTROL_SILENCE: Duration = Duration::from_secs(5);
 const LISTEN_ACCEPT_RETRY: Duration = Duration::from_millis(200);
 const SESSION_CONTROL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a re-execution waits for requests to other machines to return
-/// before it goes on without their connections.
+/// How long a re-execution waits for forwarded calls to end before it goes on without
+/// their answers, and then for requests to other machines to return before it goes on
+/// without their connections.
 const REMOTE_HOLD_WAIT: Duration = Duration::from_secs(30);
 
 fn session_owner_pid(id: &str) -> Option<u32> {
@@ -27479,17 +27501,26 @@ async fn forward_session_call_checked(
     // An owner that is re-executing itself for a new binary refuses forwarded
     // calls until its new image listens again, which takes a moment. While
     // the owner is running the connection is tried again, so the caller sees
-    // a slower call and not a session that seems to be gone (#867).
+    // a slower call and not a session that seems to be gone (#867). An owner that
+    // takes the connection and says nothing hangs, and is not waited for that long.
     let began = std::time::Instant::now();
-    let mut connected = connect().await;
-    while !matches!(connected, Ok(Some(_)))
-        && began.elapsed() < SESSION_CONTROL_RETRY_WAIT
-        && kwin_mcp_server_running(server_pid)
-    {
+    let mut silence = Duration::ZERO;
+    let connected = loop {
+        let attempt = std::time::Instant::now();
+        match connect().await {
+            Ok(Some(service)) => break Some(service),
+            Ok(None) => silence = Duration::ZERO,
+            Err(_) => silence += attempt.elapsed(),
+        }
+        if silence >= SESSION_CONTROL_SILENCE
+            || began.elapsed() >= SESSION_CONTROL_RETRY_WAIT
+            || !kwin_mcp_server_running(server_pid)
+        {
+            break None;
+        }
         tokio::time::sleep(SESSION_CONTROL_RETRY_INTERVAL).await;
-        connected = connect().await;
-    }
-    let Ok(Some(mut service)) = connected else {
+    };
+    let Some(mut service) = connected else {
         return if expected_owner.is_some() {
             Err(session_attach_error(
                 "attached_session_owner_unavailable",
@@ -30618,7 +30649,7 @@ impl SessionRouter {
         }
         tools.push(rmcp::model::Tool::new(
             "session_list",
-            format!("List live isolated sessions in this server process. Retained terminal handles are also included. TTL-expired sessions are listed as expired and can be cleared with session_stop. Session IDs do not transfer to a new process after client migration or restart. If a saved ID is missing, a call with that ID reports structured session_status, the previous lifecycle record when available, and recovery guidance. session_list covers only this process; a live session on another same-user process is not listed here, but requests with its ID are forwarded to its owner. Each record's host names its machine; sessions this server started elsewhere with session_start host are included. Terminal sessions are listed as dead, stopped, expired, or start_blocked. {SESSION_OWNERSHIP_NOTICE}"),
+            format!("List live isolated sessions in this server process. Retained terminal handles are also included. Session IDs do not transfer to a new process after client migration or restart. If a saved ID is missing, a call with that ID reports structured session_status, the previous lifecycle record when available, and recovery guidance. session_list covers only this process; a live session on another same-user process is not listed here, but requests with its ID are forwarded to its owner. Each record's host names its machine; sessions this server started elsewhere with session_start host are included. Terminal sessions are listed as dead, stopped, expired (idle past the TTL), or start_blocked; session_stop clears them. An unreachable one comes back by itself when its compositor answers. {SESSION_OWNERSHIP_NOTICE}"),
             Arc::new(
                 serde_json::from_value(serde_json::json!({"type": "object", "properties": {}}))
                     .unwrap_or_default(),
