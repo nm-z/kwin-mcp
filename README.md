@@ -449,8 +449,45 @@ owned desktops; the attachment response identifies the selected foreign desktop.
 Only stop an attached session when the user requests it. An exited owner or a
 stopped session cannot be revived by attachment.
 
-Nested mounts under HOME require separate overlays. Regular files directly in
-their ancestor directories are copied into the private session. For files larger
+### Mounts below HOME
+
+A session gets one overlay over HOME. The kernel refuses it when a mount lies
+below HOME (a network share, a FUSE mount, another overlay): a user namespace may
+not see what such a mount covers. Each folder beside the mounts then gets an
+overlay of its own, several hundred in a large HOME, and the kernel logs two lines
+for each.
+
+Root can end this once per machine by mounting HOME a second time, read-only and
+without the mounts below it, where kwin-mcp looks for it. The mounts themselves
+still show in the session, read-only as before. In a checkout of this repository:
+
+```bash
+unit=$(systemd-escape -p --suffix=mount /run/kwin-mcp/home)
+sed "s/USER/$USER/g" systemd/kwin-mcp-home.conf |
+    sudo install -m 644 /dev/stdin /etc/tmpfiles.d/kwin-mcp-home.conf
+sed "s|/home/USER|$HOME|" systemd/kwin-mcp-home.mount |
+    sudo install -m 644 /dev/stdin "/etc/systemd/system/$unit"
+sudo systemd-tmpfiles --create kwin-mcp-home.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now "$unit"
+```
+
+`home_overlays` in the `session_start` result says which way a session took. A
+session uses the view only while it is mounted, shows the same directory as HOME
+and has no mounts below it; otherwise each folder gets its overlay as described.
+No session sees the view itself.
+
+To undo it:
+
+```bash
+unit=$(systemd-escape -p --suffix=mount /run/kwin-mcp/home)
+sudo systemctl disable --now "$unit"
+sudo rm "/etc/systemd/system/$unit" /etc/tmpfiles.d/kwin-mcp-home.conf
+sudo systemctl daemon-reload
+```
+
+Without the view, regular files directly in the ancestor directories of a mount
+are copied into the private session. For files larger
 than 64 MiB, kwin-mcp first tries a copy-on-write reflink. If the filesystem cannot
 clone the file, it uses a read-only bind instead of copying its data during
 startup. Other files and directory overlays keep their existing write behavior.
