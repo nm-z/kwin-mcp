@@ -14509,8 +14509,8 @@ const NAVIGATION_POLL: Duration = Duration::from_millis(200);
 const CDP_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the address bar may take to report focus after it was asked for.
 const ADDRESS_FOCUS_WAIT: Duration = Duration::from_millis(1500);
-/// How often an address is entered when something else in the window takes the keyboard
-/// meanwhile.
+/// How often an address is entered when the address bar does not get all of it, because
+/// something else in the window takes the keyboard meanwhile.
 const ADDRESS_ATTEMPTS: u32 = 2;
 /// How long the address bar may take to show a typed address.
 const ADDRESS_TEXT_WAIT: Duration = Duration::from_secs(2);
@@ -22410,7 +22410,7 @@ impl KwinMcp {
                     Err(_) => Err(None),
                 };
                 let store = self.clipboards.clone();
-                clipboard_kept = tokio::task::spawn_blocking(move || {
+                clipboard_kept &= tokio::task::spawn_blocking(move || {
                     store
                         .lock()
                         .is_ok_and(|mut store| store.take_back(loan).is_ok())
@@ -22422,9 +22422,9 @@ impl KwinMcp {
             };
             // The browser can open a bubble of its own at any moment, and that takes the
             // keyboard: the keys after it do not arrive here, and Return would press its
-            // button (#1085).
-            if address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await {
-                break entered;
+            // button. So Return needs the whole address and the keyboard (#1085).
+            if entered.is_ok() && address_focus_within(&ui, ADDRESS_FOCUS_WAIT / 3).await {
+                break Ok(());
             }
             if attempts == ADDRESS_ATTEMPTS {
                 break Err(ui.address_text(ADDRESS_TEXT_WAIT).await);
