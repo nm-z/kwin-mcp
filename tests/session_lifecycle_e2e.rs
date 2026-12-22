@@ -10219,7 +10219,7 @@ fn viewer_titles_identify_sessions_and_update_reasons_in_private_desktop() {
 
 #[test]
 #[ignore = "requires private KWin sessions, Konsole, PipeWire, WirePlumber, and Vulkan"]
-fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
+fn a_viewer_whose_stream_stalls_ends_with_that_reason_and_the_next_one_opens() {
     assert_eq!(std::env::var("KWIN_MCP_E2E").as_deref(), Ok("1"));
     let mut desktop = RpcClient::start();
     initialize(&mut desktop);
@@ -10313,7 +10313,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
     client.send(4,"tools/call",json!({"name":"viewer_open","arguments":{"session_id":session,"shot":shot,"reason":"Verify the picture is visible"}}));
     let deadline = Instant::now() + Duration::from_secs(3);
     // A suspended policy manager can block registry enumeration before
-    // PipeWire creates a stream. Both stages must surface a bounded failure.
+    // PipeWire creates a stream. The viewer names either stage.
     let node = loop {
         let state = std::fs::read(path.join("viewer-pipewire.json"))
             .ok()
@@ -10381,7 +10381,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
     let result = client.response(4, Duration::from_secs(10));
     println!("viewer result: {}", result["result"]["structuredContent"]);
     assert_eq!(
-        result["result"]["structuredContent"]["viewer"]["state"], "unavailable",
+        result["result"]["structuredContent"]["viewer"]["state"], "starting",
         "{result}"
     );
     let stalled: Value = serde_json::from_slice(
@@ -10399,16 +10399,37 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
     );
     assert!(result.to_string().contains(stage), "{result}");
     assert!(began.elapsed() < Duration::from_secs(8));
-    let status: Value = serde_json::from_str(
-        &std::fs::read_to_string(path.join("viewer-status.json")).expect("status file"),
-    )
-    .expect("status JSON");
-    assert_eq!(status["state"], "failed");
+    // No picture comes, so the viewer ends itself and says why (#1112).
+    let deadline = began + Duration::from_secs(40);
+    let status = loop {
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(path.join("viewer-status.json")).expect("status file"),
+        )
+        .expect("status JSON");
+        if status["state"] != "starting" {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the viewer waits on: {status}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(status["state"], "failed", "{status}");
+    let detail = status["detail"].as_str().expect("failure detail");
     assert!(
-        status["detail"]
+        detail.contains("without a picture from the session") && detail.contains(stage),
+        "{status}"
+    );
+    thread::sleep(Duration::from_millis(500));
+    let told = call_tool(
+        &mut client,
+        11,
+        "window_list",
+        json!({"session_id":session}),
+    );
+    assert!(
+        told["result"]["content"][0]["text"]
             .as_str()
-            .expect("failure detail")
-            .contains(stage)
+            .is_some_and(|line| line.starts_with("viewer: crashed at ") && line.contains(stage)),
+        "{told}"
     );
     drop(resume);
     look(&mut client, json!({"session_id":session}));
@@ -10453,7 +10474,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
     );
     desktop.stop_process();
     println!(
-        "PASS: live KWin node stalled while its policy manager was suspended; bounded unavailable/failed result with its PipeWire stage; retry presents a frame"
+        "PASS: live KWin node stalled while its policy manager was suspended; viewer_open says starting with the PipeWire stage, the viewer ends itself with it, and the next one presents a frame"
     );
 }
 
