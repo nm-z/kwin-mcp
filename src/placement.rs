@@ -315,10 +315,8 @@ fn config_path() -> Result<PathBuf, String> {
 pub fn take_lease(
     arguments: Option<&mut serde_json::Map<String, serde_json::Value>>,
 ) -> Option<String> {
-    match arguments?.remove(LEASE_ARGUMENT)? {
-        serde_json::Value::String(lease) => Some(lease),
-        _ => None,
-    }
+    let lease = arguments?.remove(LEASE_ARGUMENT)?;
+    lease.as_str().map(str::to_owned)
 }
 
 /// The argument that ties a session to this machine, if one does.
@@ -342,8 +340,8 @@ pub fn needs_this_machine(
 mod tests {
     use super::*;
 
-    fn read(reply: &str) -> Reply {
-        serde_json::from_str(reply).expect("a reply")
+    fn read(reply: &str) -> Result<Reply, String> {
+        serde_json::from_str(reply).map_err(|error| error.to_string())
     }
 
     #[test]
@@ -400,7 +398,7 @@ mod tests {
             {"name": "rack", "room": true, "available_mib": 33200, "left_mib": 27300, "idle_cpu_percent": 11,
              "disk_waits_percent": 42, "pending": 2, "reason": "most room"},
             {"name": "gone", "room": false, "available_mib": null, "idle_cpu_percent": null, "pending": null}]}"#;
-        let Answer::Taken(place) = answer(any, read(taken))? else {
+        let Answer::Taken(place) = answer(any, read(taken)?)? else {
             return Err("no room".to_owned());
         };
         assert_eq!(
@@ -410,28 +408,29 @@ mod tests {
         assert_eq!(place.machine.report()["available_mib"], 33200.0);
         // A machine that was not asked for, or that has no numbers, is no answer.
         let gone = BTreeSet::from(["rack".to_owned()]);
-        assert!(answer(Wanted::MostRoom { not: &gone }, read(taken)).is_err());
-        assert!(answer(Wanted::Only(LOCAL), read(taken)).is_err());
-        assert!(answer(Wanted::Only("desk"), read(taken)).is_err());
+        assert!(answer(Wanted::MostRoom { not: &gone }, read(taken)?).is_err());
+        assert!(answer(Wanted::Only(LOCAL), read(taken)?).is_err());
+        assert!(answer(Wanted::Only("desk"), read(taken)?).is_err());
         let bare = r#"{"ok": true, "target": "rack", "lease": "l"}"#;
-        assert!(answer(any, read(bare)).is_err());
-        assert!(answer(any, read(r#"{"ok": true}"#)).is_err());
+        assert!(answer(any, read(bare)?).is_err());
+        assert!(answer(any, read(r#"{"ok": true}"#)?).is_err());
         Ok(())
     }
 
     #[test]
-    fn no_room_is_an_answer_and_any_other_refusal_an_error() {
+    fn no_room_is_an_answer_and_any_other_refusal_an_error() -> Result<(), String> {
         let none = BTreeSet::new();
         let any = Wanted::MostRoom { not: &none };
         let full = r#"{"ok": false, "error": "no_room", "text": "none", "targets": [{"name": "rack", "reason": "700 MiB"}]}"#;
         assert!(
-            matches!(answer(any, read(full)), Ok(Answer::Full(machines)) if machines[0].reason == "700 MiB")
+            matches!(answer(any, read(full)?), Ok(Answer::Full(machines)) if machines[0].reason == "700 MiB")
         );
         let refused = answer(
             any,
-            read(r#"{"ok": false, "error": "unknown_op", "text": "there is no op place"}"#),
+            read(r#"{"ok": false, "error": "unknown_op", "text": "there is no op place"}"#)?,
         );
         assert!(refused.is_err_and(|error| error.contains("unknown_op: there is no op place")));
+        Ok(())
     }
 
     #[test]

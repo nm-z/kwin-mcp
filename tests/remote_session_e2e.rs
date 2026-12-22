@@ -767,12 +767,15 @@ fn a_listener_on_a_network_follows_the_address_of_its_machine() {
 
 // ── The machine with the most room (#1075) ──────────────────────────────
 
+/// A machine: its name, whether it has room, and its available MiB.
+type Row = (&'static str, bool, u64);
+
 /// Stands in for the daemon that knows the room of the machines: it answers the
-/// messages that src/placement.rs sends. `rows` has one machine each (name,
-/// room, available MiB), best first, and `said` every message it got.
+/// messages that src/placement.rs sends. `rows` has the machines, best first, and
+/// `said` every message it got.
 struct Placement {
     socket: PathBuf,
-    rows: Arc<Mutex<Vec<(&'static str, bool, u64)>>>,
+    rows: Arc<Mutex<Vec<Row>>>,
     said: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -804,7 +807,7 @@ impl Placement {
         placement
     }
 
-    fn answer(here: &str, rows: &[(&str, bool, u64)], message: &Value) -> Value {
+    fn answer(here: &str, rows: &[Row], message: &Value) -> Value {
         if message["op"] != "place" {
             return json!({"v":1, "id":message["id"], "ok":true});
         }
@@ -836,7 +839,7 @@ impl Placement {
         })
     }
 
-    fn order(&self, rows: &[(&'static str, bool, u64)]) {
+    fn order(&self, rows: &[Row]) {
         *self.rows.lock().expect("rows") = rows.to_vec();
     }
 
