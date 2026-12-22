@@ -21,6 +21,8 @@
 //!   a_suggestion_of_the_address_bar_is_clicked_by_name   (#1122) a list that Chrome draws
 //!       into its window
 //!   an_entry_of_chromes_menu_is_clicked_by_name   (#1131) refused as covered by the menu
+//!   a_button_of_a_window_on_half_the_screen_is_clicked_by_name   (#1132) Chrome counts
+//!       the shadow of a window that is not maximized
 //!
 //! Run an ignored case with `systemd-run --user --wait --pipe --collect env
 //! KWIN_MCP_E2E_SERVER=<binary> <test exe> --ignored --test-threads=1 NAME`; without
@@ -608,6 +610,57 @@ fn an_entry_of_chromes_menu_is_clicked_by_name() {
     );
     assert!(reply["error"].is_null(), "{reply}");
     assert!(second.is_some(), "no second window after {reply}");
+}
+
+/// The accessible frame of a Chrome window that is not maximized is larger than the
+/// window, by the shadow around it. The page says where it was clicked.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
+fn a_button_of_a_window_on_half_the_screen_is_clicked_by_name() {
+    let mut desk = Desk::start("half", |_| {});
+    let page = desk.page(
+        "half.html",
+        "<html><head><title>half-start</title></head><body>\
+         <button style=\"position:fixed;left:200px;top:100px;width:16px;height:16px;padding:0;overflow:hidden\"\
+         onclick=\"document.title='half-clicked'\">Small target</button></body></html>",
+    );
+    desk.launch(&format!("google-chrome-stable {page}"));
+    desk.shown("Small target", 40);
+    desk.tool("keyboard_key", json!({"key":"super+Right"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut width = json!(null);
+    while Instant::now() < deadline && width != json!(640.0) {
+        std::thread::sleep(Duration::from_millis(300));
+        width = desk
+            .window_titled("half-start", 1)
+            .map(|window| window["w"].clone())
+            .unwrap_or_default();
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    desk.evidence("half-before");
+    let reply = desk.tool(
+        "mouse_click_element",
+        json!({"query":"Small target", "role":"button", "timeout_seconds":20}),
+    );
+    let clicked = desk.window_titled("half-clicked", 10);
+    let menu = desk.tool(
+        "mouse_click_element",
+        json!({"query":"Chrome", "role":"button", "exact":true, "timeout_seconds":20}),
+    );
+    desk.shown("New window", 10);
+    desk.evidence("half-menu");
+    let entry = desk.tool(
+        "mouse_click_element",
+        json!({"query":"New window", "role":"menu item", "timeout_seconds":20}),
+    );
+    let second = desk.window_titled("New Tab", 10);
+
+    assert_eq!(width, json!(640.0), "the window took half of the screen");
+    assert!(reply["error"].is_null(), "{reply}");
+    assert!(clicked.is_some(), "the click missed the button: {reply}");
+    assert!(menu["error"].is_null(), "{menu}");
+    assert!(entry["error"].is_null(), "{entry}");
+    assert!(second.is_some(), "no second window after {entry}");
 }
 
 /// A page that asks for a sign-in and the provider it asks (FedCM), on one port of the

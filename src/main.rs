@@ -13177,6 +13177,10 @@ struct WindowSnapshot {
     h: f64,
     #[serde(rename = "stackingOrder")]
     stacking_order: i32,
+    /// KWin's buffer geometry: x, y, width, height. It holds the shadow that a program
+    /// draws around its window, as Chrome does around one that is not maximized.
+    #[serde(default, skip_serializing)]
+    buffer: Option<[f64; 4]>,
 }
 
 impl WindowSnapshot {
@@ -13277,7 +13281,7 @@ async fn window_snapshots(
          for (var i = windows.length - 1; i >= 0; --i) {\
            var w = windows[i];\
            if (!w.managed || w.deleted || w.desktopWindow || w.dock || w.outline) continue;\
-           var g = w.clientGeometry;\
+           var g = w.clientGeometry, b = w.bufferGeometry;\
            result.push({\
              id:w.internalId.toString(),title:w.caption,\
              resourceClass:w.resourceClass,resourceName:w.resourceName,pid:w.pid,\
@@ -13285,7 +13289,8 @@ async fn window_snapshots(
              modal:w.modal,transient:w.transient,\
              dialog:w.dialog,popup:w.popupWindow,\
              transientFor:w.transientFor ? w.transientFor.internalId.toString() : null,\
-             x:g.x,y:g.y,w:g.width,h:g.height,stackingOrder:w.stackingOrder\
+             x:g.x,y:g.y,w:g.width,h:g.height,stackingOrder:w.stackingOrder,\
+             buffer:[b.x,b.y,b.width,b.height]\
            });\
          }",
     )
@@ -17207,7 +17212,7 @@ fn pair_frames_with_windows<'a>(
                 .filter(|window| {
                     !window.popup
                         && !taken(window)
-                        && find_ui_frame_aligned(window, frame.bounds)
+                        && window_in_frame(window, frame.bounds).is_some()
                         && frame.may_own(window)
                         && if captioned.is_empty() {
                             !claimed(window)
@@ -17322,8 +17327,33 @@ fn find_ui_frame_window<'a>(
     }
 }
 
-fn find_ui_frame_aligned(window: &WindowSnapshot, bounds: (i32, i32, i32, i32)) -> bool {
-    (f64::from(bounds.2) - window.w).abs() <= 2.0 && (f64::from(bounds.3) - window.h).abs() <= 2.0
+/// The bounds that the window itself has in a frame with these bounds, or None when the
+/// frame has not its size. Chrome's frame of a window that is not maximized includes the
+/// shadow around it (#1132).
+fn window_in_frame(
+    window: &WindowSnapshot,
+    bounds: drawn_frame::Bounds,
+) -> Option<drawn_frame::Bounds> {
+    let sized = |w: f64, h: f64| {
+        (f64::from(bounds.2) - w).abs() <= 2.0 && (f64::from(bounds.3) - h).abs() <= 2.0
+    };
+    if sized(window.w, window.h) {
+        return Some(bounds);
+    }
+    let [x, y, w, h] = window.buffer?;
+    // Whole pixels, which the geometry of a window here has.
+    #[expect(clippy::as_conversions, reason = "a margin of some pixels")]
+    let margin = |inner: f64, outer: f64| (inner - outer).round() as i32;
+    let (left, top) = (margin(window.x, x), margin(window.y, y));
+    let (across, down) = (margin(w, window.w), margin(h, window.h));
+    sized(w, h).then(|| {
+        (
+            bounds.0 + left,
+            bounds.1 + top,
+            bounds.2 - across,
+            bounds.3 - down,
+        )
+    })
 }
 
 fn find_ui_native_match(
@@ -17333,6 +17363,9 @@ fn find_ui_native_match(
     frame: (i32, i32, i32, i32),
 ) -> serde_json::Value {
     let (x, y, w, h) = node.bounds;
+    let own = window.and_then(|window| window_in_frame(window, frame));
+    let aligned = own.is_some();
+    let frame = own.unwrap_or(frame);
     // Subtract the provider's own frame origin, not the compositor origin. This
     // works for both real screen-relative extents and Qt's local-origin extents.
     let relative_x = f64::from(x) - f64::from(frame.0);
@@ -17342,7 +17375,6 @@ fn find_ui_native_match(
     let in_frame = cx >= 0.0 && cy >= 0.0 && cx < f64::from(frame.2) && cy < f64::from(frame.3);
     let provider_visible = node.states.iter().any(|state| state == "visible");
     let visible = provider_visible && in_frame && window.is_none_or(|window| !window.minimized);
-    let aligned = window.is_some_and(|window| find_ui_frame_aligned(window, frame));
     let covered = aligned
         && window.is_some_and(|matched| {
             windows.iter().any(|other| {
@@ -22340,8 +22372,8 @@ impl KwinMcp {
                 .iter()
                 .map(|(app, ..)| {
                     tops.iter().zip(&paired).find_map(|((other, _, _, object, _, node), pair)| {
-                        pair.filter(|(window, _)| other == app && window.active && find_ui_frame_aligned(window, node.bounds))
-                            .map(|(window, _)| (window, node.bounds, object))
+                        pair.filter(|(window, _)| other == app && window.active)
+                            .and_then(|(window, _)| Some((window, window_in_frame(window, node.bounds)?, object)))
                     })
                 })
                 .collect();
@@ -33256,6 +33288,7 @@ mod launch_attribution_tests {
             w: 800.0,
             h: 600.0,
             stacking_order: 0,
+            buffer: None,
         }
     }
 
@@ -33633,6 +33666,7 @@ mod window_resolution_tests {
             w: 100.0,
             h: 100.0,
             stacking_order: 0,
+            buffer: None,
         }
     }
 
@@ -34254,6 +34288,7 @@ mod startup_report_tests {
             w: 3840.0,
             h: 2160.0,
             stacking_order: 0,
+            buffer: None,
         };
         let compact = window.compact();
         assert_eq!(compact["active"], true);
@@ -35818,7 +35853,7 @@ mod ui_match_context_tests {
     use super::{
         AtspiNode, FrameFacts, StackedWindow, WindowSnapshot, drawn_frame, find_ui_frame_window,
         find_ui_native_match, find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
-        popup_surface, windows_above,
+        popup_surface, window_in_frame, windows_above,
     };
     use drawn_frame::{Bounds, DrawnFrame, Leaf, Look, Place};
 
@@ -35842,6 +35877,7 @@ mod ui_match_context_tests {
             w: 312.0,
             h: 101.0,
             stacking_order: 0,
+            buffer: None,
         }
     }
     fn node(bounds: (i32, i32, i32, i32)) -> AtspiNode {
@@ -36126,6 +36162,73 @@ mod ui_match_context_tests {
         let below = entry((700, 300, 100, 32), &stack[1]);
         assert_eq!(below["occluded"], true, "{below}");
         assert!(entry((541, 300, 342, 32), &stack[2])["occluded"].is_null());
+    }
+
+    /// #1132: Chrome's accessible frame of a window on the right half of the screen, with
+    /// the numbers of Chrome 152. It includes 10 pixels of shadow on every side.
+    #[test]
+    fn issue1132_a_window_with_a_shadow_gives_its_elements_their_places() {
+        let half = WindowSnapshot {
+            x: 640.0,
+            w: 640.0,
+            h: 720.0,
+            buffer: Some([630.0, -10.0, 660.0, 740.0]),
+            ..chrome_window("half", "Shop - Google Chrome", true)
+        };
+        let frame = (0, 0, 660, 740);
+        assert_eq!(window_in_frame(&half, frame), Some((10, 10, 640, 720)));
+        assert_eq!(
+            window_in_frame(&half, (0, 0, 640, 720)),
+            Some((0, 0, 640, 720)),
+            "a program that leaves the shadow out"
+        );
+        assert_eq!(window_in_frame(&half, (0, 0, 800, 600)), None);
+        let menu_button = find_ui_native_match(
+            &node((610, 56, 40, 34)),
+            Some(&half),
+            std::slice::from_ref(&half),
+            frame,
+        );
+        assert_eq!(menu_button["mouse_coordinates_usable"], true);
+        assert_eq!(menu_button["bounds"]["x"], 600.0);
+        assert_eq!(menu_button["bounds"]["y"], 46.0);
+        assert_eq!(menu_button["mapped_screen_bounds"]["x"], 1240.0);
+        // The shadow is no part of the window.
+        let shadow = find_ui_native_match(
+            &node((651, 300, 8, 8)),
+            Some(&half),
+            std::slice::from_ref(&half),
+            frame,
+        );
+        assert_eq!(shadow["visible"], false);
+
+        // Its menu, whose bounds are measured from the same frame.
+        let menu = StackedWindow {
+            id: "menu".to_owned(),
+            pid: 76,
+            managed: true,
+            popup: true,
+            transient_for: Some("half".to_owned()),
+            shown: true,
+            frame: [877.0, 80.0, 397.0, 630.0],
+            buffer: [853.0, 68.0, 445.0, 678.0],
+        };
+        let browser = StackedWindow {
+            id: "half".to_owned(),
+            popup: false,
+            transient_for: None,
+            frame: [640.0, 0.0, 640.0, 720.0],
+            buffer: [630.0, -10.0, 660.0, 740.0],
+            ..menu.clone()
+        };
+        let found = popup_surface(
+            &[browser, menu],
+            &half,
+            (10, 10, 640, 720),
+            (223, 78, 445, 678),
+        )
+        .map(|surface| surface.id.clone());
+        assert_eq!(found.as_deref(), Some("menu"));
     }
 
     /// #1110: Chrome's sign-in prompt has no window, and which one shows it is asked of
