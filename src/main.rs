@@ -8,6 +8,7 @@ macro_rules! eprintln {
 }
 
 mod browser_address;
+mod drawn_frame;
 mod file_import;
 
 mod fuse_bridge {
@@ -14811,6 +14812,20 @@ impl ClickRefusal<'_> {
                     ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_SHARED_CAPTION => format!(
                         "{named}: several windows of the session have its frame's caption, so it is not known which of them shows it; take a screenshot of the window wanted and use mouse_click with the position seen there"
                     ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_UNSEEN => format!(
+                        "{named}: its frame has no window of its own, as with a browser's prompt, and no picture of a window of its application shows it; bring the tab it belongs to to the front and retry, or take a screenshot and use mouse_click with the position seen there"
+                    ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_RIVALS => {
+                        let titles: Vec<String> = std::iter::once(&first["prompt"])
+                            .chain(first["other_prompts"].as_array().into_iter().flatten())
+                            .filter_map(serde_json::Value::as_str)
+                            .map(|title| format!("'{title}'"))
+                            .collect();
+                        format!(
+                            "{named}: the window shows one of the prompts {}, and neither its picture nor the address of its page tells which; read the title in a screenshot and use mouse_click with the position seen there, or close the tab of the other prompt and retry",
+                            titles.join(" and ")
+                        )
+                    }
                     ClickBlock::Unmapped => format!(
                         "{named}: its frame could not be paired with a KWin window, so its bounds are not window pixels; take a screenshot and use mouse_click with the position seen there"
                     ),
@@ -17116,12 +17131,28 @@ struct FrameFacts<'a> {
     bounds: (i32, i32, i32, i32),
     /// Process of the application that owns the frame, when the bus reports it.
     pid: Option<u32>,
+    /// The application's place on the accessibility bus, the same for all its frames.
+    app: usize,
+}
+
+impl FrameFacts<'_> {
+    /// Whether the window is one of the frame's process, as far as that is known.
+    fn may_own(&self, window: &WindowSnapshot) -> bool {
+        self.pid
+            .is_none_or(|pid| i64::from(window.pid) == i64::from(pid))
+    }
 }
 
 const FRAME_LINK_TITLE: &str = "unique_title_and_frame_size";
 const FRAME_LINK_PROCESS: &str = "process_and_frame_size";
 /// Several windows carry the frame's caption and nothing tells which one it is.
 const FRAME_LINK_SHARED_CAPTION: &str = "caption_shared_by_windows";
+/// The frame has no window of its own, and this one's picture shows it.
+const FRAME_LINK_PICTURE: &str = "seen_in_window_picture";
+/// The frame has no window of its own, and its application's windows do not show it.
+const FRAME_LINK_UNSEEN: &str = "not_seen_in_window_pictures";
+/// The frame has no window of its own, and a window shows it or another one like it.
+const FRAME_LINK_RIVALS: &str = "prompts_look_alike";
 
 /// The KWin window of each frame, with how it was paired.
 ///
@@ -17168,9 +17199,7 @@ fn pair_frames_with_windows<'a>(
                     !window.popup
                         && !taken(window)
                         && find_ui_frame_aligned(window, frame.bounds)
-                        && frame
-                            .pid
-                            .is_none_or(|pid| i64::from(window.pid) == i64::from(pid))
+                        && frame.may_own(window)
                         && if captioned.is_empty() {
                             !claimed(window)
                         } else {
@@ -22180,10 +22209,11 @@ impl KwinMcp {
             }
             let facts: Vec<FrameFacts> = tops
                 .iter()
-                .map(|(_, _, pid, _, _, node)| FrameFacts {
+                .map(|(app, _, pid, _, _, node)| FrameFacts {
                     name: &node.name,
                     bounds: node.bounds,
                     pid: *pid,
+                    app: *app,
                 })
                 .collect();
             let paired = pair_frames_with_windows(&windows, &facts);
@@ -22200,15 +22230,44 @@ impl KwinMcp {
                 })
                 .collect();
             let is_popup = |index: usize| paired[index].is_none() && tops[index].5.name.is_empty() && parents[index].is_some();
+            // A titled frame that is no window's is drawn into one, as Chrome's sign-in
+            // prompt is (#1110). Unlike a menu it stays when another window or another
+            // tab comes to the front, so it need not be the active window that shows it.
+            let mut drawn = Vec::new();
+            for (index, frame) in facts.iter().enumerate() {
+                if paired[index].is_some()
+                    || frame.name.is_empty()
+                    || !find_ui_captioned_windows(&windows, frame.name).is_empty()
+                {
+                    continue;
+                }
+                let hosts = drawn_frame::hosts(&windows, &facts, &paired, frame.app);
+                if hosts.is_empty() {
+                    continue;
+                }
+                let screenshots = KWinScreenShot2Proxy::builder(&conn)
+                    .destination(self.kwin_unique_name().await?).map_err(KwinError::from)?
+                    .build().await.map_err(KwinError::from)?;
+                let look = drawn_frame::DrawnFrame::look(
+                    &bus, &tops[index].3, frame, &hosts, &screenshots, &mut errors,
+                );
+                drawn.push((index, look.await));
+            }
+            let places = drawn_frame::places(&drawn, &address, &mut errors).await;
+            let is_drawn = |index: usize| drawn.iter().any(|(other, _)| *other == index);
             let mut order: Vec<usize> = (0..tops.len()).collect();
-            order.sort_by_key(|&index| !(is_popup(index) || paired[index].is_some_and(|(window, _)| window.active)));
+            order.sort_by_key(|&index| !(is_popup(index) || is_drawn(index) || paired[index].is_some_and(|(window, _)| window.active)));
             for index in order {
                 {
                     let (_, app_name, _, frame_obj, (bus_name, frame_path), frame_node) = &tops[index];
                     let popup = is_popup(index);
-                    let (associated, origin, link) = match parents[index] {
-                        Some((window, bounds)) if popup => (Some(window), bounds, "popup_of_active_window"),
-                        _ => (
+                    let place = places.iter().find(|(other, _)| *other == index).map(|(_, place)| place);
+                    let (associated, origin, link) = match (place, parents[index]) {
+                        (Some(drawn_frame::Place::Shown(window, bounds)), _) => (Some(*window), *bounds, FRAME_LINK_PICTURE),
+                        (Some(drawn_frame::Place::Unseen), _) => (None, frame_node.bounds, FRAME_LINK_UNSEEN),
+                        (Some(drawn_frame::Place::Rivals(_)), _) => (None, frame_node.bounds, FRAME_LINK_RIVALS),
+                        (None, Some((window, bounds))) if popup => (Some(window), bounds, "popup_of_active_window"),
+                        (None, _) => (
                             paired[index].map(|(window, _)| window),
                             frame_node.bounds,
                             match paired[index] {
@@ -22235,6 +22294,13 @@ impl KwinMcp {
                         let mut matched = find_ui_native_match(&node, associated, &windows, origin);
                         if link != FRAME_LINK_TITLE {
                             matched["window_association"] = serde_json::json!(link);
+                        }
+                        // Which prompt it is: the buttons of two sites' prompts are named alike.
+                        if place.is_some() {
+                            matched["prompt"] = serde_json::json!(frame_node.name);
+                        }
+                        if let Some(drawn_frame::Place::Rivals(titles)) = place {
+                            matched["other_prompts"] = serde_json::json!(titles);
                         }
                         matched["surface"] = surface.clone();
                         matched["object_path"] = serde_json::json!(path);
@@ -23541,7 +23607,7 @@ impl KwinMcp {
                 .map(|element| {
                     let mut seen =
                         serde_json::json!({"role": element["role"], "name": element["name"]});
-                    for key in ["visible", "window_id"] {
+                    for key in ["visible", "window_id", "prompt"] {
                         if !element[key].is_null() {
                             seen[key] = element[key].clone();
                         }
@@ -23562,7 +23628,10 @@ impl KwinMcp {
                 ));
             }
         };
-        let clicked = serde_json::json!({"role": element["role"], "name": element["name"]});
+        let mut clicked = serde_json::json!({"role": element["role"], "name": element["name"]});
+        if element["prompt"].is_string() {
+            clicked["prompt"] = element["prompt"].clone();
+        }
         let clickable = candidates.len();
         let disabled = element["enabled"] == false;
         self.mouse_click(
@@ -34368,6 +34437,28 @@ mod startup_report_tests {
             text.contains("several windows") && text.contains("caption"),
             "{text}"
         );
+        // A prompt that no window shows, as one of a tab behind another (#1110).
+        let unseen = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"not_seen_in_window_pictures"}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&unseen), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(text.contains("tab") && text.contains("retry"), "{text}");
+        // Two sites' prompts that the picture does not tell apart: both are named.
+        let rival = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"prompts_look_alike",
+                "prompt":"Sign in to shop.example", "other_prompts":["Sign in to mail.example"]}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&rival), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(
+            text.contains("'Sign in to shop.example' and 'Sign in to mail.example'"),
+            "{text}"
+        );
         // With CDP the same button is listed from the page DOM too (#1084). Only
         // one that accessibility lacks is known from there alone.
         let (cause, text) = explain(None, false, &[dom.clone(), twin.clone()], &[], &[]);
@@ -35581,9 +35672,10 @@ mod ssh_config_tests {
 #[cfg(test)]
 mod ui_match_context_tests {
     use super::{
-        AtspiNode, FrameFacts, WindowSnapshot, find_ui_frame_window, find_ui_native_match,
-        find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
+        AtspiNode, FrameFacts, WindowSnapshot, drawn_frame, find_ui_frame_window,
+        find_ui_native_match, find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
     };
+    use drawn_frame::{Bounds, DrawnFrame, Leaf, Look, Place};
 
     fn window() -> WindowSnapshot {
         WindowSnapshot {
@@ -35706,6 +35798,7 @@ mod ui_match_context_tests {
             name,
             bounds: (0, 0, 1920, 1080),
             pid,
+            app: 0,
         }
     }
 
@@ -35785,6 +35878,7 @@ mod ui_match_context_tests {
             name: "Who's using Chrome?",
             bounds: (0, 0, 800, 600),
             pid: Some(76),
+            app: 0,
         };
         assert_eq!(pairs(windows, &[small]), [None]);
         assert_eq!(pairs(windows, &[frame("", Some(76))]), [None]);
@@ -35817,6 +35911,207 @@ mod ui_match_context_tests {
         );
         // One of the two frames alone is no more certain.
         assert_eq!(pairs(&windows[..2], &frames[..1]), [None]);
+    }
+
+    /// #1110: Chrome's sign-in prompt has no window, and which one shows it is asked of
+    /// every shown window of its application, the active one first.
+    #[test]
+    fn issue1110_a_prompt_is_looked_for_in_the_shown_windows_of_its_application() {
+        let windows = [
+            chrome_window("twin-1", "Shop - Google Chrome", false),
+            chrome_window("twin-2", "Shop - Google Chrome", false),
+            chrome_window("front", "Settings - Google Chrome", true),
+            WindowSnapshot {
+                minimized: true,
+                ..chrome_window("away", "Mail - Google Chrome", false)
+            },
+            WindowSnapshot {
+                pid: 9,
+                ..chrome_window("editor", "Notes", false)
+            },
+        ];
+        let frames = [
+            frame("Shop - Google Chrome", Some(76)),
+            frame("Shop - Google Chrome", Some(76)),
+            frame("Settings - Google Chrome", Some(76)),
+            frame("Mail - Google Chrome", Some(76)),
+            FrameFacts {
+                app: 1,
+                ..frame("Notes", Some(9))
+            },
+            FrameFacts {
+                bounds: (851, 103, 389, 275),
+                ..frame("Sign in to shop.example", Some(76))
+            },
+        ];
+        let paired = pair_frames_with_windows(&windows, &frames);
+        assert!(paired[5].is_none());
+        let hosts: Vec<&str> = drawn_frame::hosts(&windows, &frames, &paired, 0)
+            .iter()
+            .map(|(window, _)| window.id.as_str())
+            .collect();
+        assert_eq!(hosts, ["front", "twin-1", "twin-2"]);
+    }
+
+    const WHOLE: Bounds = (0, 0, 1920, 1080);
+    const PROMPT: Bounds = (851, 103, 389, 275);
+
+    /// Chrome's sign-in prompt for a site, as the picture of `window` shows it: the
+    /// button and the account are there, and the title is as told.
+    fn sign_in<'a>(
+        window: &'a WindowSnapshot,
+        site: &str,
+        title: Bounds,
+        look: Look,
+    ) -> DrawnFrame<'a> {
+        let leaf = |name: &str, bounds, look| Leaf {
+            name: name.to_owned(),
+            bounds,
+            look,
+        };
+        let name = format!("Sign in to {site}");
+        DrawnFrame {
+            leaves: vec![
+                leaf(&name, title, look),
+                leaf("sam@example.test", (912, 196, 127, 23), Look::Filled),
+                leaf("Continue as Sam", (870, 235, 351, 40), Look::Filled),
+            ],
+            title: name,
+            bounds: PROMPT,
+            host: Some((window, WHOLE)),
+        }
+    }
+
+    /// The place of the frame `index` as a word: the window, or the titles it can be.
+    fn place(drawn: &[(usize, DrawnFrame)], index: usize) -> String {
+        place_beside(drawn, index, None)
+    }
+
+    /// The same with the address of the page that the window shows.
+    fn place_beside(drawn: &[(usize, DrawnFrame)], index: usize, page: Option<&str>) -> String {
+        match drawn_frame::place_of(drawn, index, page) {
+            None => "not drawn".to_owned(),
+            Some(Place::Shown(window, _)) => window.id.clone(),
+            Some(Place::Unseen) => "unseen".to_owned(),
+            Some(Place::Rivals(titles)) => format!("or {}", titles.join(", ")),
+        }
+    }
+
+    /// #1110: the prompts of two tabs can have one place, and the hidden one keeps its
+    /// bounds. What only one of them has at its place tells which one is shown.
+    #[test]
+    fn issue1110_the_shown_one_of_two_prompts_at_one_place_is_found() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        // The longer title is drawn: the bounds of the shorter one cut through it.
+        let shown = sign_in(&window, "shop.example", long, Look::Filled);
+        let hidden = sign_in(&window, "a.example", short, Look::Absent);
+        let drawn = [(3, shown), (5, hidden)];
+        assert_eq!(place(&drawn, 3), "front");
+        assert_eq!(place(&drawn, 5), "unseen");
+        assert_eq!(place(&drawn, 4), "not drawn");
+        // The shorter one is drawn, and does not fill the bounds of the longer one.
+        let hidden = sign_in(&window, "shop.example", long, Look::Drawn);
+        let shown = sign_in(&window, "a.example", short, Look::Filled);
+        let drawn = [(3, hidden), (5, shown)];
+        assert_eq!(place(&drawn, 3), "unseen");
+        assert_eq!(place(&drawn, 5), "front");
+        // Where the account signed in before, the prompt has no line about its data.
+        let terms = |look| Leaf {
+            name: "To continue, id.example will share your name".to_owned(),
+            bounds: (870, 288, 328, 23),
+            look,
+        };
+        for (look, first_time, returning) in [
+            (Look::Filled, "front", "unseen"),
+            (Look::Absent, "unseen", "front"),
+        ] {
+            let mut new = sign_in(&window, "shop.example", long, Look::Drawn);
+            new.leaves.push(terms(look));
+            let known = sign_in(&window, "a.example", long, Look::Drawn);
+            let drawn = [(3, new), (5, known)];
+            assert_eq!(place(&drawn, 3), first_time);
+            assert_eq!(place(&drawn, 5), returning);
+        }
+    }
+
+    /// #1110: where the picture leaves two prompts, the one is shown whose title names
+    /// the site of the page in front. The picture comes first.
+    #[test]
+    fn issue1110_the_page_in_front_tells_two_like_prompts_apart() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let title = (870, 122, 323, 23);
+        let prompt = |site: &str| sign_in(&window, site, title, Look::Drawn);
+        let page = Some("https://www.shop.example/cart");
+        let drawn = [
+            (3, prompt("shop.example")),
+            (5, prompt("mail.example")),
+            (6, prompt("mail.example")),
+        ];
+        assert_eq!(place_beside(&drawn, 3, page), "front");
+        assert_eq!(place_beside(&drawn, 5, page), "unseen");
+        let page = Some("https://mail.example/");
+        assert_eq!(place_beside(&drawn, 3, page), "unseen");
+        assert_eq!(place_beside(&drawn, 5, page), "front");
+        // A picture that decides is not overruled.
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        let drawn = [
+            (3, sign_in(&window, "shop.example", long, Look::Filled)),
+            (5, sign_in(&window, "mail.example", short, Look::Absent)),
+        ];
+        assert_eq!(place_beside(&drawn, 3, page), "front");
+        assert_eq!(place_beside(&drawn, 5, page), "unseen");
+    }
+
+    /// #1110: Chrome 152 gives every title the width of the prompt, so the prompts of
+    /// two sites can differ in nothing but their words. A sign-in cannot be taken back.
+    #[test]
+    fn issue1110_two_prompts_that_look_alike_are_both_named() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let title = (870, 122, 323, 23);
+        let prompt = |site: &str| sign_in(&window, site, title, Look::Drawn);
+        let drawn = [(3, prompt("shop.example")), (5, prompt("mail.example"))];
+        assert_eq!(place(&drawn, 3), "or Sign in to mail.example");
+        assert_eq!(place(&drawn, 5), "or Sign in to shop.example");
+        // Both titles seem to be there, or neither does.
+        let (short, long) = ((870, 122, 225, 23), (870, 122, 312, 23));
+        for look in [Look::Filled, Look::Absent] {
+            let drawn = [
+                (3, sign_in(&window, "shop.example", long, look)),
+                (5, sign_in(&window, "a.example", short, look)),
+            ];
+            assert_eq!(place(&drawn, 3), "or Sign in to a.example");
+            assert_eq!(place(&drawn, 5), "or Sign in to shop.example");
+        }
+        // Neither does a page that both titles name, or none, or a page without a host.
+        for page in [
+            "https://mail.shop.example.test/",
+            "https://id.example/",
+            "file:///tmp/shop.example",
+        ] {
+            let prompt = |site: &str| prompt(&format!("{site} with id.example"));
+            let drawn = [(3, prompt("shop.example")), (5, prompt("mail.example"))];
+            assert_eq!(
+                place_beside(&drawn, 3, Some(page)),
+                "or Sign in to mail.example with id.example",
+                "{page}"
+            );
+        }
+        // Two tabs of one site have one prompt: it signs in to that site either way.
+        let drawn = [(3, prompt("shop.example")), (5, prompt("shop.example"))];
+        assert_eq!(place(&drawn, 3), "front");
+        // The other one is at another place, or no window shows it.
+        let elsewhere = DrawnFrame {
+            bounds: (115, 76, 334, 292),
+            ..prompt("mail.example")
+        };
+        let unseen = DrawnFrame {
+            host: None,
+            ..prompt("mail.example")
+        };
+        let drawn = [(3, prompt("shop.example")), (5, elsewhere), (6, unseen)];
+        assert_eq!(place(&drawn, 3), "front");
+        assert_eq!(place(&drawn, 6), "unseen");
     }
 
     /// #882: a caller asks for the role "text" when it means words on the screen.
