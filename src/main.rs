@@ -2867,14 +2867,18 @@ fn chromium_resource_class(resource_class: &str) -> bool {
     })
 }
 
-/// Why a window is refused that neither its class nor its process ties to a
-/// browser. An `--app` window's class is made from the page's address
-/// (`chrome-…-Default`), so only its process says whose window it is (#1069).
-fn not_a_browser(window: &WindowSnapshot) -> String {
-    format!(
+/// Whether `window` is a browser's: its class says so, or its process does, when
+/// the session's CDP connection reaches it (`reached`). An `--app` window's class
+/// is made from the page's address (`chrome-…-Default`), so only the process says
+/// whose window it is (#1069). The error is the reason for the caller.
+fn browser_window(window: &WindowSnapshot, reached: bool) -> Result<(), String> {
+    if reached || chromium_resource_class(&window.resource_class) {
+        return Ok(());
+    }
+    Err(format!(
         "the active window is {:?} ({}), not a Chromium-family browser, and the session's CDP connection does not reach its process {}",
         window.title, window.resource_class, window.pid
-    )
+    ))
 }
 
 async fn check_typing_window(
@@ -11687,7 +11691,11 @@ case "$name" in
     # documents never drew while a plain WebGL clear did (#1003). ANGLE on
     # OpenGL draws them. These follow the launcher's flags file, so they win
     # over it, and come before the caller's arguments, which win over them.
-    flags+=(--use-angle=gl --disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE)
+    # OutdatedBuildDetector is the "Can't update Chrome" notice of a build a few
+    # months old. Over an --app window it is a window of its own, which takes
+    # the focus from the page a moment after the launch (#1079). Chrome reads
+    # one --disable-features, the last, so all of them stand in this one.
+    flags+=(--use-angle=gl --disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,OutdatedBuildDetector)
     ;;
 esac
 # With two or more profiles a browser may open its profile picker, a window
@@ -20945,9 +20953,7 @@ impl KwinMcp {
                 Ok((link, _)) => link.reaches(window.pid).await,
                 Err(_) => false,
             };
-            if !owned && !chromium_resource_class(&window.resource_class) {
-                return Err(refuse("not_a_browser", not_a_browser(&window)));
-            }
+            browser_window(&window, owned).map_err(|detail| refuse("not_a_browser", detail))?;
             let (link, targets) = reached.map_err(|trouble| match trouble {
                 CdpTrouble::NoBrowser => refuse("cdp_unavailable", PAGE_READ_NEEDS_CDP.to_owned()),
                 CdpTrouble::Unresponsive(detail) => refuse(
@@ -22086,10 +22092,9 @@ impl KwinMcp {
                 .position(|window| window.id == active.id && window.active && !window.minimized)
                 .ok_or_else(|| refuse("target_changed", "the active window changed".to_owned()))?;
             let window = windows.swap_remove(index);
-            let known_class = chromium_resource_class(&window.resource_class);
             let through_cdp = params.method == NavigationMethod::Auto;
             let mut owner = None;
-            if cdp_trouble.is_none() && (through_cdp || !known_class) {
+            if cdp_trouble.is_none() && (through_cdp || browser_window(&window, false).is_err()) {
                 match sess.cdp.answering(sess.cdp_forward_port).await {
                     Ok((link, targets)) if link.reaches(window.pid).await => {
                         owner = Some((link, targets));
@@ -22098,9 +22103,8 @@ impl KwinMcp {
                     Err(trouble) => cdp_trouble = Some(trouble),
                 }
             }
-            if !known_class && owner.is_none() {
-                return Err(refuse("not_a_browser", not_a_browser(&window)));
-            }
+            browser_window(&window, owner.is_some())
+                .map_err(|detail| refuse("not_a_browser", detail))?;
             let settling = looks < NAVIGATION_CAPTION_LOOKS;
             looks += 1;
             if through_cdp && let Some((link, targets)) = &owner {

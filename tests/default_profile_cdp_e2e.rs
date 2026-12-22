@@ -626,7 +626,7 @@ fn open_app_window(desk: &mut Desk, profile: &str, page: &str, cdp: bool) -> (Va
         .map(|window| window["id"].clone())
         .collect();
     let launched = desk.launch(
-        &format!("google-chrome-stable --user-data-dir=/tmp/{profile} --no-first-run --no-default-browser-check --app={page}"),
+        &format!("google-chrome-stable --user-data-dir=/tmp/{profile} --app={page}"),
         json!({"cdp":cdp}),
     );
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -666,6 +666,11 @@ fn an_app_window_is_read_and_navigated_through_the_port() {
         "browser_eval",
         json!({"expression":"[document.title, innerWidth > 0, innerHeight > 0]"}),
     );
+    // A Chrome a few months old opened its "Can't update Chrome" notice within
+    // two seconds, as a window that took the focus (#1079). A current Chrome has
+    // no such notice, and the wait shows nothing there.
+    std::thread::sleep(Duration::from_secs(5));
+    let windows = desk.windows();
     let read = desk.tool("browser_read", json!({}));
     desk.evidence("app-window");
     let navigated = desk.tool("browser_navigate", json!({"url":two}));
@@ -683,6 +688,7 @@ fn an_app_window_is_read_and_navigated_through_the_port() {
         Some(json!(["app-one", true, true])),
         "{size}"
     );
+    assert_eq!(windows.len(), 1, "{windows:?}");
     assert!(content(&read).contains("app-one"), "{read}");
     assert_eq!(
         navigated["result"]["structuredContent"]["method"], "cdp",
