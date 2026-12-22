@@ -23,10 +23,13 @@
 //!
 //! From then on until bwrap has bound them, a few milliseconds, the host may
 //! still remove something. The kernel drops the mask of a removed entry with the
-//! entry. A removed folder can still be the lower layer of an overlay. It can no
-//! longer be mounted by its own path, but it is copied with the mounts around it,
-//! so bwrap binds the directory of the stage that holds the folders of sockets,
-//! and the one of databases, and not each folder. Only a folder of
+//! entry. A removed folder can still be the lower layer of an overlay: a session
+//! writes there and opens files by name, but the kernel lists no such folder
+//! (getdents64 gives ENOENT, which `ls` shows as an empty one), as for a lower
+//! folder that the host removes later. It can no longer be mounted by its own
+//! path, but it is copied with the mounts around it, so bwrap binds the directory
+//! of the stage that holds the folders of sockets, and the one of databases, and
+//! not each folder. Only a folder of
 //! `host_write_paths` and a mount below HOME with a mask in it have to be bound
 //! alone, and bwrap ends when one of them is removed in that time.
 //!
