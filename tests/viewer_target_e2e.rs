@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used)]
 
-//! The viewer and the session it shows (#911: #894, #895, #897).
+//! The viewer and the session it shows (#911: #894, #895, #897), and the
+//! calls after which it opens (#1063).
 //!
 //! `viewer_close` for a session whose owning server is gone needs no desktop.
 //! The other cases start real isolated desktops and are ignored by default:
@@ -158,6 +159,37 @@ impl Server {
         self.request("tools/call", json!({"name":name, "arguments":arguments}))
     }
 
+    /// Writes two calls back to back, as a client sends the calls of one
+    /// response, and returns their replies in that order.
+    fn pair(&mut self, first: (&str, Value), second: (&str, Value)) -> [Value; 2] {
+        let ids = [self.next, self.next + 1];
+        self.next += 2;
+        for (id, (name, arguments)) in ids.into_iter().zip([first, second]) {
+            self.send(&json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+                "params":{"name":name, "arguments":arguments}}));
+        }
+        let mut replies = [Value::Null, Value::Null];
+        while replies.iter().any(Value::is_null) {
+            let mut line = String::new();
+            let read = self.stdout.read_line(&mut line).expect("read reply");
+            assert!(read > 0, "server closed stdout before replies {ids:?}");
+            if let Ok(message) = serde_json::from_str::<Value>(&line)
+                && let Some(index) = ids.iter().position(|id| message["id"] == *id)
+            {
+                replies[index] = message;
+            }
+        }
+        replies
+    }
+
+    /// Takes a screenshot and waits as long as an agent needs to look at it.
+    /// The whole screen, since a session without a window has no other.
+    fn look(&mut self, session: &str) {
+        let shot = self.tool("screenshot", json!({"session_id":session, "full":true}));
+        assert!(shot["error"].is_null(), "{shot}");
+        std::thread::sleep(LOOK);
+    }
+
     /// Starts a session and returns its ID and workdir.
     fn session(&mut self, width: u32, height: u32) -> (String, PathBuf) {
         let started = self.tool("session_start", json!({"width":width, "height":height}));
@@ -175,6 +207,51 @@ impl Server {
         let status = self.child.wait().expect("server exit");
         assert!(status.success(), "server exit: {status}");
     }
+}
+
+/// Longer than the second after a screenshot's result in which a viewer_open
+/// counts as sent together with it.
+const LOOK: Duration = Duration::from_millis(1200);
+
+/// Checks that `reply` opened no viewer and says why.
+fn refused(reply: &Value, workdir: &Path, why: &str) {
+    let content = &reply["result"]["structuredContent"];
+    assert_eq!(content["status"], "not_opened", "{reply}");
+    assert_eq!(content["retry_safe"], true, "{reply}");
+    assert!(
+        content["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(why)),
+        "the reason does not name {why:?}: {reply}"
+    );
+    assert!(!workdir.join("viewer.log").exists(), "a viewer started");
+}
+
+fn opened(reply: &Value) {
+    let content = &reply["result"]["structuredContent"];
+    let log = content["viewer"]["log"]
+        .as_str()
+        .and_then(|log| std::fs::read_to_string(log).ok())
+        .unwrap_or_default();
+    assert_eq!(content["status"], "opened", "{reply}\n{log}");
+    assert_eq!(content["viewer"]["state"], "ready", "{reply}\n{log}");
+}
+
+/// A desk whose screen the viewer windows open on, a server on that desk, and
+/// a session of it that shows a dialog this test drew.
+fn dialog_session(home: &Path) -> (Server, Server, String, PathBuf) {
+    let mut desk = Server::start(home, &[], &["--autoclean"], &[]);
+    let (_desk_id, desk_dir) = desk.session(1280, 800);
+    let display = desk_dir.join("wayland-0");
+    let display = display.to_str().expect("desk display");
+    let mut server = Server::start(home, &[], &["--autoclean"], &[("WAYLAND_DISPLAY", display)]);
+    let (session, workdir) = server.session(800, 600);
+    let launched = server.tool(
+        "launch_app",
+        json!({"session_id":session,"command":"kdialog --title drawn-here --inputbox 'Drawn by the test'"}),
+    );
+    assert!(launched["error"].is_null(), "{launched}");
+    (desk, server, session, workdir)
 }
 
 fn require_e2e() {
@@ -264,8 +341,7 @@ fn viewer_close_after_the_owner_shut_down_reports_the_stopped_session() {
     );
     assert_eq!(denied["result"]["structuredContent"]["retry_safe"], true);
     assert!(!workdir.join("viewer.log").exists());
-    let seen = owner.tool("screenshot", json!({"session_id":session}));
-    assert!(seen["error"].is_null(), "{seen}");
+    owner.look(&session);
     let opened = owner.tool("viewer_open", json!({"session_id":session}));
     assert_eq!(
         opened["result"]["structuredContent"]["viewer"]["state"], "ready",
@@ -297,6 +373,138 @@ fn viewer_close_after_the_owner_shut_down_reports_the_stopped_session() {
     assert_eq!(content["session_status"], "stopped", "{closed}");
     assert_eq!(content["session_end_reason"], "server_shutdown", "{closed}");
     assert_eq!(content["session_server_running"], false, "{closed}");
+}
+
+// #1063: an agent that sends the screenshot and viewer_open in one response
+// wrote viewer_open before it had the image. A client may send both at once
+// or hold viewer_open until the screenshot has returned.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn a_viewer_open_sent_with_the_screenshot_opens_nothing() {
+    require_e2e();
+    let fixture = Fixture::new("pair");
+    let (_desk, mut server, session, workdir) = dialog_session(&fixture.home());
+    let shot = || ("screenshot", json!({"session_id":session}));
+    let open = || ("viewer_open", json!({"session_id":session}));
+
+    // Held until the screenshot returned, and sent at once then.
+    let taken = server.tool(shot().0, shot().1);
+    assert!(taken["error"].is_null(), "{taken}");
+    let held = server.tool(open().0, open().1);
+    refused(&held, &workdir, "in parallel");
+
+    // Both at once, in both orders. The first order is judged by the call
+    // before it, which is a screenshot again.
+    let [taken, together] = server.pair(shot(), open());
+    assert!(taken["error"].is_null(), "{taken}");
+    refused(&together, &workdir, "in parallel");
+    server.tool("mouse_move", json!({"session_id":session, "x":10, "y":10}));
+    let [before, taken] = server.pair(open(), shot());
+    refused(&before, &workdir, "mouse_move");
+    assert!(taken["error"].is_null(), "{taken}");
+
+    // The agent has the image now, and a refused call was not its last one.
+    std::thread::sleep(LOOK);
+    opened(&server.tool(open().0, open().1));
+
+    // An open viewer stays open, whatever the order.
+    let [_, again] = server.pair(shot(), open());
+    assert_eq!(
+        again["result"]["structuredContent"]["status"], "already_open",
+        "{again}"
+    );
+}
+
+// #1063: any other last call, a screenshot that failed, or one taken while
+// another call still ran.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn a_viewer_opens_only_when_the_last_call_was_a_screenshot() {
+    require_e2e();
+    let fixture = Fixture::new("last");
+    let (_desk, mut server, session, workdir) = dialog_session(&fixture.home());
+    let on = |mut arguments: Value| {
+        arguments["session_id"] = json!(session);
+        arguments
+    };
+    let late_open = |server: &mut Server| {
+        std::thread::sleep(LOOK);
+        server.tool("viewer_open", json!({"session_id":session}))
+    };
+
+    refused(&late_open(&mut server), &workdir, "launch_app");
+    // Nobody has looked at a session that has just started.
+    let (new, new_workdir) = server.session(800, 600);
+    let unseen = server.tool("viewer_open", json!({"session_id":new}));
+    refused(&unseen, &new_workdir, "No screenshot of this session");
+    // browser_read fails here, where no browser runs, and is the last call.
+    for (name, arguments) in [
+        ("mouse_click", on(json!({"x":100, "y":100}))),
+        ("accessibility_tree", on(json!({}))),
+        ("browser_read", on(json!({}))),
+    ] {
+        server.look(&session);
+        server.tool(name, arguments);
+        refused(&late_open(&mut server), &workdir, name);
+    }
+    let failed = server.tool("screenshot", on(json!({"region":"none"})));
+    assert!(!failed["error"].is_null(), "{failed}");
+    refused(&late_open(&mut server), &workdir, "failed");
+
+    // Typing takes about a second, the screenshot less.
+    let [typed, taken] = server.pair(
+        ("keyboard_type", on(json!({"text":"still typing"}))),
+        ("screenshot", on(json!({}))),
+    );
+    assert!(typed["error"].is_null(), "{typed}");
+    assert!(taken["error"].is_null(), "{taken}");
+    refused(&late_open(&mut server), &workdir, "had finished");
+
+    // Another session's calls do not count.
+    server.look(&session);
+    server.tool("mouse_move", json!({"session_id":new, "x":10, "y":10}));
+    opened(&late_open(&mut server));
+
+    // Once it was open, the user may have changed the page.
+    let closed = server.tool("viewer_close", json!({"session_id":session}));
+    assert_eq!(
+        closed["result"]["structuredContent"]["status"], "closed",
+        "{closed}"
+    );
+    let reopened = late_open(&mut server);
+    assert_eq!(
+        reopened["result"]["structuredContent"]["status"], "not_opened",
+        "{reopened}"
+    );
+}
+
+// #1063: the server that owns the session answers for the calls of others,
+// and the server the agent calls for the order of the agent's own.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn a_viewer_opened_through_another_server_follows_the_same_rule() {
+    require_e2e();
+    let fixture = Fixture::new("via");
+    let home = fixture.home();
+    let (_desk, mut owner, session, workdir) = dialog_session(&home);
+    let mut caller = Server::start(&home, &[], &["--autoclean"], &[]);
+    let open = || ("viewer_open", json!({"session_id":session}));
+
+    let [taken, together] = caller.pair(("screenshot", json!({"session_id":session})), open());
+    assert!(taken["error"].is_null(), "{taken}");
+    refused(&together, &workdir, "in parallel");
+
+    caller.look(&session);
+    let clicked = owner.tool(
+        "mouse_click",
+        json!({"session_id":session, "x":100, "y":100}),
+    );
+    assert!(clicked["error"].is_null(), "{clicked}");
+    let changed = caller.tool(open().0, open().1);
+    refused(&changed, &workdir, "had finished");
+
+    caller.look(&session);
+    opened(&caller.tool(open().0, open().1));
 }
 
 /// Entries of `directory` that are links into the sandbox's view of the
@@ -352,6 +560,15 @@ fn a_confined_server_links_no_host_socket_and_its_viewer_opens() {
         links.is_empty(),
         "host sockets were linked into the session: {links:?}"
     );
+    // No window is on this screen yet, and it can be looked at all the same.
+    let window = confined.tool("screenshot", json!({"session_id":session}));
+    assert!(
+        window["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("full=true")),
+        "{window}"
+    );
+    confined.look(&session);
     let opened = confined.tool("viewer_open", json!({"session_id":session}));
     assert_eq!(
         opened["result"]["structuredContent"]["viewer"]["state"], "ready",

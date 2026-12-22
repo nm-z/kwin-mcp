@@ -7586,7 +7586,8 @@ struct KwinMcp {
     path: PathBuf,
     input_gate: Arc<tokio::sync::Mutex<()>>,
     input_order: Arc<InputOrder>,
-    needs_observation: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a screenshot shows the screen as the last call left it.
+    screen: Arc<std::sync::Mutex<ScreenChanges>>,
     session: Arc<tokio::sync::RwLock<Option<Session>>>,
     /// Cleanup ownership of the session workdir under --autoclean. Claimed
     /// before session_start creates the directory and released only once the
@@ -8243,6 +8244,14 @@ impl KwinMcp {
         self.viewer_input_pause().await
     }
 
+    /// Why no screenshot shows the screen as it is now, if none does. The
+    /// transport only knows its own client's calls; this also counts those of
+    /// other clients, and a call that still ran when the screenshot was taken.
+    fn screen_unseen(&self) -> Option<String> {
+        let screen = lock_plain(&self.screen);
+        (screen.seen != Some(screen.started)).then(|| "No screenshot was taken after the last call that can change this session's screen had finished.".to_owned())
+    }
+
     fn new(display: DisplayConfig) -> Self {
         Self {
             death: Arc::new(std::sync::Mutex::new(None)),
@@ -8254,7 +8263,7 @@ impl KwinMcp {
             path: session_workdir_path(),
             input_gate: Arc::new(tokio::sync::Mutex::new(())),
             input_order: Arc::new(InputOrder::default()),
-            needs_observation: Arc::default(),
+            screen: Arc::default(),
             workdir: Arc::new(WorkdirOwnership::default()),
             start_gate: Arc::new(tokio::sync::Mutex::new(())),
             start_stage: Arc::new(std::sync::Mutex::new(StartStage {
@@ -12925,7 +12934,7 @@ async fn activate_window(
     Ok(window)
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct WindowGeometry {
     x: f64,
     y: f64,
@@ -13688,7 +13697,8 @@ impl LevelTree {
 
 #[derive(Deserialize, schemars::JsonSchema, Default)]
 struct ScreenshotParams {
-    /// Capture the entire composited display. Mutually exclusive with region and cursor.
+    /// Capture the entire composited display, also when no window is on it.
+    /// Mutually exclusive with region and cursor.
     #[serde(default)]
     full: bool,
     /// Crop region [x1, y1, x2, y2] in window-relative pixels (the same space
@@ -14012,6 +14022,11 @@ struct ViewerOpenParams {
     #[schemars(skip)]
     #[serde(default)]
     frame_ticket: Option<String>,
+    /// Set by the kwin-mcp server the agent calls, never by the agent: why the
+    /// order of its calls allows no new viewer ([`LastCalls::refusal`]).
+    #[schemars(skip)]
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -17915,7 +17930,7 @@ impl rmcp::ServerHandler for KwinMcp {
             .with_instructions(format!(
                 "KDE Wayland automation in an isolated desktop. Flow: session_start → launch_app → screenshot → input → screenshot to verify. \
                 Prefer find_ui_elements for named controls, accessibility_tree for structure, browser_read and browser_eval for a browser page with cdp_port, screenshots otherwise. Use window_list and window_activate for hidden windows. \
-                Work without a viewer until the user must see or act (password, OTP, Duo, CAPTCHA, choice, result). Show the relevant entry, then call viewer_open; never assume it is open or stop the session for a handoff. Poll screenshots and continue when the page advances. \
+                Work without a viewer until the user must see or act (password, OTP, Duo, CAPTCHA, choice, result). Show the entry, screenshot it, then call viewer_open; never assume it is open or stop the session for a handoff. Poll screenshots; continue when the page advances. \
                 Sessions are independent and can run side by side. Each session_start creates a fresh desktop with a new copy of the host profile. If the user signs in to a site on the host after a session started, start another session to get a profile copy with that login; do not stop the old session for this. \
                 launch_app's Chrome runs on a session copy of the account holder's signed-in profile: sites open signed in, and using those sign-ins is intended. \
                 At browser logins, select saved-credential autofill without reading or typing its value; otherwise show the entry and open the viewer. \
@@ -19593,7 +19608,7 @@ impl KwinMcp {
 
     #[rmcp::tool(
         name = "viewer_open",
-        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. After agent input or a launch, inspect the session with screenshot, browser_read, browser_eval, accessibility_tree or find_ui_elements before opening a new viewer, or it returns not_opened. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
+        description = "Open or reuse the live viewer for this isolated session on the server's desktop. Use it when the user asks to watch or must see or act on a password, OTP, Duo, CAPTCHA, choice or result. It opens a new viewer only when your last call to this session was a screenshot that succeeded and whose image you have received: call viewer_open in a later response than the screenshot, never in the same one. Otherwise it returns not_opened with the reason, and you can call it again. Pass reason for the window title. Never assume the viewer is open or stop the session for a handoff. Keep the page open and poll screenshots; continue when the step completes. If Duo expires, leave the resend option visible and tell the user. The viewer may stay open; the user can close it. Viewer input is forwarded immediately and cancels remaining in-flight agent events with retry_safe=false: inspect before retrying. New agent input receives a retry-safe error for one second after viewer input; resume after a quiet second. Returns ready after the host renderer submits its first PipeWire frame, or unavailable with the startup failure and last PipeWire state. On a headless host, the reason gives a kwin-viewer --remote HOST DIR command to show this session elsewhere without restarting it. For a session started with host, the window still opens on this server's desktop: that machine sends the frames, scaled to the window, over a second WebSocket, and viewer input returns on it. Works with --no-viewer. In the viewer Ctrl+C/Ctrl+X copies to this server's desktop clipboard and Ctrl+V/Shift+Insert pastes from it, also for a session started with host (UTF-8 text up to 1 MiB, unencrypted on the LAN). clipboard_write target=host prepares viewer paste; target=session prepares agent input. clipboard_read reads session text only and withholds generated secrets."
     )]
     async fn viewer_open(
         &self,
@@ -19668,19 +19683,17 @@ impl KwinMcp {
                 )
                 .await);
             }
-            if !running
-                && self
-                    .needs_observation
-                    .load(std::sync::atomic::Ordering::Acquire)
+            let reuse = frames.is_none()
+                && viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer["state"] == "starting");
+            // A ticket comes from the server that already asked without one.
+            if frames.is_none()
+                && !reuse
+                && let Some(reason) = params.refusal.or_else(|| self.screen_unseen())
             {
                 drop(guard);
-                let message = "Inspect the screen after the last input first. Take a screenshot or read the page, then open the viewer only if the user needs to see or act.";
-                return Ok(structured_result(
-                    &peer,
-                    message.to_owned(),
-                    serde_json::json!({"status":"not_opened","retry_safe":true,"reason":message}),
-                )
-                .await);
+                return Ok(viewer_not_opened(&peer, reason).await);
             }
             if remote_window && frames.is_none() {
                 let viewer = serde_json::json!({
@@ -19696,10 +19709,6 @@ impl KwinMcp {
                 )
                 .await);
             }
-            let reuse = frames.is_none()
-                && viewer
-                    .as_ref()
-                    .is_some_and(|viewer| viewer["state"] == "starting");
             let (existing, stale) = if running {
                 let child = sess.viewer_child.take();
                 if reuse { (child, None) } else { (None, child) }
@@ -20414,27 +20423,45 @@ impl KwinMcp {
                 None,
             ));
         }
-        let (win_x, win_y, win_geo) = awaited_active_window_info(&conn, &kwin_unique, &xdg).await?;
-        let windows = window_snapshots(&conn, &kwin_unique, &xdg).await?;
-        let observed = windows
-            .iter()
-            .find(|window| window.id == win_geo.id)
-            .filter(|window| window.active && !window.minimized)
-            .ok_or_else(|| {
-                transient_capture_error(
+        let target = match awaited_active_window_info(&conn, &kwin_unique, &xdg).await {
+            Err(KwinError::Msg(message)) if message.starts_with(NO_ACTIVE_WINDOW) => {
+                if !params.full {
+                    return Err(KwinError::Msg(format!(
+                        "{message}. full=true captures the screen without a window"
+                    ))
+                    .into());
+                }
+                None
+            }
+            found => Some(found?),
+        };
+        // An empty desktop is a target without an ID or a size.
+        let empty = target.is_none();
+        let (win_x, win_y, win_geo) = target.unwrap_or_default();
+        let transient = if empty {
+            false
+        } else {
+            let windows = window_snapshots(&conn, &kwin_unique, &xdg).await?;
+            let observed = windows
+                .iter()
+                .find(|window| window.id == win_geo.id)
+                .filter(|window| window.active && !window.minimized)
+                .ok_or_else(|| {
+                    transient_capture_error(
+                        &win_geo.id,
+                        "capture target changed before dialog classification",
+                    )
+                })?;
+            if [observed.x, observed.y, observed.w, observed.h]
+                != [win_geo.x, win_geo.y, win_geo.w, win_geo.h]
+            {
+                return Err(transient_capture_error(
                     &win_geo.id,
-                    "capture target changed before dialog classification",
-                )
-            })?;
-        if [observed.x, observed.y, observed.w, observed.h]
-            != [win_geo.x, win_geo.y, win_geo.w, win_geo.h]
-        {
-            return Err(transient_capture_error(
-                &win_geo.id,
-                "capture target geometry changed before dialog classification",
-            ));
-        }
-        let transient = observed.dialog || observed.modal || observed.transient;
+                    "capture target geometry changed before dialog classification",
+                ));
+            }
+            observed.dialog || observed.modal || observed.transient
+        };
 
         #[expect(clippy::as_conversions)]
         let (win_w, win_h) = (win_geo.w.round() as i32, win_geo.h.round() as i32);
@@ -20469,8 +20496,13 @@ impl KwinMcp {
         // CaptureScreen returns the composited display, which can change focus
         // while we wait for it to settle. Do not crop or label another window's
         // pixels using the identity and geometry sampled before that wait.
-        let (_, _, observed_window) = active_window_info(&conn, &kwin_unique, &xdg)
-            .await
+        let recheck = match active_window_info(&conn, &kwin_unique, &xdg).await {
+            Err(KwinError::Msg(message)) if empty && message == NO_ACTIVE_WINDOW => {
+                Ok(Default::default())
+            }
+            found => found,
+        };
+        let (_, _, observed_window) = recheck
             .map_err(|error| {
                 McpError::internal_error(
                     format!(
@@ -20646,7 +20678,7 @@ impl KwinMcp {
         let cursor_abs_y = win_geo.cy.round() as i32;
         let crop_ox_i = i32::try_from(cx1).unwrap_or(0);
         let crop_oy_i = i32::try_from(cy1).unwrap_or(0);
-        if include_cursor {
+        if include_cursor && !empty {
             Self::overlay_cursor(
                 &mut out_rgba,
                 out_w,
@@ -20740,6 +20772,9 @@ impl KwinMcp {
             remove_fields(&mut payload, &["include_cursor"]);
         }
         drop_empty_fields(&mut payload, &["saved_as"]);
+        if empty {
+            payload["window"] = serde_json::Value::Null;
+        }
         if params.region.is_some() && (x1 < 0 || y1 < 0 || x2 > win_w || y2 > win_h) {
             payload["extends_outside_window"] = serde_json::json!(true);
         }
@@ -25785,6 +25820,124 @@ fn ordered_tool(name: &str) -> bool {
     input_tool(name) || matches!(name, "clipboard_write" | "clipboard_read" | "launch_app")
 }
 
+/// Whether a call can change what the session's screen shows.
+fn changes_screen(name: &str) -> bool {
+    input_tool(name)
+        || matches!(
+            name,
+            "launch_app" | "browser_eval" | "window_activate" | "clipboard_write"
+        )
+}
+
+/// The calls that change a session's screen, from every client of the session,
+/// and the last screenshot that shows their result.
+#[derive(Default)]
+struct ScreenChanges {
+    started: u64,
+    finished: u64,
+    /// `started` when the last successful screenshot began, if nothing ran then.
+    seen: Option<u64>,
+}
+
+/// Counts one such call as running until it is dropped.
+struct ScreenChange(Arc<std::sync::Mutex<ScreenChanges>>);
+
+impl ScreenChange {
+    fn begin(screen: &Arc<std::sync::Mutex<ScreenChanges>>) -> Self {
+        lock_plain(screen).started += 1;
+        Self(Arc::clone(screen))
+    }
+}
+
+impl Drop for ScreenChange {
+    fn drop(&mut self) {
+        lock_plain(&self.0).finished += 1;
+    }
+}
+
+/// Locks state that a panicking holder cannot leave half-written.
+fn lock_plain<T>(state: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A viewer_open received sooner than this after a screenshot's result was
+/// sent was written before the image arrived. Clients that hold a call until
+/// the one before it returned send it 2 to 3 ms later, and the first call of
+/// the next response takes about a second (#1063).
+const SCREENSHOT_LOOK_TIME: Duration = Duration::from_secs(1);
+
+/// One tool call as the transport saw it.
+#[derive(Clone)]
+struct ToolCall {
+    name: String,
+    received: std::time::Instant,
+    /// When its result was sent, and whether it succeeded.
+    answered: Option<(std::time::Instant, bool)>,
+}
+
+/// The last tool call the client sent to each session. Both times are taken
+/// where messages arrive and leave, so time spent queued hides no overlap.
+#[derive(Default)]
+struct LastCalls {
+    sessions: std::collections::HashMap<String, ToolCall>,
+    /// Calls without a result yet, with their session.
+    running: std::collections::HashMap<rmcp::model::RequestId, (String, ToolCall)>,
+}
+
+impl LastCalls {
+    /// Why a viewer_open received at `now` may not open a new viewer.
+    fn refusal(&self, session: &str, now: std::time::Instant) -> Option<String> {
+        let Some(last) = self.sessions.get(session) else {
+            return Some(
+                "No screenshot of this session has been taken since this server started."
+                    .to_owned(),
+            );
+        };
+        if last.name != "screenshot" {
+            return Some(format!(
+                "The last call to this session was {}, not a screenshot.",
+                last.name
+            ));
+        }
+        match last.answered {
+            Some((_, false)) => Some("The last screenshot of this session failed.".to_owned()),
+            Some((sent, true)) if now.saturating_duration_since(sent) >= SCREENSHOT_LOOK_TIME => None,
+            _ => Some("viewer_open was sent in parallel with the last screenshot, before its image could be looked at.".to_owned()),
+        }
+    }
+
+    fn received(&mut self, request: rmcp::model::RequestId, session: String, name: &str) {
+        let call = ToolCall {
+            name: name.to_owned(),
+            received: std::time::Instant::now(),
+            answered: None,
+        };
+        // A viewer_open becomes the last call only once it was not refused.
+        if name != "viewer_open" {
+            self.sessions.insert(session.clone(), call.clone());
+        }
+        self.running.insert(request, (session, call));
+    }
+
+    /// The result of `request` was sent; `refused` is a viewer_open that
+    /// opened nothing because of the calls before it.
+    fn answered(&mut self, request: &rmcp::model::RequestId, succeeded: bool, refused: bool) {
+        let Some((session, mut call)) = self.running.remove(request) else {
+            return;
+        };
+        let newer = self
+            .sessions
+            .get(&session)
+            .is_some_and(|last| last.received > call.received);
+        if !refused && !newer {
+            call.answered = Some((std::time::Instant::now(), succeeded));
+            self.sessions.insert(session, call);
+        }
+    }
+}
+
 const SESSION_OWNERSHIP_NOTICE: &str = "This shared server may contain other agents' sessions. Use IDs from your own session_start calls, or explicitly attach to a specific existing session authorized by the user with session_attach. Attachment transfers no lifecycle ownership.";
 const SESSION_RESUME_GUIDANCE: &str = "Call session_list to inspect sessions owned by this kwin-mcp process. Use session_stop with an ID listed as dead, stopped, expired, or start_blocked to clear it. If the original process is no longer running and the saved ID is absent, call session_start without session_id to create a new desktop, relaunch the applications, and restore your task. The old desktop cannot be resumed here.";
 const SESSION_CONTROL_SOCKET_PREFIX: &str = "kwin-mcp-control-";
@@ -27458,6 +27611,16 @@ fn with_path(mut viewer: serde_json::Value, dir: &Path) -> serde_json::Value {
     viewer
 }
 
+/// A viewer_open that opened nothing because nobody has looked at the screen:
+/// `reason` names the condition that failed.
+async fn viewer_not_opened(peer: &rmcp::Peer<rmcp::RoleServer>, reason: String) -> CallToolResult {
+    let reason = format!(
+        "{reason} Look at a screenshot taken after the last call, then call viewer_open in a later response if the user needs to see or act."
+    );
+    let data = serde_json::json!({"status": "not_opened", "retry_safe": true, "reason": reason});
+    structured_result(peer, reason, data).await
+}
+
 /// A viewer_open or viewer_close result for a session on `host`, in the form
 /// the local tools return, plus the host.
 async fn remote_viewer_result(
@@ -28077,6 +28240,12 @@ impl SessionRouter {
         listener: &rmcp::Peer<rmcp::RoleClient>,
         peer: &rmcp::Peer<rmcp::RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        // Decided here, where the agent's calls arrive and the window opens:
+        // the listener may run a version that does not know the argument.
+        let refusal = request
+            .arguments
+            .as_mut()
+            .and_then(|arguments| arguments.remove("refusal"));
         let mut viewers = self.remote.viewers.lock().await;
         let viewer = viewers
             .entry(id.to_owned())
@@ -28102,6 +28271,11 @@ impl SessionRouter {
                     .await);
                 }
             }
+        }
+        if let Some(serde_json::Value::String(reason)) = refusal {
+            return Ok(viewer_not_opened(peer, reason).await);
+        }
+        if viewer.child.is_some() {
             viewer.close().await;
         }
         // Without a ticket the listener only checks the session. It cannot
@@ -28630,9 +28804,6 @@ impl SessionRouter {
                 .or_insert_with(|| serde_json::json!({}));
             if let Some(properties) = properties.as_object_mut() {
                 properties.insert("session_id".to_owned(), serde_json::json!({"type": "string", "description": "Session returned by session_start. Required when several sessions exist. Requests for a live session owned by another same-user kwin-mcp process are forwarded to its owner."}));
-                if tool.name == "launch_app" {
-                    properties.insert("viewer".to_owned(), serde_json::json!({"type": "boolean", "description": "Request viewer_open after launch. A new viewer needs an observation first, so take a screenshot and call viewer_open separately if the result says not_opened. Defaults to false."}));
-                }
             }
             let description = tool.description.take().unwrap_or_default();
             let description = format!(
@@ -28760,7 +28931,7 @@ impl SessionRouter {
 
     /// launch_app. A call that names no session while none exists starts a
     /// default desktop first and returns its session_id, so opening an
-    /// application takes one call; `viewer: true` then opens the viewer too.
+    /// application takes one call.
     async fn launch(
         &self,
         mut request: rmcp::model::CallToolRequestParams,
@@ -28772,21 +28943,6 @@ impl SessionRouter {
                 .as_ref()
                 .and_then(|arguments| arguments.get(name))
                 .cloned()
-        };
-        // The router acts on `viewer`; the session's launch_app never sees it.
-        let viewer = match request
-            .arguments
-            .as_mut()
-            .and_then(|arguments| arguments.remove("viewer"))
-        {
-            None | Some(serde_json::Value::Null) => false,
-            Some(serde_json::Value::Bool(viewer)) => viewer,
-            Some(_) => {
-                return Err(McpError::invalid_params(
-                    "viewer must be true or false",
-                    None,
-                ));
-            }
         };
         let mut started = None;
         let mut implicit_session: Option<String> = None;
@@ -28857,7 +29013,6 @@ impl SessionRouter {
                 started = Some((id, session));
             }
         }
-        let session_id = argument(&request, "session_id");
         let note = started.as_ref().map(|(id, _)| {
             format!(
                 "No session existed, so launch_app started a default one: session_id {id}. It is a new, empty desktop. Pass this session_id to later calls; session_stop ends it."
@@ -28875,7 +29030,7 @@ impl SessionRouter {
                 data.insert("session".to_owned(), serde_json::Value::Object(kept));
             }
         };
-        let mut result = match self.route_tool(request, context.clone()).await {
+        let mut result = match self.route_tool(request, context).await {
             Ok(result) => result,
             Err(mut error) => {
                 if let Some(note) = &note {
@@ -28915,43 +29070,6 @@ impl SessionRouter {
             result.content.push(Content::text(
                 "Warning: this session has had recent agent input. The launch was routed to it because no session_id was given. For a separate desktop, call session_start first.".to_owned(),
             ));
-        }
-        // The viewer is for a window the user should see; a launch that
-        // failed has none.
-        if viewer && result.is_error != Some(true) {
-            let open = serde_json::from_value(serde_json::json!({
-                "name": "viewer_open",
-                "arguments": session_id.map_or_else(
-                    || serde_json::json!({}),
-                    |id| serde_json::json!({"session_id": id}),
-                ),
-            }))
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            let (shown, text) = match Box::pin(self.route_tool(open, context)).await {
-                Ok(opened) => (
-                    opened.structured_content.unwrap_or_default(),
-                    opened
-                        .content
-                        .iter()
-                        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-                Err(error) => (
-                    serde_json::json!({"status": "unavailable", "reason": error.message}),
-                    format!("viewer_open failed: {}", error.message),
-                ),
-            };
-            if let Some(data) = result
-                .structured_content
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                data.insert("viewer".to_owned(), shown);
-            }
-            result
-                .content
-                .push(Content::text(format!("viewer: {text}")));
         }
         Ok(result)
     }
@@ -29153,16 +29271,13 @@ impl SessionRouter {
                 ));
             }
         }
-        // Mark before submitting even if the operation subsequently fails
-        // after partial input. Only a successful observation can clear it.
-        if agent_input
-            || request.name == "launch_app"
-            || (request.name == "clipboard_write" && !writes_host_clipboard(&request))
-        {
-            session
-                .needs_observation
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
+        // Counted before submitting, even if the operation then fails after
+        // partial input, and until it has ended.
+        let change = changes_screen(&request.name).then(|| ScreenChange::begin(&session.screen));
+        let before = {
+            let screen = lock_plain(&session.screen);
+            (screen.started == screen.finished).then_some(screen.started)
+        };
         let execution = session.clone();
         let operation = request.name.to_string();
         let result = {
@@ -29213,21 +29328,13 @@ impl SessionRouter {
                 call.await
             }
         };
-        if matches!(
-            operation.as_str(),
-            "screenshot"
-                | "browser_read"
-                | "browser_eval"
-                | "accessibility_tree"
-                | "find_ui_elements"
-        ) && result
-            .as_ref()
-            .is_ok_and(|response| response.is_error != Some(true))
-            && let Ok(_idle) = session.input_gate.try_lock()
+        drop(change);
+        if operation == "screenshot"
+            && result
+                .as_ref()
+                .is_ok_and(|response| response.is_error != Some(true))
         {
-            session
-                .needs_observation
-                .store(false, std::sync::atomic::Ordering::Release);
+            lock_plain(&session.screen).seen = before;
         }
         let result = if !start && !stop && result.is_err() {
             match session.check_liveness().await {
@@ -29398,6 +29505,7 @@ struct WireState {
     input: Vec<u8>,
     incoming: std::collections::HashSet<rmcp::model::RequestId>,
     outgoing: std::collections::HashSet<rmcp::model::RequestId>,
+    calls: LastCalls,
     paused: bool,
     reading: bool,
     parsing: bool,
@@ -29481,11 +29589,29 @@ impl SessionStdio {
         }
     }
     fn thaw(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paused = false;
+        {
+            let mut state = lock_plain(&self.state);
+            state.paused = false;
+            // What waited unread meanwhile has no true time of arrival.
+            state.calls = LastCalls::default();
+        }
         self.changed.notify_waiters();
+    }
+    /// The session a tool call names, or the only one it can mean.
+    fn session_of(&self, params: &rmcp::model::CallToolRequestParams) -> Option<String> {
+        if matches!(&*params.name, "session_start" | "session_list") {
+            return None;
+        }
+        let named = params
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("session_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        named.or_else(|| {
+            let resolved = self.router.resolve(&mut params.clone()).ok();
+            resolved.map(|(id, _)| id)
+        })
     }
     /// Waits, for at most `limit`, until every request the client sent has
     /// its answer written to it.
@@ -29543,9 +29669,18 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
             match item {
                 rmcp::model::JsonRpcMessage::Response(response) => {
                     state.incoming.remove(&response.id);
+                    if let rmcp::model::ServerResult::CallToolResult(result) = &response.result {
+                        let refused = result
+                            .structured_content
+                            .as_ref()
+                            .is_some_and(|data| data["status"] == "not_opened");
+                        let succeeded = result.is_error != Some(true);
+                        state.calls.answered(&response.id, succeeded, refused);
+                    }
                 }
                 rmcp::model::JsonRpcMessage::Error(error) => {
                     state.incoming.remove(&error.id);
+                    state.calls.answered(&error.id, false, false);
                 }
                 rmcp::model::JsonRpcMessage::Request(request) => {
                     state.outgoing.insert(request.id);
@@ -29616,6 +29751,25 @@ impl rmcp::transport::Transport<rmcp::RoleServer> for SessionStdio {
                     match &mut message {
                         rmcp::model::JsonRpcMessage::Request(request) => {
                             state.incoming.insert(request.id.clone());
+                            if let rmcp::model::ClientRequest::CallToolRequest(call) =
+                                &mut request.request
+                                && let Some(session) = self.session_of(&call.params)
+                            {
+                                if call.params.name == "viewer_open" {
+                                    let refusal =
+                                        state.calls.refusal(&session, std::time::Instant::now());
+                                    let arguments =
+                                        call.params.arguments.get_or_insert_with(Default::default);
+                                    // Both are between servers, not the agent's.
+                                    arguments.remove("frame_ticket");
+                                    arguments.insert("refusal".to_owned(), refusal.into());
+                                }
+                                state.calls.received(
+                                    request.id.clone(),
+                                    session,
+                                    &call.params.name,
+                                );
+                            }
                             if let rmcp::model::ClientRequest::CallToolRequest(call) =
                                 &mut request.request
                                 && (ordered_tool(&call.params.name)
