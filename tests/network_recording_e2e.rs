@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const BIG: usize = 20 * 1024 * 1024;
-const BIG_COUNT: usize = 5;
+const BIG_COUNT: usize = 8;
 const EVENTS: &str = "id: 1\ndata: one\n\nevent: named\nid: 2\ndata: two\n\ndata: three\n\n";
 
 /// Everything the page does while it is recorded, one step after another. The
@@ -38,14 +38,14 @@ const other = `http://localhost:${location.port}`;
 const bytes = async (url, init) => new Uint8Array(await (await fetch(url, init)).arrayBuffer());
 const message = target => new Promise(done => target.addEventListener('message', done, {once: true}));
 const steps = {
-	big: async () => { for (let n = 0; n < 5; n++) await bytes(`/big?${n}`); },
+	big: async () => { for (let n = 0; n < 8; n++) await bytes(`/big?${n}`); },
 	redirect: () => bytes('/redirect/1'),
 	post: () => bytes('/post', {method: 'POST', body: Uint8Array.from({length: 70000}, (_, n) => n % 256)}),
 	form: () => bytes('/form', {method: 'POST', body: new URLSearchParams({name: 'a b', word: 'x'})}),
 	file: () => { const data = new FormData(); data.append('f', new File(['file body'], 'f.txt')); return bytes('/file', {method: 'POST', body: data}); },
 	auth: () => bytes('/auth', {headers: {Authorization: 'Bearer made-up'}}),
 	etag: async () => { await bytes('/etag'); await bytes('/etag', {cache: 'no-cache'}); },
-	memory: () => new Promise(done => { const image = new Image(); image.onload = done; image.src = '/pixel.png'; document.body.append(image); }),
+	memory: () => new Promise(done => { const link = document.createElement('link'); link.rel = 'stylesheet'; link.onload = done; link.href = '/style.css'; document.head.append(link); }),
 	latin: () => bytes('/latin1'),
 	empty: () => bytes('/empty'),
 	data: () => bytes('data:text/plain,from-data'),
@@ -200,7 +200,10 @@ fn answer(mut stream: TcpStream, log: &Log, blob: &[u8], page: &str) {
         "/second" => text(html, SECOND),
         "/popup" => text(html, "<title>popup</title><script>fetch('/from-popup').then(() => opener.postMessage(1))</script>"),
         "/frame" => text(html, "<script>fetch('/from-frame').then(() => parent.postMessage(1, '*'))</script>"),
-        "/style.css" => text("Content-Type: text/css", "body { color: black }"),
+        "/style.css" => text(
+            "Content-Type: text/css\r\nCache-Control: max-age=3600",
+            "body { color: black }",
+        ),
         "/pixel.png" => (
             200,
             "Content-Type: image/png\r\nCache-Control: max-age=3600".to_owned(),
@@ -520,6 +523,7 @@ fn compare(seen: &[Seen], entries: &[Value], missing: &Value, port: u16) -> Vec<
             continue;
         }
         match response_body(entry) {
+            _ if named(index, "response body") => {}
             None => wrong.push(format!("{name}: no response body")),
             Some(body) if body != request.answer => {
                 wrong.push(format!(
@@ -694,7 +698,15 @@ fn compare_with_devtools(case: &str, url: &str, armed: &AtomicBool, loaded: impl
     // The page navigates while it is recorded, and DevTools forgets without this.
     tools.run(
         "const common = await import('./core/common/common.js');
-        common.Settings.Settings.instance().moduleSetting('network-log.preserve-log').set(true);
+        const settings = async () => {
+            // There are none until DevTools has started.
+            for (let tries = 0; tries < 100; tries++) {
+                try { return common.Settings.Settings.instance(); }
+                catch { await new Promise(done => setTimeout(done, 200)); }
+            }
+            return common.Settings.Settings.instance();
+        };
+        (await settings()).moduleSetting('network-log.preserve-log').set(true);
         const logs = await import('./models/logs/logs.js');
         logs.NetworkLog.NetworkLog.instance().reset(true);",
     );
@@ -825,7 +837,14 @@ fn every_request_of_the_browser_is_in_the_capture() {
         assert_eq!(result[bytes], data.len());
     }
     let entries = read_har(&har_path);
-    let seen = log.seen.lock().expect("log").clone();
+    let mut seen = log.seen.lock().expect("log").clone();
+    // Chrome looks for a new version of a service worker by itself, and no event of
+    // the protocol says so.
+    let mut scripts = 0;
+    seen.retain(|request| {
+        scripts += usize::from(request.path == "/sw.js");
+        request.path != "/sw.js" || scripts == 1
+    });
     let mut wrong = compare(&seen, &entries, &result["missing"], port);
     let mut check = |holds: bool, what: &str| {
         if !holds {

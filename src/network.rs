@@ -282,6 +282,23 @@ fn float(length: impl TryInto<u32>) -> f64 {
     f64::from(length.try_into().unwrap_or(u32::MAX))
 }
 
+/// Bytes 80 to 9F of windows-1252, which browsers also use for iso-8859-1.
+const WINDOWS_1252: &str = "\u{20ac}\u{81}\u{201a}\u{192}\u{201e}\u{2026}\u{2020}\u{2021}\u{2c6}\u{2030}\u{160}\u{2039}\u{152}\u{8d}\u{17d}\u{8f}\u{90}\u{2018}\u{2019}\u{201c}\u{201d}\u{2022}\u{2013}\u{2014}\u{2dc}\u{2122}\u{161}\u{203a}\u{153}\u{9d}\u{17e}\u{178}";
+
+/// The bytes that windows-1252 reads as `text`. Chrome reads a body with it when
+/// the page did not say how, even one that is UTF-8.
+fn windows_1252(text: &str) -> Option<Vec<u8>> {
+    text.chars()
+        .map(|character| {
+            let place = WINDOWS_1252.chars().position(|known| known == character);
+            match place {
+                Some(place) => u8::try_from(place + 0x80).ok(),
+                None => u8::try_from(character).ok(),
+            }
+        })
+        .collect()
+}
+
 /// Every kind of target but the browser itself, its tabs, whose pages are
 /// targets of their own, and the pages of its user interface.
 fn targets() -> Value {
@@ -1254,8 +1271,26 @@ impl Recorder {
         };
         chain.written = length;
         chain.body = Body::Saved { whole: true };
-        let size = chain.hops.last().map_or(0.0, |hop| hop.size);
-        if size > 0.0 && (size - length).abs() > 0.5 {
+        let (size, encoded) = chain
+            .hops
+            .last()
+            .map_or((0.0, 0.0), |hop| (hop.size, hop.encoded));
+        let differs = |length: f64| size > 0.0 && (size - length).abs() > 0.5;
+        if length == 0.0 && encoded > 0.0 {
+            // A service worker that passes a response on does not read it.
+            chain.body = Body::None;
+            let error = format!("Chrome reported {encoded} bytes on the wire and no content");
+            self.gap(index, "response body", error);
+        } else if differs(length)
+            && !body.base64_encoded
+            && let Some(bytes) = windows_1252(&body.body)
+            && !differs(float(bytes.len()))
+        {
+            chain.written = float(bytes.len());
+            let mut file = private_file(&path)?;
+            file.set_len(0)?;
+            file.write_all(&bytes)?;
+        } else if differs(length) {
             self.gap(
                 index,
                 "original bytes of the response body",

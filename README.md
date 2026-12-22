@@ -716,7 +716,11 @@ limits:
 - Of a request that began before the recording, only the later events are kept.
 - Chrome reports no raw headers for requests of a shared worker, and no response
   for the main script of a new service worker. `missing` names both.
-- The pages of the browser's own user interface are not recorded.
+- What the browser asks for by itself, such as a new version of a service worker,
+  is in no event of the protocol. The pages of its own user interface are not
+  recorded.
+- A body that ends before its stream begins passes through the server's memory
+  once, in one message of Chrome.
 - A response that ends before its body can be streamed is read from Chrome's
   buffer; when Chrome has already removed it, `missing` names it.
 - `_initiator` has the stack Chrome sends, without the parents of asynchronous

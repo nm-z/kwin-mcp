@@ -32,7 +32,7 @@ address first, then with one, then with another. It needs no desktop.
 
 `tests/network_recording_e2e.rs` records a real Chrome with `network_start` and
 `network_stop` while a page on a local server goes through every kind of
-request (#1026): redirects, 304, memory cache, five 20 MB responses, POST
+request (#1026): redirects, 304, memory cache, eight 20 MB responses, POST
 bodies, preflight, blocked, refused, cancelled and pending requests, frames,
 workers, a popup, a WebSocket, an EventSource and a navigation. The server logs
 each request and body, and the capture is compared with that log. Two more cases
