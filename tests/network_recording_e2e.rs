@@ -701,6 +701,14 @@ fn differ(place: &str, theirs: &Value, ours: &Value, found: &mut BTreeMap<String
         }
         return;
     }
+    // Chrome gives DevTools the text of a page's icon with each byte as one character,
+    // whatever character set its answer names.
+    if place == ".response.content.text"
+        && let (Some(theirs), Some(ours)) = (theirs.as_str(), ours.as_str())
+        && theirs.chars().eq(ours.bytes().map(char::from))
+    {
+        return;
+    }
     let short = |value: &Value| value.to_string().chars().take(160).collect::<String>();
     let example = format!("{} for {}", short(ours), short(theirs));
     found.entry(place.to_owned()).or_insert((0, example)).0 += 1;
