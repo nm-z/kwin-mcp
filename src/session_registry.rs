@@ -19,6 +19,9 @@ pub(crate) const STATUS_START_FAILED: &str = "start_failed";
 /// A session_start whose host call stayed blocked past its budget. Its cleanup
 /// runs when that call returns.
 pub(crate) const STATUS_START_BLOCKED: &str = "start_blocked";
+/// A desktop from before the server re-executed itself whose compositor has not answered
+/// the new image. Its programs may live, and it runs again once the compositor answers.
+pub(crate) const STATUS_UNREACHABLE: &str = "unreachable";
 
 /// Where a handle is in its lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq)]

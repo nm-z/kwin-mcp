@@ -77,6 +77,31 @@ paragraph. In an editor with 21,000
 paragraphs the result is unverified and says why, after one read at most. The
 counts come from the server's log; the times are printed and are no condition. `KWIN_MCP_E2E_SERVER` runs it against another server.
 
+`remote_session_e2e::a_session_and_its_application_outlive_a_lost_connection`
+puts a small proxy between server and listener and cuts it twice, once so that the
+listener learns of it and once so that it does not. The session and its window are
+the same afterwards, and another server with the same shared secret does not see
+them. `KWIN_MCP_TEST_REMOTE_KEEP_SECONDS` shortens the 10 minutes in a debug build.
+`a_start_whose_connection_is_lost_leaves_no_desktop` cuts it during a start, and
+`a_stop_under_way_is_finished_when_its_caller_comes_back_or_leaves` has a caller come
+back and leave, and a local server end, while a desktop of theirs expires. In `a_gap_that_ends_no_connection_is_noticed_and_outlived` the server's only
+way is a `pasta` that is stopped, so nothing but the keepalive tells of the gap.
+Six more are about a server that is replaced or gives up:
+`a_reload_that_fails_keeps_the_sessions`,
+`a_goodbye_that_was_taken_back_stays_so_in_any_order`,
+`an_older_build_takes_no_session_that_it_could_not_come_back_for`,
+`a_client_that_leaves_during_a_reload_takes_its_sessions_along`,
+`a_session_that_was_given_up_is_stopped_at_its_listener` and
+`a_second_loss_has_a_time_of_its_own`. `KWIN_MCP_TEST_REMOTE_RECONNECT_SECONDS` sets
+the time between two dials in a debug build.
+`a_signal_during_a_reload_ends_the_server_and_its_desktops` sends SIGTERM at three
+places of a reload: twice before the exec and once in the next image, while that waits
+for a desktop. The server and its desktops, one here and one on a listener, have to end
+each time, and the log says which image ended them. `KWIN_MCP_TEST_RELOAD_PAUSE` names
+the place at which a debug build stands still.
+`KWIN_MCP_E2E_SERVER` runs the file against another server, and with
+`KWIN_MCP_E2E_EVIDENCE` the logs of its servers and listeners stay in that directory.
+
 `remote_session_e2e::a_listener_on_a_network_follows_the_address_of_its_machine`
 starts `--listen 10.78.0.0/24` in a network namespace of its own, without an
 address first, then with one, then with another. It needs no desktop.
@@ -146,6 +171,21 @@ through ordinary HTML form POSTs to a local Ruby fixture. It also verifies that
 a generated-secret selection returns only protected/unverified paste metadata.
 The fixture submits no external form and cleans up its own desktop.
 
+`tests/memory_pressure_e2e.rs` checks that an idle desktop outlives a memory stall
+(#1066). A Chrome tab holds hundreds of MiB and a draft; a job outside the session then
+takes more RAM than is free, while a watchdog ends every session after 1 s of stall in
+2 s. The cases are a host low on RAM, a host with RAM to spare, and one so short of it
+that the desktop is frozen. That one comes twice: with a job that starts 45 s after the
+last request, and with one that waits until the desktop is in swap. A desktop that is
+still being written when the RAM runs out is lost, so the first depends on the speed of
+the swap. A last case uses up RAM and swap and checks that one of three desktops is
+stopped for it. They refuse to run on a machine with 6 GiB of RAM or more: boot a
+virtual machine with 2432 MiB, 4 GiB of swap on a disk of its own, KWin, Chrome, a
+compiler and passwordless sudo, and run the test binary there as the user of a systemd
+session, with `--test-threads=1`. With the server of 3a7f43a and
+`KWIN_MCP_E2E_EXPECT=ended` the first four check that the same job ended the desktop
+before. No case covers several servers on one host.
+
 The Rust lifecycle harness and Ruby fixtures use `KWIN_MCP_TEST_TMPDIR`,
 then `TMPDIR`, then `/var/tmp` as the fixture parent. The lifecycle harness
 creates a unique private HOME there and removes it when the client is dropped.
@@ -183,7 +223,7 @@ and checks a window, a screenshot, the session's network and files, and that
 KWIN_MCP_E2E=1 cargo test --test no_new_privs_e2e -- --ignored --test-threads=1
 ```
 
-## How sessions end (#867, #868, #879, #893, #899)
+## How sessions end (#867, #868, #879, #893, #899, #1150)
 
 `session_end_reports_e2e.rs` starts real desktops and ends them the ways the
 reports describe:
@@ -207,6 +247,15 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   call finishes first and the next one is retried;
 - the desktop whose clipboard a server filled ends: an update still reaches that
   server (#1127);
+- a call is forwarded while the owner refuses it for longer than 8 seconds of a
+  re-execution, and arrives; an owner stopped by SIGSTOP takes the connection and
+  answers nothing, and the caller is told so within 10 seconds;
+- a server re-executes itself (#1150) with a frozen desktop, which it resumes
+  before; into an image that finds one frozen; and with a compositor stopped by
+  SIGSTOP beside one that runs. The running desktop is served, also for a call that
+  another server forwards while the new image still waits; the other is listed
+  as `unreachable` with nothing of it removed, also after a second re-execution,
+  comes back when its compositor goes on, and can be stopped when it does not;
 - `session_stop` with a stopped compositor, with processes that ignore
   SIGTERM, and with a browser that does not exit (needs Google Chrome) answers
   within its bounds, lists its stages, and leaves nothing of the session
@@ -501,8 +550,8 @@ running the old build.
   run's.
 - `a_reexecution_into_a_binary_without_the_handover_closes_the_connection`:
   the server's binary is replaced by the same build with one byte of
-  `remote::ADOPTS_CONTROL_MARK` changed, which the running server takes for a
-  build that would not continue on its sockets. It re-executes without them:
+  `remote::ADOPTS_CONTROL_MARK` and one of `remote::COMES_BACK_MARK` changed,
+  which the running server takes for a build from before both. It re-executes without them:
   the listener logs the disconnect within 5 seconds and stops the session,
   `session_list` shows it as `connection_lost` with its host, and
   `session_stop` clears it.

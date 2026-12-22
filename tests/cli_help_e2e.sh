@@ -12,7 +12,7 @@ for flag in --help -h; do
     timeout 10 "$binary" "$flag" > "$evidence/$label.stdout" 2> "$evidence/$label.stderr"
     [[ ! -s "$evidence/$label.stderr" ]]
     rg -q '^Usage: kwin-mcp' "$evidence/$label.stdout"
-    for option in --help --describe --width --height --no-override --no-viewer --autoclean --ttl --memory-high --memory-max --memory-swap-max --stats; do
+    for option in --help --describe --width --height --no-override --no-viewer --autoclean --ttl --memory-high --memory-max --memory-swap-max --idle-reclaim --stats; do
         rg -q -- "$option" "$evidence/$label.stdout"
     done
 done
