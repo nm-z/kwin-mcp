@@ -305,6 +305,7 @@ mod input_bridge;
 mod loopback_forward;
 mod netns_holder;
 mod network;
+mod placement;
 mod portal_eis;
 mod secret_service;
 mod security_keys;
@@ -17176,8 +17177,12 @@ struct SessionStartParams {
     /// value starts on a fuller disk, but session HOME writes fail once it fills.
     disk_min_free_mib: Option<u64>,
     /// Machine to run the session on: the hostname or IP address, with an
-    /// optional :port, of a kwin-mcp started there with --listen. Omit for this
-    /// machine. Paths in results and arguments then name that machine's files.
+    /// optional :port, of a kwin-mcp started there with --listen. Paths in
+    /// results and arguments then name that machine's files. local keeps the
+    /// session on this machine; pass it when the task uses this machine's files
+    /// or logins. Omit to let a server with a list of machines pick the one with
+    /// the most room (the result's placement names it); without a list the
+    /// session runs on this machine.
     host: Option<String>,
     /// FIDO security keys to show, as USB vendor:product IDs in hex
     /// ("1050:0407"). Omit for every hidraw device udev marks as a FIDO token
@@ -18162,7 +18167,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen instead; calls with its ID route there, and paths are that machine's. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
     )]
     async fn session_start(
         &self,
@@ -27117,6 +27122,63 @@ impl RemoteViewer {
     }
 }
 
+/// Marks a session_start whose machine is chosen: this one.
+#[derive(Clone, Copy)]
+struct StartsHere;
+
+fn only(name: Option<&str>) -> std::collections::BTreeSet<String> {
+    name.map(str::to_owned).into_iter().collect()
+}
+
+/// A session_start result that also says where the session runs and why there.
+fn placed(
+    started: Result<CallToolResult, McpError>,
+    placement: serde_json::Value,
+) -> Result<CallToolResult, McpError> {
+    let mut started = started?;
+    let text = format!("placement: {placement}");
+    if let Some(data) = started
+        .structured_content
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        data.insert("placement".to_owned(), placement);
+    }
+    started.content.push(Content::text(text));
+    Ok(started)
+}
+
+/// Refuses a session_start that no machine has room for, with the numbers.
+fn no_room(
+    machines: &[placement::Machine],
+    passed_over: &[serde_json::Value],
+    why: &str,
+) -> McpError {
+    let mut lines: Vec<String> = machines
+        .iter()
+        .map(|machine| format!("{}: {}", machine.name, machine.reason))
+        .collect();
+    lines.extend(passed_over.iter().map(|machine| {
+        format!(
+            "{}: {}",
+            machine["host"].as_str().unwrap_or_default(),
+            machine["reason"].as_str().unwrap_or_default()
+        )
+    }));
+    McpError::internal_error(
+        format!(
+            "No machine has room for this session ({why}), so none was started. {}. End a session you no longer need or try again later; host=local, or the host of one machine, starts there all the same.",
+            lines.join("; ")
+        ),
+        Some(serde_json::json!({
+            "reason": "no_machine_has_room",
+            "machines": machines.iter().map(placement::Machine::report).collect::<Vec<_>>(),
+            "passed_over": passed_over,
+            "retry_safe": true,
+        })),
+    )
+}
+
 fn remote_error(reason: &'static str, host: &str, message: String) -> McpError {
     McpError::internal_error(
         message,
@@ -27804,6 +27866,147 @@ impl SessionRouter {
             ..self.clone()
         }
     }
+    /// session_start: on the machine it names, on this one when it needs
+    /// something only this machine has or `stays` says why, else on the one with
+    /// the most room in this server's list (#1075).
+    async fn start_session(
+        &self,
+        mut request: rmcp::model::CallToolRequestParams,
+        context: ToolContext,
+        stays: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        let named = match request
+            .arguments
+            .as_mut()
+            .and_then(|arguments| arguments.remove("host"))
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(host)) => Some(host),
+            Some(_) => return Err(McpError::invalid_params("host must be a string", None)),
+        };
+        // A listener's peer has already chosen this machine.
+        if self.listener_peer {
+            return match named {
+                Some(host) => self.start_remote(request, &host, &context.peer).await,
+                None => self.start_here(request, context).await,
+            };
+        }
+        let host_or_here = named.as_deref().unwrap_or(placement::LOCAL);
+        let config = match placement::Config::load() {
+            Ok(Some(config)) => config,
+            Ok(None) => return self.start_on(host_or_here, request, context).await,
+            Err(error) => {
+                eprintln!("session_start: placement: {error}");
+                let started = self.start_on(host_or_here, request, context).await;
+                return placed(
+                    started,
+                    serde_json::json!({
+                        "host": host_or_here,
+                        "why": format!("the list of machines could not be read: {error}"),
+                    }),
+                );
+            }
+        };
+        let needs = placement::needs_this_machine(request.arguments.as_ref())
+            .map(|argument| format!("{argument} needs this machine"))
+            .or_else(|| {
+                stays.map(|why| format!("{why}, and its command can use this machine's files"))
+            });
+        let (mut among, why) = match (&named, needs) {
+            (Some(host), _) => (only(config.name_of(host)), "named by the caller".to_owned()),
+            (None, Some(needs)) => (only(config.name_of(placement::LOCAL)), needs),
+            (None, None) => (config.names(), "the most room".to_owned()),
+        };
+        // This machine or the named one has no entry in the list.
+        if among.is_empty() {
+            let started = self.start_on(host_or_here, request, context).await;
+            return placed(
+                started,
+                serde_json::json!({"host": host_or_here, "why": why}),
+            );
+        }
+        let mut passed_over: Vec<serde_json::Value> = Vec::new();
+        loop {
+            let (machine, place) = match config.take(&among).await {
+                Ok(placement::Answer::Taken { machine, place }) => (machine, place),
+                // The caller's own word wins over a full machine.
+                Ok(placement::Answer::Full(machines)) if named.is_some() => {
+                    let started = self.start_on(host_or_here, request, context).await;
+                    let mut report = machines
+                        .first()
+                        .map_or_else(|| serde_json::json!({}), placement::Machine::report);
+                    report["why"] = "named by the caller, although it has no room".into();
+                    return placed(started, report);
+                }
+                Ok(placement::Answer::Full(machines)) => {
+                    return Err(no_room(&machines, &passed_over, &why));
+                }
+                Err(error) => {
+                    eprintln!("session_start: placement: {error}");
+                    let started = self.start_on(host_or_here, request, context).await;
+                    return placed(
+                        started,
+                        serde_json::json!({
+                            "host": host_or_here,
+                            "why": format!("the machines could not be ranked: {error}"),
+                        }),
+                    );
+                }
+            };
+            let host = config.host(&machine.name).unwrap_or(placement::LOCAL);
+            let started = self.start_on(host, request.clone(), context.clone()).await;
+            config.free(place);
+            // Nothing was started on a machine whose listener does not answer.
+            if named.is_none()
+                && let Err(error) = &started
+                && error
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data["reason"] == "remote_host_unreachable")
+            {
+                passed_over.push(serde_json::json!({
+                    "host": machine.name, "reason": error.message,
+                }));
+                among.remove(&machine.name);
+                if among.is_empty() {
+                    return Err(no_room(&[], &passed_over, &why));
+                }
+                continue;
+            }
+            let mut report = machine.report();
+            report["why"] = why.into();
+            if !passed_over.is_empty() {
+                report["passed_over"] = passed_over.into();
+            }
+            return placed(started, report);
+        }
+    }
+
+    /// session_start on `host`, where [`placement::LOCAL`] is this machine.
+    async fn start_on(
+        &self,
+        host: &str,
+        request: rmcp::model::CallToolRequestParams,
+        context: ToolContext,
+    ) -> Result<CallToolResult, McpError> {
+        if host == placement::LOCAL {
+            self.start_here(request, context).await
+        } else {
+            self.start_remote(request, host, &context.peer).await
+        }
+    }
+
+    /// session_start on this machine. Boxed, because the start goes through
+    /// `route_tool` again.
+    fn start_here(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        mut context: ToolContext,
+    ) -> futures::future::BoxFuture<'_, Result<CallToolResult, McpError>> {
+        context.extensions.insert(StartsHere);
+        Box::pin(self.route_tool(request, context))
+    }
+
     /// session_start with `host`: starts the desktop on that machine's listener
     /// and remembers which host owns the returned ID.
     async fn start_remote(
@@ -28788,6 +28991,7 @@ const IMPLICIT_SESSION_FIELDS: &[&str] = &[
     "height",
     "workdir_removed_on_stop",
     "wallet",
+    "placement",
     "warning",
 ];
 
@@ -28853,7 +29057,7 @@ impl SessionRouter {
                 // use; which one the command belongs in is the caller's choice.
                 return Err(McpError::invalid_params(
                     format!(
-                        "launch_app needs session_id: this server has no desktop of its own but uses {} ({}). Pass one of those as session_id to launch there, or call session_start (no arguments) for a new local desktop and pass its session_id.",
+                        "launch_app needs session_id: this server has no desktop of its own but uses {} ({}). Pass one of those as session_id to launch there, or call session_start with host=local for a new local desktop and pass its session_id.",
                         if known.len() == 1 {
                             "this session"
                         } else {
@@ -28873,7 +29077,8 @@ impl SessionRouter {
                 )
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?;
                 let session = self
-                    .route_tool(start, context.clone())
+                    // The command can name files of this machine.
+                    .start_session(start, context.clone(), Some("launch_app started it"))
                     .await
                     .map_err(|mut error| {
                         error.message = format!(
@@ -29021,15 +29226,8 @@ impl SessionRouter {
             }
             return self.attach(&context.peer, request.arguments.clone()).await;
         }
-        let remote_start_host = (request.name == "session_start")
-            .then(|| request.arguments.as_ref()?.get("host").cloned())
-            .flatten()
-            .filter(|host| !host.is_null());
-        if let Some(host) = remote_start_host {
-            let Some(host) = host.as_str() else {
-                return Err(McpError::invalid_params("host must be a string", None));
-            };
-            return self.start_remote(request, host, &context.peer).await;
+        if request.name == "session_start" && context.extensions.get::<StartsHere>().is_none() {
+            return self.start_session(request, context, None).await;
         }
         let remote_session = request
             .arguments

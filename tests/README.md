@@ -27,6 +27,13 @@ host files byte-identical; a session with `host_browser_profile` must open the p
 signed in. A third case needs no desktop and reads the texts a client gets. Run it
 the same way.
 
+`remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
+gives a server a list of three machines (itself, a listener on loopback, and a
+port nobody listens on) and a script in place of the ranking command. It checks
+where each session runs, what `placement` says, that every place taken is given
+back, that nothing starts when no machine has room, and that a server without the
+list never runs the command.
+
 `tests/default_profile_cdp_e2e.rs` covers the CDP port on the default profile
 of Google Chrome and Microsoft Edge (#948), each case on a synthetic profile in
 a private HOME, so no account data is involved: a launch without

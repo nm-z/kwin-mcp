@@ -711,6 +711,132 @@ fn a_session_runs_on_the_listener_and_ends_with_its_owner() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+// ── The machine with the most room (#1075) ──────────────────────────────
+
+/// Stands in for the command that ranks machines. It answers from `order`, one
+/// line per machine (name, room, available MiB), best first, and writes down
+/// each call in `calls`.
+const PLACE: &str = r#"#!/bin/bash
+dir=${0%/*}
+echo "$*" >> "$dir/calls"
+[ "$1" = --free ] && exit 0
+among=",$4," machines= host=null
+while read -r name room mib; do
+	case "$among" in *",$name,"*) ;; *) continue ;; esac
+	machines+="${machines:+,}{\"name\":\"$name\",\"here\":false,\"room\":$room,\"available_mib\":$mib,\"idle_cpu_percent\":50,\"free_disk_mib\":9000,\"pending\":0,\"reason\":\"$mib MiB available\"}"
+	[ "$host" = null ] && [ "$room" = true ] && host="\"$name\""
+done < "$dir/order"
+if [ "$host" = null ]; then
+	printf '{"machines":[%s],"host":null,"place":null}\n' "$machines"
+	exit 3
+fi
+printf '{"machines":[%s],"host":%s,"place":"place-%s"}\n' "$machines" "$host" "$(wc -l < "$dir/calls")"
+"#;
+
+/// A session_start result's `placement`, after its session was stopped.
+fn placement_of(server: &mut Server, arguments: Value) -> (String, Value) {
+    let started = server.tool("session_start", arguments);
+    let content = started["result"]["structuredContent"].clone();
+    let session = content["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no session id: {started}"))
+        .to_owned();
+    let stopped = server.tool("session_stop", json!({"session_id":session}));
+    assert!(stopped["error"].is_null(), "{stopped}");
+    (session, content["placement"].clone())
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
+fn a_session_without_a_host_goes_to_the_machine_with_the_most_room() {
+    let home = home_with_secret("place", Some("place-secret-0123456789"));
+    let listener = Listener::start(&home);
+    let elsewhere = format!("s{}-", listener.child.id());
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin directory");
+    std::fs::create_dir_all(home.join("project")).expect("project directory");
+    let place = bin.join("place");
+    std::fs::write(&place, PLACE).expect("write the placement command");
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let order = |lines: &str| std::fs::write(bin.join("order"), lines).expect("write the order");
+    let calls = || std::fs::read_to_string(bin.join("calls")).unwrap_or_default();
+    let list = home.join(".config/kwin-mcp/session-hosts.json");
+    std::fs::write(
+        &list,
+        json!({"place": [place], "hosts": {
+            "desk": "local", "rack": listener.address, "gone": format!("127.0.0.1:{}", free_port()),
+        }})
+        .to_string(),
+    )
+    .expect("write the list of machines");
+    let mut server = Server::start(&home);
+    let here = format!("s{}-", server.child.id());
+    let small = json!({"width":1024, "height":768});
+
+    // The best machine's listener does not answer, so the next one is taken.
+    order("gone true 9000\nrack true 5000\ndesk true 100\n");
+    let (session, placement) = placement_of(&mut server, small.clone());
+    assert!(session.starts_with(&elsewhere), "{session}: {placement}");
+    assert_eq!(placement["host"], "rack", "{placement}");
+    assert_eq!(placement["available_mib"], 5000, "{placement}");
+    assert_eq!(placement["passed_over"][0]["host"], "gone", "{placement}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while calls().matches("--free place-").count() < 2 {
+        assert!(Instant::now() < deadline, "a place was kept: {}", calls());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // A session that needs a directory of this machine stays here.
+    let mut tied = small.clone();
+    tied["writable_paths"] = json!([home.join("project")]);
+    let (session, placement) = placement_of(&mut server, tied.clone());
+    assert!(session.starts_with(&here), "{session}: {placement}");
+    assert_eq!(placement["host"], "desk", "{placement}");
+    assert_eq!(
+        placement["why"], "writable_paths needs this machine",
+        "{placement}"
+    );
+
+    // Nothing starts where there is no room, and the refusal has the numbers.
+    order("rack false 700\ndesk false 300\ngone false 0\n");
+    for arguments in [small.clone(), tied] {
+        let refused = server.tool("session_start", arguments);
+        assert_eq!(
+            refused["error"]["data"]["reason"], "no_machine_has_room",
+            "{refused}"
+        );
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("desk: 300 MiB available")),
+            "{refused}"
+        );
+    }
+
+    // The caller's own word wins.
+    let mut local = small.clone();
+    local["host"] = json!("local");
+    let (session, placement) = placement_of(&mut server, local);
+    assert!(session.starts_with(&here), "{session}: {placement}");
+    assert_eq!(placement["host"], "desk", "{placement}");
+    let mut named = small.clone();
+    named["host"] = json!(listener.address);
+    let (session, placement) = placement_of(&mut server, named);
+    assert!(session.starts_with(&elsewhere), "{session}: {placement}");
+    assert_eq!(placement["host"], "rack", "{placement}");
+
+    // Without a list a session runs here, as before.
+    std::fs::remove_file(&list).expect("remove the list");
+    let asked = calls();
+    let (session, placement) = placement_of(&mut server, small);
+    assert!(session.starts_with(&here), "{session}");
+    assert!(placement.is_null(), "{placement}");
+    assert_eq!(calls(), asked, "the placement command ran without a list");
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
 // ── The size of a listener's desktops (#984) ────────────────────────────
 
 /// The options of the listener that systemd/kwin-mcp-listen.service starts,
