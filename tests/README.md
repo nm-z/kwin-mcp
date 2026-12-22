@@ -207,6 +207,18 @@ the session's files; run it by name. `startup_handshake_e2e.rs` needs no
 desktop: it seeds an orphaned workdir with 150,000 files and checks that
 `initialize` is answered before the startup sweep has removed them.
 
+## What a page gets from a security key (#1137)
+
+`home_key_browser_e2e.rs` shows a made-up key with `/dev/uhid` and lets Chrome and Firefox
+sign in with it at a made-up site on localhost. The key offers built-in verification and
+no PIN token. It ends other requests with nothing signed: an answer that is well formed
+and names no site. The page has to receive an error and never that answer, and for a
+registration no credential. A browser that changes this fails the case.
+
+The cases install `data/72-kwin-mcp-home-key.rules` and take it back, and check who can
+open the nodes before, between and after. So they run in the machine of `ci/` only and
+refuse to start elsewhere.
+
 ## Startup with a stand-in program (#852, #1102, #1108)
 
 ```bash

@@ -24,7 +24,7 @@ RUN for try in 1 2 3 4 5; do \
 			kwin xorg-xwayland pipewire wireplumber xdg-dbus-proxy bubblewrap passt mesa vulkan-swrast at-spi2-core fuse3 libei \
 			konsole kdialog kate gwenview plasma-systemmonitor spectacle xterm electron wl-clipboard ttf-dejavu ttf-liberation \
 			gcc pkgconf gtk3 nss alsa-lib libcups xdg-utils xorg-server-xvfb gnome-keyring libsecret kwallet \
-			sqlite jq python ruby curl openssh sshfs squashfs-tools squashfuse avahi nss-mdns libfido2 \
+			firefox sqlite jq python ruby curl openssh sshfs squashfs-tools squashfuse avahi nss-mdns libfido2 \
 			git clang cmake rustup librsvg \
 		&& exit 0; done; exit 1
 RUN rm -rf /var/cache/pacman/pkg
