@@ -4026,8 +4026,7 @@ fn sandbox_log_tail(path: &Path, limit: u64) -> std::io::Result<(String, bool)> 
     Ok((String::from_utf8_lossy(&bytes).into_owned(), length > limit))
 }
 
-/// How much of a failed start's sandbox.log is read, and kept when the workdir
-/// goes: its end.
+/// How much of a failed start's sandbox.log is read and kept: its end.
 const FAILED_START_LOG_BYTES: u64 = 1024 * 1024;
 /// How many of those logs this machine keeps; the oldest goes when one is added.
 const FAILED_START_LOGS: usize = 20;
@@ -4035,7 +4034,8 @@ const FAILED_START_LOGS: usize = 20;
 const STARTUP_EXCERPT_LINES: usize = 20;
 const STARTUP_EXCERPT_BYTES: usize = 2048;
 
-/// Where the log of a failed start stays when its workdir is removed.
+/// Where the log of a failed start is kept. Its own place goes with the workdir
+/// under --autoclean, and else when a later server sweeps the disk twins of this one.
 fn failed_start_log_path(session_id: &str) -> PathBuf {
     session_lifecycle_log_path()
         .with_file_name("failed-starts")
@@ -4122,15 +4122,15 @@ fn sandbox_log_of(error: &McpError) -> Option<&str> {
     error.data.as_ref()?["sandbox_stderr_path"].as_str()
 }
 
-/// Adds the end of sandbox.log to the error of a failed start. `keep` is where
-/// the log goes when the workdir that holds it is about to be removed.
+/// Adds the end of sandbox.log to the error of a failed start, and keeps the log
+/// at `kept`.
 fn preserve_startup_sandbox_diagnostics(
     mut error: McpError,
     workdir: &Path,
-    keep: Option<PathBuf>,
+    kept: &Path,
 ) -> McpError {
-    let path = session_disk_path(workdir).join("sandbox.log");
-    let (log, cut) = match sandbox_log_tail(&path, FAILED_START_LOG_BYTES) {
+    let written = session_disk_path(workdir).join("sandbox.log");
+    let (log, cut) = match sandbox_log_tail(&written, FAILED_START_LOG_BYTES) {
         Ok(diagnostic) => diagnostic,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return error,
         Err(source) => {
@@ -4153,17 +4153,13 @@ fn preserve_startup_sandbox_diagnostics(
             if truncated { " (last lines)" } else { "" }
         )
     };
-    let path = match keep {
-        None => Some(path),
-        Some(_) if excerpt.is_empty() => None,
-        Some(kept) => match keep_failed_start_log(&kept, &log) {
-            Ok(()) => Some(kept),
-            Err(source) => {
-                said = format!("{said}; could not keep the log: {source}");
-                None
-            }
-        },
-    };
+    let mut path = None;
+    if !excerpt.is_empty() {
+        match keep_failed_start_log(kept, &log) {
+            Ok(()) => path = Some(kept),
+            Err(source) => said = format!("{said}; could not keep the log: {source}"),
+        }
+    }
     eprintln!("session_start: {said}");
     error.message = format!("{}; {said}", error.message).into();
     let guidance = user_namespace_guidance(&log, &UserNamespaceFacts::read());
@@ -9003,17 +8999,16 @@ impl KwinMcp {
         // Process guards have stopped startup children, but their disk twin
         // still exists here. Report bounded stderr even when --autoclean is
         // off: workdir ownership controls deletion, not startup diagnostics.
-        // With autoclean the log moves out of the workdir first (#1116). A start
-        // that spawned no sandbox wrote no log: the directory it refused to
-        // reuse may hold another run's.
+        // The log is kept elsewhere before its place goes (#1116). A start that
+        // spawned no sandbox wrote no log: the directory it refused to reuse may
+        // hold another run's.
         let spawned_sandbox = self
             .startup_sandbox_pid
             .lock()
             .is_ok_and(|slot| slot.is_some());
-        let removed_with_workdir = self.workdir.owned().is_some();
-        let error = if removed_with_workdir || spawned_sandbox {
-            let keep = removed_with_workdir.then(|| failed_start_log_path(&self.session_id));
-            preserve_startup_sandbox_diagnostics(error, &self.path, keep)
+        let error = if self.workdir.owned().is_some() || spawned_sandbox {
+            let kept = failed_start_log_path(&self.session_id);
+            preserve_startup_sandbox_diagnostics(error, &self.path, &kept)
         } else {
             error
         };
