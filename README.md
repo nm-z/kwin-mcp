@@ -1627,7 +1627,13 @@ window captioned "Google Chrome") is paired with the window of the same process 
 size that no other unpaired frame could be; `window_association` then says
 `process_and_frame_size`. Frames whose caption several windows share
 (`caption_shared_by_windows`: two browser windows on one page), other frames that
-stay ambiguous, and unmatched dimensions do not produce usable mouse coordinates. The active window's elements are searched
+stay ambiguous, and unmatched dimensions do not produce usable mouse coordinates.
+Chrome draws its own sign-in and permission prompts into the browser window, so KWin
+lists no window for them, and accessibility reports them unchanged while another tab
+hides them. Such a frame belongs to the window of its application whose picture shows
+its elements at their places (`seen_in_window_picture`); one that no picture shows,
+or that can be another tab's prompt at the same place, is
+`not_seen_in_window_pictures` and is not clicked. The active window's elements are searched
 and listed first, so a time limit cuts off other windows. `role: "text"` includes
 static text, labels, paragraphs and headings. With a `role` and `exact` or
 `whole_word`, a control of that role is also returned for a label inside it

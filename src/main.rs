@@ -8,6 +8,7 @@ macro_rules! eprintln {
 }
 
 mod browser_address;
+mod drawn_frame;
 mod file_import;
 
 mod fuse_bridge {
@@ -14588,6 +14589,9 @@ impl ClickRefusal<'_> {
                     ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_SHARED_CAPTION => format!(
                         "{named}: several windows of the session have its frame's caption, so it is not known which of them shows it; take a screenshot of the window wanted and use mouse_click with the position seen there"
                     ),
+                    ClickBlock::Unmapped if first["window_association"] == FRAME_LINK_UNSEEN => format!(
+                        "{named}: its frame has no window of its own, as with a browser's prompt, and no picture of a window of its application shows it; bring the tab it belongs to to the front and retry, or take a screenshot and use mouse_click with the position seen there"
+                    ),
                     ClickBlock::Unmapped => format!(
                         "{named}: its frame could not be paired with a KWin window, so its bounds are not window pixels; take a screenshot and use mouse_click with the position seen there"
                     ),
@@ -16861,12 +16865,27 @@ struct FrameFacts<'a> {
     bounds: (i32, i32, i32, i32),
     /// Process of the application that owns the frame, when the bus reports it.
     pid: Option<u32>,
+    /// The application's place on the accessibility bus, the same for all its frames.
+    app: usize,
+}
+
+impl FrameFacts<'_> {
+    /// Whether the window is one of the frame's process, as far as that is known.
+    fn may_own(&self, window: &WindowSnapshot) -> bool {
+        self.pid
+            .is_none_or(|pid| i64::from(window.pid) == i64::from(pid))
+    }
 }
 
 const FRAME_LINK_TITLE: &str = "unique_title_and_frame_size";
 const FRAME_LINK_PROCESS: &str = "process_and_frame_size";
 /// Several windows carry the frame's caption and nothing tells which one it is.
 const FRAME_LINK_SHARED_CAPTION: &str = "caption_shared_by_windows";
+/// The frame has no window of its own, and this one's picture shows it.
+const FRAME_LINK_PICTURE: &str = "seen_in_window_picture";
+/// The frame has no window of its own, and its application's windows do not show it,
+/// or show something at its place that can be another frame.
+const FRAME_LINK_UNSEEN: &str = "not_seen_in_window_pictures";
 
 /// The KWin window of each frame, with how it was paired.
 ///
@@ -16913,9 +16932,7 @@ fn pair_frames_with_windows<'a>(
                     !window.popup
                         && !taken(window)
                         && find_ui_frame_aligned(window, frame.bounds)
-                        && frame
-                            .pid
-                            .is_none_or(|pid| i64::from(window.pid) == i64::from(pid))
+                        && frame.may_own(window)
                         && if captioned.is_empty() {
                             !claimed(window)
                         } else {
@@ -21927,10 +21944,11 @@ impl KwinMcp {
             }
             let facts: Vec<FrameFacts> = tops
                 .iter()
-                .map(|(_, _, pid, _, _, node)| FrameFacts {
+                .map(|(app, _, pid, _, _, node)| FrameFacts {
                     name: &node.name,
                     bounds: node.bounds,
                     pid: *pid,
+                    app: *app,
                 })
                 .collect();
             let paired = pair_frames_with_windows(&windows, &facts);
@@ -21947,8 +21965,32 @@ impl KwinMcp {
                 })
                 .collect();
             let is_popup = |index: usize| paired[index].is_none() && tops[index].5.name.is_empty() && parents[index].is_some();
+            // A titled frame that is no window's is drawn into one, as Chrome's sign-in
+            // prompt is (#1110). Unlike a menu it stays when another window or another
+            // tab comes to the front, so it need not be the active window that shows it.
+            let mut drawn = Vec::new();
+            for (index, frame) in facts.iter().enumerate() {
+                if paired[index].is_some()
+                    || frame.name.is_empty()
+                    || !find_ui_captioned_windows(&windows, frame.name).is_empty()
+                {
+                    continue;
+                }
+                let hosts = drawn_frame::hosts(&windows, &facts, &paired, frame.app);
+                if hosts.is_empty() {
+                    continue;
+                }
+                let screenshots = KWinScreenShot2Proxy::builder(&conn)
+                    .destination(self.kwin_unique_name().await?).map_err(KwinError::from)?
+                    .build().await.map_err(KwinError::from)?;
+                let look = drawn_frame::DrawnFrame::look(
+                    &bus, &tops[index].3, frame.bounds, &hosts, &screenshots, &mut errors,
+                );
+                drawn.push((index, look.await));
+            }
+            let is_drawn = |index: usize| drawn.iter().any(|(other, _)| *other == index);
             let mut order: Vec<usize> = (0..tops.len()).collect();
-            order.sort_by_key(|&index| !(is_popup(index) || paired[index].is_some_and(|(window, _)| window.active)));
+            order.sort_by_key(|&index| !(is_popup(index) || is_drawn(index) || paired[index].is_some_and(|(window, _)| window.active)));
             for index in order {
                 {
                     let (_, app_name, _, frame_obj, (bus_name, frame_path), frame_node) = &tops[index];
@@ -21970,6 +22012,14 @@ impl KwinMcp {
                     // Popup nodes omit the Visible state; inside the shown popup frame,
                     // they are on screen.
                     let listed = |mut node: AtspiNode, path: String| {
+                        let (associated, origin, link) = if is_drawn(index) {
+                            match drawn_frame::host_of(&drawn, index, &node) {
+                                Some((window, bounds)) => (Some(window), bounds, FRAME_LINK_PICTURE),
+                                None => (None, frame_node.bounds, FRAME_LINK_UNSEEN),
+                            }
+                        } else {
+                            (associated, origin, link)
+                        };
                         let (x, y, w, h) = node.bounds;
                         let (fx, fy, fw, fh) = frame_node.bounds;
                         if popup
@@ -33490,6 +33540,15 @@ mod startup_report_tests {
             text.contains("several windows") && text.contains("caption"),
             "{text}"
         );
+        // A prompt that no window shows, as one of a tab behind another (#1110).
+        let unseen = element(
+            "button",
+            "Wallet",
+            serde_json::json!({"window_association":"not_seen_in_window_pictures"}),
+        );
+        let (cause, text) = explain(None, false, std::slice::from_ref(&unseen), &[], &[]);
+        assert_eq!(cause, "frame_not_paired_with_window");
+        assert!(text.contains("tab") && text.contains("retry"), "{text}");
         // With CDP the same button is listed from the page DOM too (#1084). Only
         // one that accessibility lacks is known from there alone.
         let (cause, text) = explain(None, false, &[dom.clone(), twin.clone()], &[], &[]);
@@ -34690,8 +34749,9 @@ mod ssh_config_tests {
 #[cfg(test)]
 mod ui_match_context_tests {
     use super::{
-        AtspiNode, FrameFacts, WindowSnapshot, find_ui_frame_window, find_ui_native_match,
-        find_ui_role_matches, find_ui_search_text, pair_frames_with_windows,
+        AtspiNode, FrameFacts, WindowSnapshot, drawn_frame, drawn_frame::DrawnFrame,
+        find_ui_frame_window, find_ui_native_match, find_ui_role_matches, find_ui_search_text,
+        pair_frames_with_windows,
     };
 
     fn window() -> WindowSnapshot {
@@ -34815,6 +34875,7 @@ mod ui_match_context_tests {
             name,
             bounds: (0, 0, 1920, 1080),
             pid,
+            app: 0,
         }
     }
 
@@ -34894,6 +34955,7 @@ mod ui_match_context_tests {
             name: "Who's using Chrome?",
             bounds: (0, 0, 800, 600),
             pid: Some(76),
+            app: 0,
         };
         assert_eq!(pairs(windows, &[small]), [None]);
         assert_eq!(pairs(windows, &[frame("", Some(76))]), [None]);
@@ -34926,6 +34988,97 @@ mod ui_match_context_tests {
         );
         // One of the two frames alone is no more certain.
         assert_eq!(pairs(&windows[..2], &frames[..1]), [None]);
+    }
+
+    /// #1110: Chrome's sign-in prompt has no window, and which one shows it is asked of
+    /// every shown window of its application, the active one first.
+    #[test]
+    fn issue1110_a_prompt_is_looked_for_in_the_shown_windows_of_its_application() {
+        let windows = [
+            chrome_window("twin-1", "Shop - Google Chrome", false),
+            chrome_window("twin-2", "Shop - Google Chrome", false),
+            chrome_window("front", "Settings - Google Chrome", true),
+            WindowSnapshot {
+                minimized: true,
+                ..chrome_window("away", "Mail - Google Chrome", false)
+            },
+            WindowSnapshot {
+                pid: 9,
+                ..chrome_window("editor", "Notes", false)
+            },
+        ];
+        let frames = [
+            frame("Shop - Google Chrome", Some(76)),
+            frame("Shop - Google Chrome", Some(76)),
+            frame("Settings - Google Chrome", Some(76)),
+            frame("Mail - Google Chrome", Some(76)),
+            FrameFacts {
+                app: 1,
+                ..frame("Notes", Some(9))
+            },
+            FrameFacts {
+                bounds: (851, 103, 389, 275),
+                ..frame("Sign in to shop.example", Some(76))
+            },
+        ];
+        let paired = pair_frames_with_windows(&windows, &frames);
+        assert!(paired[5].is_none());
+        let hosts: Vec<&str> = drawn_frame::hosts(&windows, &frames, &paired, 0)
+            .iter()
+            .map(|(window, _)| window.id.as_str())
+            .collect();
+        assert_eq!(hosts, ["front", "twin-1", "twin-2"]);
+    }
+
+    /// #1110: two tabs can each have a prompt at the same place, and a picture shows
+    /// that one is there but not which. What both have is clicked, and nothing else.
+    #[test]
+    fn issue1110_what_only_one_of_two_prompts_has_is_not_clicked() {
+        let window = chrome_window("front", "Shop - Google Chrome", true);
+        let whole = (0, 0, 1920, 1080);
+        let (title, button) = ((870, 122, 323, 23), (870, 235, 351, 40));
+        let prompt = |site: &str| DrawnFrame {
+            bounds: (851, 103, 389, 275),
+            leaves: vec![
+                (format!("Sign in to {site}"), title),
+                ("Continue as Sam".to_owned(), button),
+            ],
+            host: Some((&window, whole)),
+        };
+        let element = |name: &str, bounds| AtspiNode {
+            name: name.to_owned(),
+            ..node(bounds)
+        };
+        let found = |drawn: &[(usize, DrawnFrame)], name: &str, bounds| {
+            drawn_frame::host_of(drawn, 3, &element(name, bounds))
+                .map(|(window, origin)| (window.id.clone(), origin))
+        };
+        let front = Some(("front".to_owned(), whole));
+        let one = [(3, prompt("shop.example"))];
+        assert_eq!(found(&one, "Sign in to shop.example", title), front);
+        assert_eq!(found(&one, "Continue as Sam", button), front);
+        let two = [(3, prompt("shop.example")), (5, prompt("mail.example"))];
+        assert_eq!(found(&two, "Sign in to shop.example", title), None);
+        assert_eq!(found(&two, "Continue as Sam", button), front);
+        // The second one is seen in another place or in no window.
+        let elsewhere = DrawnFrame {
+            bounds: (115, 76, 334, 292),
+            ..prompt("mail.example")
+        };
+        let hidden = DrawnFrame {
+            host: None,
+            ..prompt("mail.example")
+        };
+        let apart = [(3, prompt("shop.example")), (5, elsewhere), (6, hidden)];
+        assert_eq!(found(&apart, "Sign in to shop.example", title), front);
+        let unseen = [(
+            3,
+            DrawnFrame {
+                host: None,
+                ..prompt("shop.example")
+            },
+        )];
+        assert_eq!(found(&unseen, "Continue as Sam", button), None);
     }
 
     /// #882: a caller asks for the role "text" when it means words on the screen.
