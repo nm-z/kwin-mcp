@@ -975,8 +975,27 @@ fn only_the_browser_key(without_kwalletd: bool) {
             .collect()
     };
 
+    // A session on empty profiles is given nothing, the browser's key included (#1070).
     let limits = json!({"memory_high":2, "memory_max":3});
-    let started = start(&mut server, &limits);
+    let started = server.start_session_with(&limits);
+    let printed = server.shell(&given);
+    assert_eq!(
+        leaked(&printed),
+        Vec::<&str>::new(),
+        "a session that asked for nothing was given items of the host"
+    );
+    assert!(
+        printed.contains("browser key: b false") && printed.contains("files: 0"),
+        "a session that asked for nothing was given the browser's key or the wallet's files"
+    );
+    assert_eq!(started["wallet"]["mode"], "empty", "{started}");
+    assert_eq!(started["secrets"]["items"], 0, "{started}");
+    server.stop_session();
+
+    // Copies of the browser profiles come with the key they are encrypted with.
+    let mut copies = limits.clone();
+    copies["host_browser_profile"] = json!(true);
+    let started = start(&mut server, &copies);
     let printed = server.shell(&given);
     assert_eq!(
         leaked(&printed),
@@ -1009,7 +1028,7 @@ fn only_the_browser_key(without_kwalletd: bool) {
     server.stop_session();
 
     // A caller that asks for the host's items gets them.
-    let mut asked = limits;
+    let mut asked = copies;
     asked["host_secrets"] = json!(true);
     let started = start(&mut server, &asked);
     let printed = server.shell(&given);
@@ -1642,16 +1661,18 @@ fn security_key_replugged() {
     );
 }
 
-#[test]
-#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome and python3"]
-fn automatic_downloads() {
-    // #1007: a page's second scripted download waited on Chrome's "Download
-    // multiple files" prompt, which no tool reported.
+/// #1007: a page's second scripted download waited on Chrome's "Download
+/// multiple files" prompt, which no tool reported. `profile` is the host's
+/// Preferences, or None for a host on which Chrome never ran.
+fn three_downloads(profile: Option<&str>) {
     require_e2e();
     let home = test_root().join(format!("kso-dl-{}-{:x}", std::process::id(), nonce()));
-    let profile = home.join(".config/google-chrome/Default");
-    std::fs::create_dir_all(&profile).expect("create profile");
-    std::fs::write(profile.join("Preferences"), "{}").expect("write Preferences");
+    let preferences = home.join(".config/google-chrome/Default/Preferences");
+    std::fs::create_dir_all(&home).expect("create home");
+    if let Some(profile) = profile {
+        std::fs::create_dir_all(preferences.with_file_name("")).expect("create profile");
+        std::fs::write(&preferences, profile).expect("write Preferences");
+    }
     let mut server = Server::start_in(home, &[]);
     server.start_session();
     let site = server.workdir.join("site");
@@ -1682,7 +1703,20 @@ fn automatic_downloads() {
         );
     }
     assert_eq!(
-        std::fs::read_to_string(profile.join("Preferences")).expect("host profile"),
-        "{}"
+        std::fs::read_to_string(&preferences).ok().as_deref(),
+        profile,
+        "the host profile changed"
     );
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome and python3"]
+fn automatic_downloads() {
+    three_downloads(Some("{}"));
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Google Chrome and python3"]
+fn automatic_downloads_where_chrome_never_ran() {
+    three_downloads(None);
 }

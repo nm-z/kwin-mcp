@@ -19,6 +19,14 @@ page read returns no password value, cookie, storage or script text; without
 CDP it checks the AT-SPI targets and the `cdp_unavailable` refusal; the third
 case types over the name in Chrome's save dialog with `replace=true`.
 
+`tests/host_browser_profile_e2e.rs` checks both kinds of session (#1070) on a
+made-up host profile in a private HOME: Chrome visits a local page there that sets
+a cookie and a Local Storage key, and marker files stand in for other browsers.
+The default session must find neither, keep nothing for the next one and leave the
+host files byte-identical; a session with `host_browser_profile` must open the page
+signed in. A third case needs no desktop and reads the texts a client gets. Run it
+the same way.
+
 `remote_session_e2e::a_session_without_a_host_goes_to_the_machine_with_the_most_room`
 gives a server a list of three machines (itself, a listener on loopback, and a
 port nobody listens on) and a script in place of the ranking command. It checks
@@ -34,8 +42,10 @@ whether it holds every line in order. With `verify: false` the call returns
 without reading the field.
 `a_paste_into_a_long_rich_text_box_is_verified_without_a_wait`
 fills an editor with 1,000 paragraphs (about 42,000 characters): pieces of 3,000
-characters are verified, each within 5 seconds. In an editor with 21,000
-paragraphs the result is unverified and says why, without the 10 seconds of waiting. `KWIN_MCP_E2E_SERVER` runs it against another server.
+characters are verified, and one check asks the application at most three times per
+paragraph. In an editor with 21,000
+paragraphs the result is unverified and says why, after one read at most. The
+counts come from the server's log; the times are printed and are no condition. `KWIN_MCP_E2E_SERVER` runs it against another server.
 
 `remote_session_e2e::a_listener_on_a_network_follows_the_address_of_its_machine`
 starts `--listen 10.78.0.0/24` in a network namespace of its own, without an
@@ -250,9 +260,10 @@ fails against a server built before its fix (`KWIN_MCP_E2E_SERVER`):
   secret-tool.
 - `only_the_browser_key_is_copied`: KWallet's own services, gnome-keyring and
   Chrome run on a private bus with a private HOME and hold made-up values. After
-  that Chrome signed in to a local site, a session is given the browser's storage
+  that Chrome signed in to a local site, a session on empty profiles is given
+  nothing. One with `host_browser_profile: true` is given the browser's storage
   key and no other item or file of the wallet and the keyring, and its Chrome is
-  signed in to the site. A session started with `host_secrets: true` gets the
+  signed in to the site. One with `host_secrets: true` as well gets the
   items. `only_the_browser_key_is_copied_without_kwalletd` reads the wallet from
   `ksecretd`. A failure names the kind of item, not its value. Needs Xvfb,
   kwalletd6, ksecretd, gnome-keyring-daemon and secret-tool.
