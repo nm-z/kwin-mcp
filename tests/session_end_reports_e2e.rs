@@ -525,6 +525,53 @@ fn forwarded_calls_survive_the_owner_re_executing() {
     );
 }
 
+/// #1127: a clipboard connection that ended with its desktop is nothing to carry
+/// over, and an update still reaches the server.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, and input devices"]
+fn a_server_re_executes_after_the_desktop_of_its_clipboard_ended() {
+    let fixture = Fixture::new("end-desktop");
+    let binary = server_binary();
+    let copy = fixture.0.join("bin/kwin-mcp");
+    std::fs::create_dir_all(copy.parent().expect("bin directory")).expect("create bin");
+    std::fs::copy(&binary, &copy).expect("copy the server binary");
+    let mut desk = Server::start(&fixture, "desk", &binary);
+    let started = desk.tool("session_start", json!({"width":1280, "height":720}));
+    let desktop = &started["result"]["structuredContent"];
+    let display = format!(
+        "{}/wayland-0",
+        desktop["workdir"].as_str().expect("the desktop's workdir")
+    );
+    let mut server = Server::start_with(
+        &fixture,
+        "server",
+        &copy,
+        &[("WAYLAND_DISPLAY", display.as_str())],
+    );
+    let (session, _) = server.start_session();
+    let filled = server.tool(
+        "clipboard_write",
+        json!({"session_id":session, "target":"host", "text":"before"}),
+    );
+    assert!(filled["error"].is_null(), "{filled}");
+    let stopped = desk.tool(
+        "session_stop",
+        json!({"session_id":desktop["session_id"].clone()}),
+    );
+    assert!(stopped["error"].is_null(), "{stopped}");
+
+    let update = fixture.0.join("bin/kwin-mcp.new");
+    std::fs::copy(&binary, &update).expect("write the updated binary");
+    std::fs::rename(&update, &copy).expect("install the updated binary");
+    wait_until("the server re-executed", Duration::from_secs(30), || {
+        let log = server.stderr();
+        assert!(!log.contains("reload: re-execution failed"), "{log}");
+        log.contains("reload: reattached 1 sessions")
+    });
+    let windows = server.tool("window_list", json!({"session_id":session}));
+    assert!(windows["error"].is_null(), "{windows}");
+}
+
 // ── session_stop answers within its limit (#899) ────────────────────────
 
 /// The PIDs in the session's scope whose process name is `name`.

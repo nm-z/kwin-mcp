@@ -204,6 +204,8 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   exited owner;
 - the owner re-executes while another server forwards calls to it: the running
   call finishes first and the next one is retried;
+- the desktop whose clipboard a server filled ends: an update still reaches that
+  server (#1127);
 - `session_stop` with a stopped compositor, with processes that ignore
   SIGTERM, and with a browser that does not exit (needs Google Chrome) answers
   within its bounds, lists its stages, and leaves nothing of the session
@@ -582,3 +584,7 @@ two private PipeWire daemons with their own WirePlumber and a bare
 `dbus-run-session` on PATH. `a_confined_server_links_no_host_socket_and_its_viewer_opens`
 runs the server under `unshare --user --map-current-user`, which needs
 unprivileged user namespaces.
+`a_clipboard_write_reaches_a_desktop_that_was_started_again` gives two desktops the
+same name, one after the other (#1127), and
+`a_viewer_opens_although_the_clipboard_cannot_be_filled` stops the compositor of the
+desktop until the server has given its clipboard up.
