@@ -38,6 +38,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod viewer;
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn require_e2e() {
@@ -188,7 +190,7 @@ impl Server {
     }
 
     fn data(&mut self, name: &str, arguments: Value) -> Value {
-        let response = self.call(name, arguments);
+        let response = viewer::shown(name, || self.call(name, arguments.clone()));
         assert!(
             response["error"].is_null() && response["result"]["isError"] != json!(true),
             "{name} failed: {response}"
@@ -220,9 +222,8 @@ impl Server {
 
     /// viewer_open as an agent calls it that has looked at a screenshot (#1063).
     fn open_viewer(&mut self) -> Value {
-        self.data("screenshot", json!({}));
-        std::thread::sleep(Duration::from_millis(1200));
-        self.data("viewer_open", json!({}))
+        let shot = self.data("screenshot", json!({}))["shot"].clone();
+        self.data("viewer_open", json!({"shot":shot}))
     }
 
     fn windows(&mut self) -> Value {
@@ -935,13 +936,7 @@ fn viewer_copy() {
                "window_timeout_seconds":40}),
     );
     let opened = inner.open_viewer();
-    assert!(
-        matches!(
-            opened["viewer"]["state"].as_str(),
-            Some("ready" | "starting")
-        ),
-        "viewer_open: {opened}"
-    );
+    assert_eq!(opened["viewer"]["state"], "ready", "viewer_open: {opened}");
     let viewer_log = PathBuf::from(
         inner_started["host_shared_dir"]
             .as_str()

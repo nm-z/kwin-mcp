@@ -9,6 +9,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod viewer;
+
 const SESSION_LIFECYCLE_LOG_MAX_BYTES: usize = 1024 * 1024;
 
 /// Keep fixture storage configurable independently of the checkout location.
@@ -52,6 +54,9 @@ struct RpcClient {
     home: PathBuf,
     notifications: Vec<Value>,
     binary_copy: Option<PathBuf>,
+    /// The word in the last screenshot's result, by the session the call named
+    /// (#1106).
+    shots: HashMap<String, String>,
 }
 
 impl RpcClient {
@@ -282,6 +287,7 @@ impl RpcClient {
             stderr: stderr_rx,
             pending: HashMap::new(),
             sessions: Vec::new(),
+            shots: HashMap::new(),
             home,
             notifications: Vec::new(),
             binary_copy,
@@ -461,27 +467,56 @@ fn initialize(client: &mut RpcClient) {
     client.notify("notifications/initialized", json!({}));
 }
 
-/// Takes a screenshot and waits as long as an agent needs to look at it:
-/// viewer_open opens a new viewer only then (#1063). The whole screen, since a
-/// session without a window has no other.
+/// Takes a screenshot, whose word [`call_tool`] passes to viewer_open: only then
+/// it opens a new viewer (#1063). The whole screen, since a session without a
+/// window has no other.
 fn look(client: &mut RpcClient, mut arguments: Value) {
     arguments["full"] = json!(true);
     let shot = call_tool(client, LOOK_REQUEST, "screenshot", arguments);
     assert!(shot["error"].is_null(), "{shot}");
-    thread::sleep(Duration::from_millis(1200));
+}
+
+/// The word in a screenshot's result: in its structured metadata, or for an
+/// inline picture in the metadata sent as text.
+fn shot_word(reply: &Value) -> Option<String> {
+    let result = &reply["result"];
+    let texts = result["content"].as_array().into_iter().flatten();
+    result["structuredContent"]["shot"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            texts
+                .filter_map(|content| serde_json::from_str::<Value>(content["text"].as_str()?).ok())
+                .find_map(|metadata| metadata["shot"].as_str().map(str::to_owned))
+        })
 }
 
 /// Apart from the request numbers the tests count themselves.
 const LOOK_REQUEST: u64 = 1_063_000;
 
 fn call_tool(client: &mut RpcClient, id: u64, name: &str, arguments: Value) -> Value {
+    viewer::shown(name, || call_once(client, id, name, arguments.clone()))
+}
+
+fn call_once(client: &mut RpcClient, id: u64, name: &str, mut arguments: Value) -> Value {
     let selected = arguments["session_id"].as_str().map(str::to_owned);
+    let named = selected.clone().unwrap_or_default();
+    if name == "viewer_open"
+        && let Some(shot) = client.shots.get(&named)
+    {
+        arguments["shot"] = json!(shot);
+    }
     client.send(
         id,
         "tools/call",
         json!({"name":name, "arguments":arguments}),
     );
     let response = client.response(id, Duration::from_secs(45));
+    if name == "screenshot"
+        && let Some(shot) = shot_word(&response)
+    {
+        client.shots.insert(named, shot);
+    }
     if response["error"].is_null() && !response["result"]["isError"].as_bool().unwrap_or(false) {
         if name == "session_start" {
             if let Some(session) = response["result"]["structuredContent"]["session_id"].as_str() {
@@ -2893,7 +2928,6 @@ fn viewer_opens_on_demand_and_closes_without_stopping_session() {
         !captured["result"]["isError"].as_bool().unwrap_or(false),
         "session screenshot before viewer_open failed: {captured}"
     );
-    thread::sleep(Duration::from_millis(1200));
     let opened = call_tool(&mut client, 5, "viewer_open", json!({}));
     let viewer = &opened["result"]["structuredContent"]["viewer"];
     let log_path = opened["result"]["structuredContent"]["viewer"]["log"]
@@ -9859,13 +9893,13 @@ fn viewer_displays_current_pixels_after_a_second_fresh_session() {
             thread::sleep(FRAME_POLL_INTERVAL);
         }
 
-        thread::sleep(Duration::from_millis(1200));
         let open_request = request;
         request += 1;
+        let shot = client.shots.get(&session).cloned();
         client.send(
             open_request,
             "tools/call",
-            json!({"name":"viewer_open","arguments":{"session_id":session}}),
+            json!({"name":"viewer_open","arguments":{"session_id":session,"shot":shot}}),
         );
         let expected_title = format!("kwin-viewer {session}");
         let deadline = Instant::now() + VIEWER_FRAME_TIMEOUT;
@@ -10156,7 +10190,7 @@ fn viewer_titles_identify_sessions_and_update_reasons_in_private_desktop() {
 
 #[test]
 #[ignore = "requires private KWin sessions, Konsole, PipeWire, WirePlumber, and Vulkan"]
-fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
+fn a_viewer_whose_stream_stalls_ends_with_that_reason_and_the_next_one_opens() {
     assert_eq!(std::env::var("KWIN_MCP_E2E").as_deref(), Ok("1"));
     let mut desktop = RpcClient::start();
     initialize(&mut desktop);
@@ -10246,10 +10280,11 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
     nix::sys::signal::kill(resume.0, nix::sys::signal::Signal::SIGSTOP)
         .expect("stop owned private policy manager");
     let began = Instant::now();
-    client.send(4,"tools/call",json!({"name":"viewer_open","arguments":{"session_id":session,"reason":"Verify the picture is visible"}}));
+    let shot = client.shots.get(&session).cloned();
+    client.send(4,"tools/call",json!({"name":"viewer_open","arguments":{"session_id":session,"shot":shot,"reason":"Verify the picture is visible"}}));
     let deadline = Instant::now() + Duration::from_secs(3);
     // A suspended policy manager can block registry enumeration before
-    // PipeWire creates a stream. Both stages must surface a bounded failure.
+    // PipeWire creates a stream. The viewer names either stage.
     let node = loop {
         let state = std::fs::read(path.join("viewer-pipewire.json"))
             .ok()
@@ -10317,7 +10352,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
     let result = client.response(4, Duration::from_secs(10));
     println!("viewer result: {}", result["result"]["structuredContent"]);
     assert_eq!(
-        result["result"]["structuredContent"]["viewer"]["state"], "unavailable",
+        result["result"]["structuredContent"]["viewer"]["state"], "starting",
         "{result}"
     );
     let stalled: Value = serde_json::from_slice(
@@ -10335,16 +10370,37 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
     );
     assert!(result.to_string().contains(stage), "{result}");
     assert!(began.elapsed() < Duration::from_secs(8));
-    let status: Value = serde_json::from_str(
-        &std::fs::read_to_string(path.join("viewer-status.json")).expect("status file"),
-    )
-    .expect("status JSON");
-    assert_eq!(status["state"], "failed");
+    // No picture comes, so the viewer ends itself and says why (#1112).
+    let deadline = began + Duration::from_secs(40);
+    let status = loop {
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(path.join("viewer-status.json")).expect("status file"),
+        )
+        .expect("status JSON");
+        if status["state"] != "starting" {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the viewer waits on: {status}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(status["state"], "failed", "{status}");
+    let detail = status["detail"].as_str().expect("failure detail");
     assert!(
-        status["detail"]
+        detail.contains("without a picture from the session") && detail.contains(stage),
+        "{status}"
+    );
+    thread::sleep(Duration::from_millis(500));
+    let told = call_tool(
+        &mut client,
+        11,
+        "window_list",
+        json!({"session_id":session}),
+    );
+    assert!(
+        told["result"]["content"][0]["text"]
             .as_str()
-            .expect("failure detail")
-            .contains(stage)
+            .is_some_and(|line| line.starts_with("viewer: crashed at ") && line.contains(stage)),
+        "{told}"
     );
     drop(resume);
     look(&mut client, json!({"session_id":session}));
@@ -10389,7 +10445,7 @@ fn viewer_reports_stalled_pipewire_as_failed_and_recovers() {
     );
     desktop.stop_process();
     println!(
-        "PASS: live KWin node stalled while its policy manager was suspended; bounded unavailable/failed result with its PipeWire stage; retry presents a frame"
+        "PASS: live KWin node stalled while its policy manager was suspended; viewer_open says starting with the PipeWire stage, the viewer ends itself with it, and the next one presents a frame"
     );
 }
 
@@ -11054,7 +11110,6 @@ fn viewer_reuses_and_reopens_after_presenting_a_frame() {
             thread::sleep(POLL_INTERVAL);
         }
 
-        thread::sleep(Duration::from_millis(1200));
         let opened = tool(
             &mut client,
             &mut request,
