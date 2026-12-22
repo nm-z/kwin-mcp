@@ -1021,7 +1021,8 @@ fn startup_timeout_reclaims_children_and_workdir() {
             "tools/call",
             json!({
                 "name":"session_start",
-                "arguments":{"width":800,"height":600}
+                // The delay of the hook lasts 30 s.
+                "arguments":{"width":800,"height":600,"startup_timeout_seconds":10}
             }),
         );
         let bwrap_line = client.wait_for_stderr("pasta spawned pid=", Duration::from_secs(20));
@@ -1041,7 +1042,7 @@ fn startup_timeout_reclaims_children_and_workdir() {
         );
         let error_message = start["error"]["message"].as_str().unwrap_or_default();
         assert!(
-            error_message.contains("exceeded 20s hard limit"),
+            error_message.contains("exceeded 10s hard limit"),
             "delayed startup did not hit the hard timeout: {start}"
         );
         let workdir = PathBuf::from(format!("/tmp/kwin-mcp-{server_pid}-1"));
