@@ -9,6 +9,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod viewer;
+
 const SESSION_LIFECYCLE_LOG_MAX_BYTES: usize = 1024 * 1024;
 
 /// Keep fixture storage configurable independently of the checkout location.
@@ -492,7 +494,11 @@ fn shot_word(reply: &Value) -> Option<String> {
 /// Apart from the request numbers the tests count themselves.
 const LOOK_REQUEST: u64 = 1_063_000;
 
-fn call_tool(client: &mut RpcClient, id: u64, name: &str, mut arguments: Value) -> Value {
+fn call_tool(client: &mut RpcClient, id: u64, name: &str, arguments: Value) -> Value {
+    viewer::shown(name, || call_once(client, id, name, arguments.clone()))
+}
+
+fn call_once(client: &mut RpcClient, id: u64, name: &str, mut arguments: Value) -> Value {
     let selected = arguments["session_id"].as_str().map(str::to_owned);
     let named = selected.clone().unwrap_or_default();
     if name == "viewer_open"
