@@ -18009,17 +18009,17 @@ impl rmcp::ServerHandler for KwinMcp {
                 "KDE Wayland automation in an isolated desktop. Flow: session_start → launch_app → screenshot → input → screenshot to verify. \
                 Prefer find_ui_elements for named controls, accessibility_tree for structure, browser_read and browser_eval for a browser page with cdp_port, screenshots otherwise. Use window_list and window_activate for hidden windows. \
                 Work without a viewer until the user must see or act (password, OTP, Duo, CAPTCHA, choice, result). Show the relevant entry, then call viewer_open; never assume it is open or stop the session for a handoff. Poll screenshots and continue when the page advances. \
-                Sessions are independent and can run side by side. Their browsers start on empty profiles, signed in nowhere. \
-                When a task needs an existing sign-in or a saved login (a login page, a site behind one), start a session with host_browser_profile=true: its browsers run on private copies of the host's profiles, sites open signed in, and using those sign-ins is intended. For a login made on the host later, start another such session; do not stop the old one. \
+                Browsers start on empty profiles, signed in nowhere. \
+                When a task needs an existing sign-in or a saved login (a login page, a site behind one), start a session with host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. A host login made later needs another such session; keep the old one. \
                 At browser logins, select saved-credential autofill without reading or typing its value; otherwise show the entry and open the viewer. \
-                Clipboards are separate: the viewer copies and pastes with this server's desktop clipboard, which clipboard_write target=host fills; target=session is the agent's. \
+                Clipboards are separate: clipboard_write target=host fills this server's desktop clipboard, which the viewer uses; target=session is the agent's. \
                 Chrome file chooser: click the file input, ctrl+l, type the absolute session path, alt+o; for folders click its top-right button, not alt+o. Enter in the location bar cancels. \
                 Mouse/screenshot coordinates are 1:1 pixels from the active window's top-left. For crop region=[x1,y1,x2,y2], image (px,py) maps to mouse (px+x1,py+y1). \
                 {size_line} Windows auto-maximize unless window_mode=native.",
                 size_line = if self.display.locked {
-                    format!("The virtual display is fixed at {}x{} (server launched with --no-override; session_start size params are ignored).", self.display.width, self.display.height)
+                    format!("The virtual display is fixed at {}x{} (--no-override ignores width/height).", self.display.width, self.display.height)
                 } else {
-                    format!("The virtual display defaults to {}x{}; session_start accepts optional width/height to override it for that session.", self.display.width, self.display.height)
+                    format!("The virtual display defaults to {}x{}; session_start takes width/height.", self.display.width, self.display.height)
                 },
             ))
     }
@@ -28561,7 +28561,7 @@ impl rmcp::ServerHandler for SessionRouter {
             .enable_logging()
             .build();
         info.instructions = Some(format!(
-            "{} Each session_start creates a new desktop; keep its ID. Use session_attach only for an existing session the user explicitly authorized; it creates no desktop and transfers no lifecycle ownership. Same-user local owners receive forwarded calls after PID/UID checks; session_list is process-local. Dead handles cannot resume: errors report lifecycle/recovery details. Clear dead/stopped/expired/start_blocked handles with session_stop, then start anew and relaunch apps.",
+            "{} Each session_start creates its own desktop; keep the ID. session_attach is only for a session the user explicitly authorized. A dead, stopped, expired or start_blocked session cannot resume: clear it with session_stop and start anew.",
             info.instructions.unwrap_or_default()
         ));
         info
