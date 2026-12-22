@@ -637,8 +637,8 @@ page changed in the last 30 s before the desktop was frozen; Chrome has written 
 This makes a stall less likely; it does not stop a watchdog that ends every session
 when one happens. A job that takes all the RAM within seconds still causes one while the
 desktops are in use, or have only just become idle and are still being written to swap:
-2 GB take 34 to 38 s on a disk that takes 200 MB/s. A server that was itself killed takes
-its sessions with it.
+that took 34 to 38 s for 1.3 to 1.9 GB on a virtual disk that wrote 43 MB/s in a test of
+its own. A server that was itself killed takes its sessions with it.
 
 `session_list` shows for each running desktop, under `memory`, its anonymous, file,
 shared and unreclaimable bytes and, in `parts`, the anonymous and swapped bytes of

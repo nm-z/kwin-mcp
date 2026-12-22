@@ -104,7 +104,7 @@ last request, and with one that waits until the desktop is in swap. A desktop th
 still being written when the RAM runs out is lost, so the first depends on the speed of
 the swap. A last case uses up RAM and swap and checks that one of three desktops is
 stopped for it. They refuse to run on a machine with 6 GiB of RAM or more: boot a
-virtual machine with 2432 MiB, 4 GiB of swap on a disk held to 200 MB/s, KWin, Chrome, a
+virtual machine with 2432 MiB, 4 GiB of swap on a disk of its own, KWin, Chrome, a
 compiler and passwordless sudo, and run the test binary there as the user of a systemd
 session, with `--test-threads=1`. With the server of 3a7f43a and
 `KWIN_MCP_E2E_EXPECT=ended` the first four check that the same job ended the desktop
