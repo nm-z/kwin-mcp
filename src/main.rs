@@ -14653,12 +14653,23 @@ struct ClipboardStore {
     entries: std::collections::BTreeMap<PathBuf, ClipboardEntry>,
 }
 impl ClipboardStore {
+    /// Forgets the connections that have ended. A desktop that was started again
+    /// under the same name is another one and holds nothing written before (#1127).
+    fn forget_ended(&mut self) {
+        self.entries.retain(|_, entry| !entry.clipboard.ended());
+    }
     fn entry(&mut self, socket: &Path, label: &'static str) -> anyhow::Result<&mut ClipboardEntry> {
         use std::collections::btree_map::Entry;
+        self.forget_ended();
         Ok(match self.entries.entry(socket.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let stream = std::os::unix::net::UnixStream::connect(socket)?;
+                let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|error| {
+                    anyhow::anyhow!(
+                        "cannot reach the {label} clipboard at {}: {error}",
+                        socket.display()
+                    )
+                })?;
                 let conn = wayland_client::Connection::from_socket(stream)?;
                 let clipboard = kwin_mcp::clipboard::Clipboard::spawn(
                     conn,
@@ -14747,7 +14758,8 @@ impl ClipboardStore {
         }
         Ok(())
     }
-    fn saved(&self) -> anyhow::Result<Vec<ClipboardRestore>> {
+    fn saved(&mut self) -> anyhow::Result<Vec<ClipboardRestore>> {
+        self.forget_ended();
         let mut saved = Vec::new();
         for entry in self.entries.values() {
             if let Some((generation, primary_generation, contents)) = &entry.saved {
