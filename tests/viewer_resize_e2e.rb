@@ -120,9 +120,8 @@ begin
   source_data = inner.start(800, 600)
   inner.tool('launch_app', { command: "#{PROBE.shellescape} #{(inner.home + '/events.log').shellescape}" })
   # A new viewer opens only for an agent that has looked at a screenshot (#1063).
-  inner.tool('screenshot')
-  sleep 1.2
-  opened = inner.tool('viewer_open')
+  shot = inner.tool('screenshot').fetch('structuredContent')['shot']
+  opened = inner.tool('viewer_open', { shot: shot })
   viewer_state = opened.fetch('structuredContent').fetch('viewer').fetch('state')
   raise "viewer_open: #{opened.inspect}" unless %w[ready starting].include?(viewer_state)
   File.write("#{output}/inner-state.json", JSON.pretty_generate(source_data.merge('opened' => opened)))
