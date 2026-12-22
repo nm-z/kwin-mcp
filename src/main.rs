@@ -5170,7 +5170,17 @@ impl OverlayPlan {
         let canonical_runtime = std::fs::canonicalize(host_runtime)?;
         let current_uid = procfs::process::Process::myself()?.uid()?;
         self.host_runtime = Some(canonical_runtime.clone());
-        let socket_inventory = procfs::net::unix()?;
+        // The start's own proxies come up beside this scan; their sockets in the
+        // session's workdir are no host sockets.
+        let socket_inventory: Vec<_> = procfs::net::unix()?
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .path
+                    .as_ref()
+                    .is_none_or(|path| !path.starts_with(isolated_runtime))
+            })
+            .collect();
         self.graphical_socket_paths = socket_inventory
             .iter()
             .filter(|entry| inventory.graphical(entry.inode))
@@ -5766,8 +5776,32 @@ fn prepare_overlay_plan(
     })
 }
 
-/// Blocking host scan still owned by an in-flight session_start.
-type HostWork = Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
+/// The threads on which an in-flight session_start called the host.
+type HostWork = Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+
+/// Runs a host call of a start on a blocking thread, whose handle stays in
+/// `host_work` until the call has returned.
+fn host_thread<T: Send + 'static>(
+    host_work: &HostWork,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<T> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let handle = tokio::task::spawn_blocking(move || {
+        let _ = sender.send(call());
+    });
+    if let Ok(mut running) = host_work.lock() {
+        running.retain(|work| !work.is_finished());
+        running.push(handle);
+    }
+    receiver
+}
+
+/// Whether a host call of a start has not returned.
+fn host_work_runs(host_work: &HostWork) -> bool {
+    host_work
+        .lock()
+        .is_ok_and(|running| running.iter().any(|work| !work.is_finished()))
+}
 
 /// Resolve live SQLite databases through read-only directory binds. SQLite
 /// canonicalizes the main database symlink before opening its sidecars, so WAL
@@ -6497,6 +6531,56 @@ fn mark_browser_exits_clean(
     Ok(marked)
 }
 
+/// The copies of the browsers' page storage, made on a thread of their own
+/// beside the rest of the host scan. They go to the session's disk twin, so a
+/// scan that ends early waits for them before the twin is removed.
+struct PageStorageCopy {
+    target: PathBuf,
+    root: PathBuf,
+    thread: Option<std::thread::JoinHandle<anyhow::Result<kwin_mcp::page_storage::Prepared>>>,
+}
+
+impl PageStorageCopy {
+    fn start(target: &Path, disk: &Path) -> Self {
+        let (target, root) = (target.to_path_buf(), disk.join(PAGE_STORAGE_DIR));
+        let thread = std::thread::Builder::new()
+            .name("page storage".to_owned())
+            .spawn({
+                let (target, root) = (target.clone(), root.clone());
+                move || Self::copy(&target, &root)
+            })
+            .ok();
+        Self {
+            target,
+            root,
+            thread,
+        }
+    }
+
+    fn copy(target: &Path, root: &Path) -> anyhow::Result<kwin_mcp::page_storage::Prepared> {
+        kwin_mcp::page_storage::prepare(target, BROWSER_CONFIG_DIRS, root)
+    }
+
+    /// The finished copies. A thread that could not be started leaves the work
+    /// to this call.
+    fn finish(mut self) -> anyhow::Result<kwin_mcp::page_storage::Prepared> {
+        match self.thread.take() {
+            Some(thread) => thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("the thread that copies it panicked"))?,
+            None => Self::copy(&self.target, &self.root),
+        }
+    }
+}
+
+impl Drop for PageStorageCopy {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Gives the session's browsers private copies of each profile's Local Storage
 /// and IndexedDB, each mounted as the lower layer of an overlay of its own,
 /// with what earlier sessions saved applied (`kwin_mcp::page_storage`, #955).
@@ -6506,15 +6590,14 @@ fn mark_browser_exits_clean(
 fn prepare_page_storage(
     plan: &mut OverlayPlan,
     target: &Path,
-    disk: &Path,
+    copy: PageStorageCopy,
     errors: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let state = kwin_mcp::page_storage::state_root()?;
     if state.starts_with(target) {
         plan.empty_dirs.push(state);
     }
-    let root = disk.join(PAGE_STORAGE_DIR);
-    let prepared = match kwin_mcp::page_storage::prepare(target, BROWSER_CONFIG_DIRS, &root) {
+    let prepared = match copy.finish() {
         Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("session_start: browser page storage keeps no continuity: {error:#}");
@@ -6753,6 +6836,7 @@ fn prepare_host_view(
     let scripts = disk.join(kwin_script::SCRIPT_DIRECTORY);
     std::fs::create_dir(&scripts)
         .map_err(|e| anyhow::anyhow!("create KWin script storage {}: {e}", scripts.display()))?;
+    let page_storage = host_browser_profile.then(|| PageStorageCopy::start(target, &disk));
     service.host_step("reading host processes (/proc/<pid>)")?;
     let inventory = host_process_inventory(target, service)?;
     service.host_step(format!(
@@ -6819,8 +6903,10 @@ fn prepare_host_view(
             &disk.join("cookie-baselines"),
             service,
         )?;
-        service.host_step("copying browser page storage")?;
-        prepare_page_storage(&mut overlay_plan, target, &disk, &mut cookie_errors)?;
+        if let Some(copy) = page_storage {
+            service.host_step("copying browser page storage")?;
+            prepare_page_storage(&mut overlay_plan, target, copy, &mut cookie_errors)?;
+        }
         service.host_step("giving browser profiles their own service worker stores")?;
         let stores = prepare_service_worker_stores(&mut overlay_plan, target, &disk)?;
         eprintln!(
@@ -8276,46 +8362,110 @@ struct StartStage {
     coarse_since: std::time::Instant,
     /// Coarse stages already left in this start, with how long each lasted.
     finished: Vec<(String, std::time::Duration)>,
+    /// The checkpoints of the host scan, which runs beside this start's steps.
+    scan: Option<Arc<std::sync::Mutex<StartStage>>>,
+    /// Whether the start does nothing but wait for that scan.
+    waits_for_scan: bool,
+    /// Whether what these checkpoints belong to has ended.
+    ended: bool,
 }
 
 /// Most stages a start's time record keeps; the starts seen have under 20.
 const START_STAGE_TIMES_MAX: usize = 32;
+/// A stage that lasted less says nothing about where a start's time went.
+const START_STAGE_WORTH_NAMING: Duration = Duration::from_millis(1);
 
-/// How long each startup checkpoint lasted, as `stage: 1.2s` pairs. The last
-/// entry is the checkpoint still running, so a stalled start names where the
-/// time went and not only where it stopped.
-fn format_stage_times(
-    finished: &[(String, std::time::Duration)],
-    current: &str,
-    running: std::time::Duration,
-) -> String {
-    finished
+impl StartStage {
+    fn new(stage: &str) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            label: stage.to_owned(),
+            since: now,
+            coarse: stage.to_owned(),
+            coarse_since: now,
+            finished: Vec::new(),
+            scan: None,
+            waits_for_scan: false,
+            ended: false,
+        }
+    }
+
+    /// Leaves the running coarse stage for `stage`.
+    fn enter(&mut self, stage: String) {
+        let now = std::time::Instant::now();
+        let left = std::mem::replace(&mut self.coarse, stage);
+        let took = now.saturating_duration_since(self.coarse_since);
+        self.coarse_since = now;
+        if took >= START_STAGE_WORTH_NAMING && self.finished.len() < START_STAGE_TIMES_MAX {
+            self.finished.push((left, took));
+        }
+        self.waits_for_scan = false;
+    }
+
+    /// The host scan, while it is what holds the start up: the start waits for
+    /// it, or it has been in one call for longer than the start in its own step.
+    fn holding_scan(&self) -> Option<Self> {
+        let scan = self.scan.as_ref()?.lock().ok()?.clone();
+        (!scan.ended && (self.waits_for_scan || scan.since <= self.since)).then_some(scan)
+    }
+
+    /// Each coarse stage with how long it lasted. The last one still runs,
+    /// unless these checkpoints have ended.
+    fn times(&self) -> Vec<(String, Duration)> {
+        let running = (!self.ended).then(|| (self.coarse.clone(), self.coarse_since.elapsed()));
+        self.finished.iter().cloned().chain(running).collect()
+    }
+
+    /// The same for the start and the scan beside it, which is marked: their
+    /// times overlap. What holds the start up comes last, so a stalled start
+    /// names where the time went and not only where it stopped.
+    fn all_times(&self) -> Vec<(String, Duration, bool)> {
+        let mark = |times: Vec<(String, Duration)>, beside: bool| {
+            times
+                .into_iter()
+                .map(move |(stage, took)| (stage, took, beside))
+        };
+        let own = mark(self.times(), false);
+        let scan = self
+            .scan
+            .as_ref()
+            .and_then(|scan| scan.lock().ok().map(|scan| scan.times()))
+            .unwrap_or_default();
+        let scan = mark(scan, true);
+        if self.holding_scan().is_some() {
+            own.chain(scan).collect()
+        } else {
+            scan.chain(own).collect()
+        }
+    }
+}
+
+/// How long each startup checkpoint lasted, as `stage: 1.2s` pairs.
+fn format_stage_times(times: &[(String, Duration, bool)]) -> String {
+    times
         .iter()
-        .map(|(label, took)| (label.as_str(), *took))
-        .chain(std::iter::once((current, running)))
-        .map(|(label, took)| format!("{label} {:.1}s", took.as_secs_f64()))
+        .map(|(stage, took, beside)| {
+            let beside = if *beside { " beside the others" } else { "" };
+            format!("{stage} {:.1}s{beside}", took.as_secs_f64())
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn stage_times_json(
-    finished: &[(String, std::time::Duration)],
-    current: &str,
-    running: std::time::Duration,
-) -> serde_json::Value {
-    serde_json::Value::Array(
-        finished
-            .iter()
-            .map(|(label, took)| (label.as_str(), *took))
-            .chain(std::iter::once((current, running)))
-            .map(|(label, took)| {
-                serde_json::json!({
-                    "stage": label,
-                    "milliseconds": u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-                })
-            })
-            .collect(),
-    )
+fn stage_times_json(times: &[(String, Duration, bool)]) -> serde_json::Value {
+    times
+        .iter()
+        .map(|(stage, took, beside)| {
+            let mut entry = serde_json::json!({
+                "stage": stage,
+                "milliseconds": u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            });
+            if *beside {
+                entry["beside_the_others"] = true.into();
+            }
+            entry
+        })
+        .collect()
 }
 
 impl KwinMcp {
@@ -8647,13 +8797,9 @@ impl KwinMcp {
             screen: Arc::default(),
             workdir: Arc::new(WorkdirOwnership::default()),
             start_gate: Arc::new(tokio::sync::Mutex::new(())),
-            start_stage: Arc::new(std::sync::Mutex::new(StartStage {
-                label: "waiting for the lifecycle gate".to_owned(),
-                since: std::time::Instant::now(),
-                coarse: "waiting for the lifecycle gate".to_owned(),
-                coarse_since: std::time::Instant::now(),
-                finished: Vec::new(),
-            })),
+            start_stage: Arc::new(std::sync::Mutex::new(StartStage::new(
+                "waiting for the lifecycle gate",
+            ))),
             startup_sandbox_pid: Arc::new(std::sync::Mutex::new(None)),
             startup_snapshot: Arc::new(std::sync::Mutex::new(None)),
             startup_deadline: Arc::new(std::sync::Mutex::new(None)),
@@ -8696,15 +8842,36 @@ impl KwinMcp {
         let stage = stage.into();
         eprintln!("session_start: stage: {stage}");
         if let Ok(mut current) = self.start_stage.lock() {
-            let now = std::time::Instant::now();
-            let left = std::mem::replace(&mut current.coarse, stage.clone());
-            let took = now.saturating_duration_since(current.coarse_since);
-            current.coarse_since = now;
-            if current.finished.len() < START_STAGE_TIMES_MAX {
-                current.finished.push((left, took));
-            }
+            current.enter(stage.clone());
         }
         self.record_start_stage(stage);
+    }
+    /// This server for the thread of the host scan, whose checkpoints are kept
+    /// apart from those of the steps it runs beside.
+    fn scan_beside(&self, stage: &str) -> Self {
+        eprintln!("session_start: stage: {stage}");
+        let scan = Arc::new(std::sync::Mutex::new(StartStage::new(stage)));
+        if let Ok(mut current) = self.start_stage.lock() {
+            current.scan = Some(scan.clone());
+        }
+        let mut service = self.clone();
+        service.start_stage = scan;
+        service
+    }
+    /// Marks the start as waiting for the scan beside it, so that a start that
+    /// runs out of time names the call the scan is in.
+    fn wait_for_scan_beside(&self) {
+        self.set_start_stage("waiting for the host scan");
+        if let Ok(mut current) = self.start_stage.lock() {
+            current.waits_for_scan = true;
+        }
+    }
+    /// Ends the checkpoints of the scan beside a start.
+    fn end_start_stages(&self) {
+        if let Ok(mut current) = self.start_stage.lock() {
+            current.enter(String::new());
+            current.ended = true;
+        }
     }
     /// Records a checkpoint without logging it, for per-process and per-socket
     /// steps that would otherwise flood the log.
@@ -8719,22 +8886,23 @@ impl KwinMcp {
         if let Ok(mut current) = self.start_stage.lock() {
             current.finished.clear();
             current.coarse_since = std::time::Instant::now();
+            current.scan = None;
         }
     }
     /// Time spent in each checkpoint of this start so far, the running one last.
     fn start_stage_times(&self) -> Option<(String, serde_json::Value)> {
-        let current = self.start_stage.lock().ok()?;
-        let running = current.coarse_since.elapsed();
-        Some((
-            format_stage_times(&current.finished, &current.coarse, running),
-            stage_times_json(&current.finished, &current.coarse, running),
-        ))
+        let times = self.start_stage.lock().ok()?.all_times();
+        Some((format_stage_times(&times), stage_times_json(&times)))
     }
     /// host call blocks, nothing moves the checkpoint, so this names the call.
     fn start_stage_report(&self) -> (String, std::time::Duration) {
         self.start_stage
             .lock()
-            .map(|stage| (stage.label.clone(), stage.since.elapsed()))
+            .map(|current| {
+                let scan = current.holding_scan();
+                let stage = scan.as_ref().unwrap_or(&current);
+                (stage.label.clone(), stage.since.elapsed())
+            })
             .unwrap_or_else(|_| ("unknown".to_owned(), std::time::Duration::ZERO))
     }
     /// Checkpoints a host step and refuses to run it once the startup budget is
@@ -8767,18 +8935,7 @@ impl KwinMcp {
         call: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, tokio::sync::oneshot::error::RecvError> {
         self.set_start_stage(stage);
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let handle = tokio::task::spawn_blocking(move || {
-            let _ = sender.send(call());
-        });
-        if let Ok(mut slot) = host_work.lock() {
-            *slot = Some(handle);
-        }
-        let result = receiver.await;
-        if let Ok(mut slot) = host_work.lock() {
-            slot.take();
-        }
-        result
+        host_thread(host_work, call).await
     }
     /// One file of the browser-profile step: it names the call for a stall and
     /// honors the start budget, but it is not a stage of its own, so a profile
@@ -18427,7 +18584,7 @@ impl KwinMcp {
             .lock()
             .map_err(|_| McpError::internal_error("startup deadline lock poisoned", None))? =
             Some(deadline.into_std());
-        let host_work: HostWork = Arc::new(std::sync::Mutex::new(None));
+        let host_work: HostWork = Arc::default();
         if let Ok(mut slot) = self.startup_sandbox_pid.lock() {
             *slot = None;
         }
@@ -18457,10 +18614,26 @@ impl KwinMcp {
                 }
             })
         };
-        let outcome = tokio::time::timeout_at(
-            deadline,
-            self.session_start_inner(peer, params, host_work.clone()),
-        )
+        let outcome = tokio::time::timeout_at(deadline, async {
+            let outcome = self
+                .session_start_inner(peer, params, host_work.clone())
+                .await;
+            // The scan beside a step that failed may still write into the
+            // workdir, which the cleanup of this start removes.
+            if let Err(error) = &outcome
+                && host_work_runs(&host_work)
+            {
+                eprintln!(
+                    "session_start: waiting for the host scan after: {}",
+                    error.message
+                );
+                self.wait_for_scan_beside();
+                while host_work_runs(&host_work) {
+                    tokio::time::sleep(DBUS_PROXY_POLL).await;
+                }
+            }
+            outcome
+        })
         .await;
         snapshots.abort();
         let outcome = match outcome {
@@ -18471,19 +18644,20 @@ impl KwinMcp {
                     "session_start: exceeded {}s hard limit while {stage}",
                     startup_timeout.as_secs()
                 );
-                let blocked = host_work
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take())
-                    .filter(|handle| !handle.is_finished());
-                if let Some(handle) = blocked {
+                if host_work_runs(&host_work) {
+                    let blocked = host_work
+                        .lock()
+                        .map(|mut running| std::mem::take(&mut *running))
+                        .unwrap_or_default();
                     // A host call is still blocked in the kernel and may yet
                     // write into the workdir. Keep the gate and the workdir
                     // until it returns, then run the usual failed-start cleanup.
                     self.set_pending_cleanup(Some(self.path.clone()));
                     let this = self.clone();
                     tokio::spawn(async move {
-                        let _ = handle.await;
+                        for handle in blocked {
+                            let _ = handle.await;
+                        }
                         let error = this
                             .autoclean_unpublished_workdir(McpError::internal_error(
                                 "deferred startup cleanup",
@@ -18717,86 +18891,29 @@ impl KwinMcp {
                 .ok_or_else(|| McpError::invalid_params("disk_min_free_mib is too large", None))?,
         };
         // Mount, socket, and /proc scans can block in the kernel on a hung
-        // FUSE or network mount, or on a process stuck in D state.
+        // FUSE or network mount, or on a process stuck in D state. The devices,
+        // the buses and the wallet need nothing of them, so the scan runs beside
+        // those steps, and its result is taken after them (#1135).
         let view_target = overlay_target.clone();
         let view_xdg = host_xdg_dir.clone();
         let view_runtime = host_runtime.clone();
-        let view_service = self.clone();
-        let host_view = self
-            .host_blocking(
-                &host_work,
-                "scanning host mounts, sockets, and processes",
-                move || {
-                    prepare_host_view(
-                        &view_target,
-                        &view_xdg,
-                        &view_runtime,
-                        &writable_paths,
-                        &host_write_paths,
-                        &view_service,
-                        HostViewOptions {
-                            disk_min_free,
-                            host_browser_profile,
-                        },
-                    )
+        let view_service = self.scan_beside("scanning host mounts, sockets, and processes");
+        let host_view = host_thread(&host_work, move || {
+            let view = prepare_host_view(
+                &view_target,
+                &view_xdg,
+                &view_runtime,
+                &writable_paths,
+                &host_write_paths,
+                &view_service,
+                HostViewOptions {
+                    disk_min_free,
+                    host_browser_profile,
                 },
-            )
-            .await
-            .map_err(|error| ver_err(format!("host scan thread: {error}")))?
-            .map_err(|error| ver_err(format!("{error:#}")))?;
-        self.set_start_stage("writing the session's desktop settings");
-        let HostView {
-            mut overlay_plan,
-            kdeglobals: mut kdeglobals_content,
-            cookie_roots,
-            cookie_errors,
-            chrome_profiles,
-        } = host_view;
-        let ui_regular = qt_font_spec(UI_FONT_FAMILY, UI_FONT_SIZE, FONT_WEIGHT_REGULAR, false);
-        let ui_small = qt_font_spec(
-            UI_FONT_FAMILY,
-            UI_FONT_SIZE_SMALL,
-            FONT_WEIGHT_REGULAR,
-            false,
-        );
-        let ui_bold = qt_font_spec(UI_FONT_FAMILY, UI_FONT_SIZE, FONT_WEIGHT_BOLD, true);
-        let fixed = qt_font_spec(
-            FIXED_FONT_FAMILY,
-            FIXED_FONT_SIZE,
-            FONT_WEIGHT_REGULAR,
-            false,
-        );
-        let replacements: [(&str, String); 10] = [
-            ("ScaleFactor=", format!("ScaleFactor={KDE_SCALE_FACTOR}")),
-            ("ScreenScaleFactors=", "ScreenScaleFactors=".to_owned()),
-            ("XftHintStyle=", format!("XftHintStyle={KDE_HINT_STYLE}")),
-            ("XftSubPixel=", format!("XftSubPixel={KDE_SUB_PIXEL}")),
-            ("font=", format!("font={ui_regular}")),
-            ("menuFont=", format!("menuFont={ui_regular}")),
-            (
-                "smallestReadableFont=",
-                format!("smallestReadableFont={ui_small}"),
-            ),
-            ("toolBarFont=", format!("toolBarFont={ui_regular}")),
-            ("activeFont=", format!("activeFont={ui_bold}")),
-            ("fixed=", format!("fixed={fixed}")),
-        ];
-        for (prefix, replacement) in &replacements {
-            kdeglobals_content = kdeglobals_content
-                .lines()
-                .map(|line| {
-                    if line.starts_with(prefix) {
-                        replacement.clone()
-                    } else {
-                        line.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-        let kdeglobals_path = host_xdg_dir.join("kdeglobals");
-        std::fs::write(&kdeglobals_path, &kdeglobals_content)
-            .map_err(|e| ver_err(format!("write kdeglobals: {e}")))?;
+            );
+            view_service.end_start_stages();
+            view
+        });
         // Write fontconfig system overrides to bind-mount over files that force hinting/subpixel
         let fc_hinting_path = host_xdg_dir.join("10-hinting-none.conf");
         std::fs::write(&fc_hinting_path, format!(
@@ -19068,6 +19185,64 @@ impl KwinMcp {
         let service_bus_address = format!("unix:path={}", service_proxy_socket.display());
         let proxy_sock_str = system_proxy_socket.display().to_string();
 
+        self.wait_for_scan_beside();
+        let host_view = host_view
+            .await
+            .map_err(|error| ver_err(format!("host scan thread: {error}")))?
+            .map_err(|error| ver_err(format!("{error:#}")))?;
+        self.set_start_stage("writing the session's desktop settings");
+        let HostView {
+            mut overlay_plan,
+            kdeglobals: mut kdeglobals_content,
+            cookie_roots,
+            cookie_errors,
+            chrome_profiles,
+        } = host_view;
+        let ui_regular = qt_font_spec(UI_FONT_FAMILY, UI_FONT_SIZE, FONT_WEIGHT_REGULAR, false);
+        let ui_small = qt_font_spec(
+            UI_FONT_FAMILY,
+            UI_FONT_SIZE_SMALL,
+            FONT_WEIGHT_REGULAR,
+            false,
+        );
+        let ui_bold = qt_font_spec(UI_FONT_FAMILY, UI_FONT_SIZE, FONT_WEIGHT_BOLD, true);
+        let fixed = qt_font_spec(
+            FIXED_FONT_FAMILY,
+            FIXED_FONT_SIZE,
+            FONT_WEIGHT_REGULAR,
+            false,
+        );
+        let replacements: [(&str, String); 10] = [
+            ("ScaleFactor=", format!("ScaleFactor={KDE_SCALE_FACTOR}")),
+            ("ScreenScaleFactors=", "ScreenScaleFactors=".to_owned()),
+            ("XftHintStyle=", format!("XftHintStyle={KDE_HINT_STYLE}")),
+            ("XftSubPixel=", format!("XftSubPixel={KDE_SUB_PIXEL}")),
+            ("font=", format!("font={ui_regular}")),
+            ("menuFont=", format!("menuFont={ui_regular}")),
+            (
+                "smallestReadableFont=",
+                format!("smallestReadableFont={ui_small}"),
+            ),
+            ("toolBarFont=", format!("toolBarFont={ui_regular}")),
+            ("activeFont=", format!("activeFont={ui_bold}")),
+            ("fixed=", format!("fixed={fixed}")),
+        ];
+        for (prefix, replacement) in &replacements {
+            kdeglobals_content = kdeglobals_content
+                .lines()
+                .map(|line| {
+                    if line.starts_with(prefix) {
+                        replacement.clone()
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        let kdeglobals_path = host_xdg_dir.join("kdeglobals");
+        std::fs::write(&kdeglobals_path, &kdeglobals_content)
+            .map_err(|e| ver_err(format!("write kdeglobals: {e}")))?;
         self.set_start_stage("preparing the sandbox command");
         let cdp_forward_port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr().map(|address| address.port()))
@@ -33807,6 +33982,93 @@ mod startup_report_tests {
             "{} bytes of stage json",
             json.to_string().len()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_start_names_the_scan_beside_it_while_that_holds_it_up() -> Result<(), String> {
+        let pause = || std::thread::sleep(Duration::from_millis(5));
+        let service = server();
+        service.begin_start_stage_log();
+        service.set_start_stage("preparing the session workdir");
+        let scan = service.scan_beside("scanning the host");
+        let step = |stage: &str| scan.host_step(stage).map_err(|error| error.to_string());
+        let named = || service.start_stage_report().0;
+        let last = || -> Result<serde_json::Value, String> {
+            let (_, json) = service.start_stage_times().ok_or("no stage times")?;
+            json.as_array()
+                .and_then(|stages| stages.last().cloned())
+                .ok_or_else(|| format!("no last stage in {json}"))
+        };
+        step("reading the host mount table")?;
+        pause();
+        service.set_start_stage("starting host D-Bus proxies");
+        assert_eq!(
+            named(),
+            "reading the host mount table",
+            "the scan has been in its call for longer"
+        );
+        pause();
+        step("reading host processes")?;
+        assert_eq!(named(), "starting host D-Bus proxies");
+        assert_eq!(last()?["stage"], "starting host D-Bus proxies");
+        pause();
+        service.wait_for_scan_beside();
+        pause();
+        step("preparing HOME overlays")?;
+        assert_eq!(
+            named(),
+            "preparing HOME overlays",
+            "the start waits for the scan"
+        );
+        assert_eq!(last()?["stage"], "preparing HOME overlays");
+        assert_eq!(last()?["beside_the_others"], true);
+        pause();
+        scan.end_start_stages();
+        assert_eq!(named(), "waiting for the host scan");
+        service.set_start_stage("preparing the sandbox command");
+        assert_eq!(named(), "preparing the sandbox command");
+        assert_eq!(last()?["stage"], "preparing the sandbox command");
+        assert!(last()?["beside_the_others"].is_null());
+        let (text, _) = service.start_stage_times().ok_or("no stage times")?;
+        for (stage, beside) in [
+            ("reading host processes", true),
+            ("preparing HOME overlays", true),
+            ("starting host D-Bus proxies", false),
+        ] {
+            let entry = text
+                .split(", ")
+                .find(|entry| entry.starts_with(stage))
+                .ok_or_else(|| format!("{stage} is not in {text}"))?;
+            assert_eq!(entry.ends_with(" beside the others"), beside, "{entry}");
+        }
+        // A new start knows nothing of the last one's scan.
+        service.begin_start_stage_log();
+        let (text, _) = service.start_stage_times().ok_or("no stage times")?;
+        assert!(!text.contains("beside"), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_host_call_stays_known_until_it_returned() -> Result<(), String> {
+        let work = super::HostWork::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocked = super::host_thread(&work, move || held.recv().is_ok());
+        let quick = super::host_thread(&work, || 7);
+        assert_eq!(quick.await.ok(), Some(7));
+        assert!(
+            super::host_work_runs(&work),
+            "the first call has not returned"
+        );
+        release.send(()).map_err(|error| error.to_string())?;
+        assert_eq!(blocked.await.ok(), Some(true));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while super::host_work_runs(&work) {
+            if Instant::now() >= deadline {
+                return Err("a call that returned counts as running".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         Ok(())
     }
 
