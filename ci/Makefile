@@ -87,8 +87,10 @@ ran/session_lifecycle_e2e+screenshot_at_full_workdir_keeps_desktop_inspection_av
 # What a case gets, and what those of one file need instead.
 LIMIT = 360
 RAM = 6G
-GRAPHICS :=
-MODULES := uinput,fuse,vgem
+# Two cards without 3D: some cases let KWin hang on one or on all of them, for which a card
+# needs sync objects. vgem has none.
+GRAPHICS := -device virtio-gpu-pci -device virtio-gpu-pci
+MODULES := uinput,fuse
 ran/unit/kwin_mcp: LIMIT = 1200
 $(filter ran/memory_pressure_e2e+%,$(mine)): LIMIT = 600
 $(filter ran/memory_pressure_e2e+%,$(mine)): RAM = 2432M
