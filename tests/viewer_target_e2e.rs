@@ -2,7 +2,7 @@
 
 //! The viewer and the session it shows (#911: #894, #895, #897), and the
 //! calls after which it opens (#1063), and what the agent hears when it ends
-//! (#1081).
+//! (#1081) or needs long to start (#1112).
 //!
 //! `viewer_close` for a session whose owning server is gone needs no desktop.
 //! The other cases start real isolated desktops and are ignored by default:
@@ -20,6 +20,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod viewer;
 
 struct Fixture(PathBuf);
 
@@ -162,6 +164,11 @@ impl Server {
     }
 
     fn tool(&mut self, name: &str, arguments: Value) -> Value {
+        viewer::shown(name, || self.tool_once(name, arguments.clone()))
+    }
+
+    /// One call, after which a viewer may still be starting.
+    fn tool_once(&mut self, name: &str, arguments: Value) -> Value {
         self.request("tools/call", json!({"name":name, "arguments":arguments}))
     }
 
@@ -266,8 +273,12 @@ fn on_end(reply: &Value) -> Child {
 }
 
 /// The line the command printed, which it must do soon after the end.
-fn heard(mut waiting: Child) -> String {
-    let deadline = Instant::now() + Duration::from_secs(8);
+fn heard(waiting: Child) -> String {
+    heard_within(waiting, Duration::from_secs(8))
+}
+
+fn heard_within(mut waiting: Child, time: Duration) -> String {
+    let deadline = Instant::now() + time;
     while matches!(waiting.try_wait(), Ok(None)) {
         assert!(
             Instant::now() < deadline,
@@ -298,6 +309,60 @@ fn close_window(desk: &mut Server, session: &str) {
     desk.tool("window_activate", json!({"window_id":window}));
     let pressed = desk.tool("keyboard_key", json!({"key":"alt+F4"}));
     assert!(pressed["error"].is_null(), "{pressed}");
+}
+
+/// A process that gets no CPU time until this is dropped.
+struct Held(nix::unistd::Pid);
+
+impl Held {
+    fn new(pid: nix::unistd::Pid) -> Self {
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).expect("hold a process");
+        Self(pid)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+    }
+}
+
+/// Holds the viewer `server` starts for `workdir` as soon as it runs.
+fn hold_next_viewer(server: &Server, workdir: &Path) -> std::thread::JoinHandle<Held> {
+    let tasks = format!("/proc/{}/task", server.child.id());
+    let workdir = workdir.to_str().expect("workdir").to_owned();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            for task in std::fs::read_dir(&tasks).expect("server threads").flatten() {
+                let children =
+                    std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+                for child in children.split_whitespace() {
+                    let command =
+                        std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
+                    let command = String::from_utf8_lossy(&command);
+                    let mut words = command.split('\0');
+                    if words
+                        .next()
+                        .is_some_and(|name| name.ends_with("kwin-viewer"))
+                        && words.next() == Some(workdir.as_str())
+                    {
+                        let pid = child.parse().expect("child pid");
+                        return Held::new(nix::unistd::Pid::from_raw(pid));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("no viewer was started");
+    })
+}
+
+/// Checks a viewer_open whose viewer has no picture yet.
+fn starting(reply: &Value) {
+    let content = &reply["result"]["structuredContent"];
+    assert_eq!(content["status"], "starting", "{reply}");
+    assert_eq!(content["viewer"]["state"], "starting", "{reply}");
 }
 
 fn viewer_pid(reply: &Value) -> nix::unistd::Pid {
@@ -798,6 +863,133 @@ fn every_end_of_a_viewer_has_its_own_word() {
         line.starts_with("viewer: ended with its session at "),
         "{line}"
     );
+}
+
+// #1112: a viewer without CPU time is not a broken one. viewer_open says that
+// it starts, the agent goes on, and the same viewer shows the session once it
+// gets its time, also after more seconds than one step of its start may take.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn a_viewer_that_starts_slowly_is_left_to_start() {
+    require_e2e();
+    let fixture = Fixture::new("slow");
+    let (mut desk, mut server, session, workdir) = dialog_session(&fixture.home());
+    let on = |mut arguments: Value| {
+        arguments["session_id"] = json!(session);
+        arguments
+    };
+    server.look(&session);
+    let holding = hold_next_viewer(&server, &workdir);
+    let shown = server.tool_once("viewer_open", on(json!({})));
+    let held = holding.join().expect("the viewer's process");
+    starting(&shown);
+    let viewer = viewer_pid(&shown);
+    assert_eq!(viewer, held.0, "{shown}");
+    let waiting = on_end(&shown);
+
+    // Nobody types into a window that is not there, so the agent may.
+    let moved = server.tool("mouse_move", on(json!({"x":10, "y":10})));
+    assert!(moved["error"].is_null(), "{moved}");
+    let early = server.tool("window_list", on(json!({})));
+    assert!(
+        first_text(&early).starts_with("viewer: starting since "),
+        "{early}"
+    );
+    assert_eq!(
+        early["result"]["structuredContent"]["_viewer"]["state"], "starting",
+        "{early}"
+    );
+
+    // Held again once its limit counts, for longer than that limit.
+    drop(held);
+    let log = workdir.join("viewer.log");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&log).is_ok_and(|log| log.contains("waiting for")) {
+        assert!(Instant::now() < deadline, "the viewer did not go on");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let held = Held::new(viewer);
+    std::thread::sleep(Duration::from_secs(22));
+    drop(held);
+    let mut again = Value::Null;
+    for _ in 0..5 {
+        again = server.tool_once("viewer_open", on(json!({})));
+        if again["result"]["structuredContent"]["status"] != "starting" {
+            break;
+        }
+    }
+    let content = &again["result"]["structuredContent"];
+    assert_eq!(content["status"], "already_open", "{again}");
+    assert_eq!(content["viewer"]["state"], "ready", "{again}");
+    assert_eq!(viewer_pid(&again), viewer, "another viewer took its place");
+
+    std::thread::sleep(Duration::from_millis(500));
+    let open = server.tool("window_list", on(json!({})));
+    assert!(
+        first_text(&open).starts_with("viewer: open since "),
+        "{open}"
+    );
+    let told = server
+        .notices
+        .iter()
+        .filter(|notice| notice["params"]["data"]["viewer"]["state"] == "open")
+        .count();
+    assert_eq!(told, 1, "the first picture: {:?}", server.notices);
+
+    close_window(&mut desk, &session);
+    let line = heard(waiting);
+    assert!(line.starts_with("viewer: closed by the user at "), "{line}");
+}
+
+// #1112: a viewer that cannot show a picture ends itself, and the agent hears
+// which step of its start never came. Here the desktop does not answer.
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, input devices and a viewer GPU"]
+fn a_viewer_whose_desktop_does_not_answer_ends_with_that_reason() {
+    require_e2e();
+    let fixture = Fixture::new("silent");
+    let (mut desk, mut server, session, workdir) = dialog_session(&fixture.home());
+    let listed = desk.tool("session_list", json!({}));
+    let desk_id = listed["result"]["structuredContent"]["sessions"][0]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no desk: {listed}"))
+        .to_owned();
+    let (_, scope) = session_scope(&mut desk, &desk_id);
+    let compositor = std::fs::read_to_string(scope.join("cgroup.procs"))
+        .expect("the desk's processes")
+        .lines()
+        .find(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|name| name.trim() == "kwin_wayland")
+        })
+        .and_then(|pid| pid.parse().ok())
+        .expect("the desk's compositor");
+    server.look(&session);
+    let held = Held::new(nix::unistd::Pid::from_raw(compositor));
+    let began = Instant::now();
+    let shown = server.tool_once("viewer_open", json!({"session_id":session}));
+    starting(&shown);
+    assert!(
+        shown["result"]["structuredContent"]["viewer"]["phase"]
+            .as_str()
+            .is_some_and(|phase| phase.contains("an answer from the desktop")),
+        "{shown}"
+    );
+    let line = heard_within(on_end(&shown), Duration::from_secs(40));
+    let took = began.elapsed();
+    drop(held);
+    assert!(line.starts_with("viewer: crashed at "), "{line}");
+    assert!(
+        line.contains("no first picture: 20 seconds passed without an answer from the desktop"),
+        "{line}"
+    );
+    assert!(took >= Duration::from_secs(20), "ended after {took:?}");
+    let log = std::fs::read_to_string(workdir.join("viewer.log")).expect("viewer log");
+    assert!(log.contains("no first picture"), "{log}");
+
+    // Nothing of it is in the way of the next one.
+    server.look(&session);
+    opened(&server.tool("viewer_open", json!({"session_id":session})));
 }
 
 // #1063: the server that owns the session answers for the calls of others,
