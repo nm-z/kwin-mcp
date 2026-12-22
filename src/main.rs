@@ -14280,6 +14280,21 @@ impl ClipboardStore {
         ));
         Ok(length)
     }
+    /// Whether the session's CLIPBOARD selection is still the one written here.
+    fn serves(&mut self, socket: &Path) -> anyhow::Result<bool> {
+        let entry = self.entry(socket, "session")?;
+        let current = entry.clipboard.generation()?;
+        Ok(entry
+            .saved
+            .as_ref()
+            .is_some_and(|(written, _, _)| *written == current))
+    }
+    /// Whether an application asked since then for a selection written here.
+    fn read_since(&self, socket: &Path, since: std::time::Instant) -> bool {
+        self.entries
+            .get(socket)
+            .is_some_and(|entry| entry.clipboard.read_since(since))
+    }
     /// Make `text` the session's CLIPBOARD selection for one paste by a tool, and
     /// return what the agent had there so `take_back` can restore it.
     fn lend(&mut self, socket: &Path, text: &str) -> anyhow::Result<ClipboardLoan> {
@@ -23926,12 +23941,15 @@ impl KwinMcp {
         stage("field read before");
         let mut shortcut_submitted = false;
         let mut submission_complete = false;
+        let mut pressed = std::time::Instant::now();
         let sent: anyhow::Result<()> = async {
             let mut sent = SentInput::new(&sess.eis);
             for modifier in &mods {
                 sent.key(*modifier, true, None)?;
             }
             tokio::time::sleep(pace.hold()?).await;
+            // A program that reads every new clipboard has done so by now.
+            pressed = std::time::Instant::now();
             sent.key(main, true, None)?;
             shortcut_submitted = true;
             tokio::time::sleep(pace.key_hold()?).await;
@@ -23962,19 +23980,25 @@ impl KwinMcp {
             ));
         }
         stage("shortcut");
-        let mut delivery = finish_prepared_paste(preparation).await;
+        let mut delivery = finish_prepared_paste(preparation, || {
+            self.clipboards
+                .lock()
+                .is_ok_and(|store| store.read_since(&sess.host_xdg_dir.join("wayland-0"), pressed))
+        })
+        .await;
         stage("confirmation");
-        let dialog = match &active {
-            Some(target) if verify && delivery.status != "verified" => {
+        let dialog = match (&active, paste_dialog_wait(&delivery)) {
+            (Some(target), Some(wait)) if verify => {
                 paste_dialog(
                     &sess.kwin_conn,
                     &sess.kwin_unique_name,
                     &sess.host_xdg_dir,
                     &target.id,
+                    wait,
                 )
                 .await
             }
-            Some(_) | None => None,
+            (Some(_) | None, _) => None,
         };
         if let Some(dialog) = &dialog {
             paste_dialog_delivery(&mut delivery, dialog);
@@ -24095,17 +24119,26 @@ impl KwinMcp {
                         .await?;
                     let store = self.clipboards.clone();
                     let snapshot = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                        store
+                        let mut store = store
                             .lock()
-                            .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?
-                            .entry(&socket, "session")?
-                            .clipboard
-                            .read_text()
+                            .map_err(|_| anyhow::anyhow!("clipboard store lock poisoned"))?;
+                        let served_here = store.serves(&socket)?;
+                        let text = store.entry(&socket, "session")?.clipboard.read_text()?;
+                        Ok((text, served_here))
                     })
                     .await;
                     Some(match snapshot {
-                        Ok(Ok(snapshot)) => {
-                            prepare_paste_text(snapshot, &address, geometry.text_window()).await
+                        Ok(Ok((snapshot, served_here))) => {
+                            let prepared =
+                                prepare_paste_text(snapshot, &address, geometry.text_window())
+                                    .await;
+                            // Nobody tells this server when another program's
+                            // clipboard is read.
+                            if !served_here && matches!(prepared, PreparedPaste::Terminal { .. }) {
+                                terminal_unobserved()
+                            } else {
+                                prepared
+                            }
                         }
                         _ => PreparedPaste::Unavailable {
                             method: "paste_text_unavailable",
@@ -24133,6 +24166,7 @@ impl KwinMcp {
             tokio::time::sleep(pace.hold().map_err(KwinError::from)?).await;
         }
         let k = main;
+        let pressed = std::time::Instant::now();
         sent.key(k, true, None).map_err(KwinError::from)?;
         tokio::time::sleep(pace.key_hold().map_err(KwinError::from)?).await;
         sent.key(k, false, None).map_err(KwinError::from)?;
@@ -24173,10 +24207,16 @@ impl KwinMcp {
         }
         let paste_delivery = match paste_preparation {
             Some(preparation) => {
-                let mut delivery = finish_prepared_paste(preparation).await;
-                if delivery.status != "verified"
+                let mut delivery = finish_prepared_paste(preparation, || {
+                    self.clipboards
+                        .lock()
+                        .is_ok_and(|store| store.read_since(&xdg.join("wayland-0"), pressed))
+                })
+                .await;
+                if let Some(wait) = paste_dialog_wait(&delivery)
                     && let Ok(target) = &active
-                    && let Some(dialog) = paste_dialog(&conn, &kwin_unique, &xdg, &target.id).await
+                    && let Some(dialog) =
+                        paste_dialog(&conn, &kwin_unique, &xdg, &target.id, wait).await
                 {
                     paste_dialog_delivery(&mut delivery, &dialog);
                 }
@@ -26090,6 +26130,11 @@ const PASTE_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum PreparedPaste {
     Ready(Box<input_bridge::TextReceipt>),
+    /// A terminal, with the dialogs its application had open before.
+    Terminal {
+        application: input_bridge::TerminalApplication,
+        dialogs: usize,
+    },
     NotRequested,
     Unavailable {
         method: &'static str,
@@ -26144,13 +26189,21 @@ async fn prepare_paste_text(
         Ok(receipt) => PreparedPaste::Ready(Box::new(receipt)),
         // A terminal takes the paste but shows it only on screen, so say that
         // instead of calling the target unobservable.
-        Err(error) if error.is::<input_bridge::TerminalFocus>() => PreparedPaste::Unavailable {
-            method: "terminal",
-            warning: PASTE_TERMINAL_WARNING,
-        },
-        Err(_) => PreparedPaste::Unavailable {
-            method: "paste_target_unobservable",
-            warning: "The native paste shortcut was submitted, but the focused editable value could not be observed.",
+        Err(error) => match error.downcast::<input_bridge::TerminalFocus>() {
+            Ok(input_bridge::TerminalFocus(Some(application))) => {
+                match tokio::time::timeout(PASTE_DIALOG_WAIT, application.dialogs()).await {
+                    Ok(Ok(dialogs)) => PreparedPaste::Terminal {
+                        application,
+                        dialogs,
+                    },
+                    Ok(Err(_)) | Err(_) => terminal_unobserved(),
+                }
+            }
+            Ok(input_bridge::TerminalFocus(None)) => terminal_unobserved(),
+            Err(_) => PreparedPaste::Unavailable {
+                method: "paste_target_unobservable",
+                warning: "The native paste shortcut was submitted, but the focused editable value could not be observed.",
+            },
         },
     }
 }
@@ -26210,8 +26263,51 @@ fn refuses_browser_typing(error: &anyhow::Error) -> bool {
 /// What a paste into a terminal reports: its text shows on screen only.
 const PASTE_TERMINAL_WARNING: &str = "KWin acknowledged the paste shortcut, but the focused terminal's text cannot be read through AT-SPI, so the paste was not verified. Take a screenshot to see the pasted text before pressing Return; pasting again can repeat the command.";
 
+/// A terminal whose application does not tell its windows, or a paste of a
+/// clipboard that another program serves.
+fn terminal_unobserved() -> PreparedPaste {
+    PreparedPaste::Unavailable {
+        method: "terminal_unobserved",
+        warning: PASTE_TERMINAL_WARNING,
+    }
+}
+
+/// What the caller is told after `terminal_paste_outcome`.
+const PASTE_TAKEN_WARNING: &str = "The terminal took the clipboard and opened no dialog. What it did with the text shows on screen only: take a screenshot to see it before pressing Return; pasting again can repeat the command.";
+const PASTE_NOT_TAKEN_WARNING: &str = "KWin acknowledged the paste shortcut, but no application asked for the clipboard, so nothing was pasted so far. Take a screenshot to see what has the keyboard focus before pasting again.";
+const PASTE_UNANSWERED_WARNING: &str = "The terminal took the clipboard but has not answered since, so it is not known whether it inserted the text or opens a dialog. Take a screenshot before sending any key.";
+const PASTE_DIALOG_HIDDEN_WARNING: &str = "The terminal answered the paste with a dialog that KWin does not show yet. Nothing is pasted until that dialog is answered, and further keys go to it: take a screenshot and answer it before continuing.";
+/// Ends the wait for a terminal that does not answer.
+const TERMINAL_PASTE_WAIT: Duration = Duration::from_secs(10);
+const TERMINAL_PASTE_POLL: Duration = Duration::from_millis(5);
+
+/// What a terminal did with a paste after its shortcut was sent. It asks
+/// for the clipboard when it handles the shortcut, and in the same step takes the
+/// text or opens a dialog. A question it is asked after that is answered when the
+/// step is done, so the answer decides and not the time (#1111). `taken` tells
+/// whether it has asked, and `before` how many dialogs were open already.
+async fn terminal_paste_outcome(
+    application: &input_bridge::TerminalApplication,
+    before: usize,
+    taken: impl Fn() -> bool,
+) -> (&'static str, &'static str) {
+    let deadline = tokio::time::Instant::now() + TERMINAL_PASTE_WAIT;
+    while !taken() {
+        if tokio::time::Instant::now() >= deadline {
+            return ("paste_not_taken", PASTE_NOT_TAKEN_WARNING);
+        }
+        tokio::time::sleep(TERMINAL_PASTE_POLL).await;
+    }
+    match tokio::time::timeout_at(deadline, application.dialogs()).await {
+        Ok(Ok(dialogs)) if dialogs > before => ("paste_dialog", PASTE_DIALOG_HIDDEN_WARNING),
+        Ok(Ok(_)) => ("terminal", PASTE_TAKEN_WARNING),
+        Ok(Err(_)) | Err(_) => ("terminal_unanswered", PASTE_UNANSWERED_WARNING),
+    }
+}
+
 /// How long a paste that could not be verified waits for the application to
-/// answer it with a dialog instead of inserting the text.
+/// answer it with a dialog instead of inserting the text. A terminal that tells
+/// its windows is not guessed at like this (`terminal_paste_outcome`).
 const PASTE_DIALOG_WAIT: Duration = Duration::from_millis(400);
 const PASTE_DIALOG_POLL: Duration = Duration::from_millis(50);
 
@@ -26223,8 +26319,9 @@ async fn paste_dialog(
     kwin_unique: &str,
     runtime: &Path,
     target: &str,
+    wait: Duration,
 ) -> Option<WindowSnapshot> {
-    let deadline = tokio::time::Instant::now() + PASTE_DIALOG_WAIT;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Ok(windows) = window_snapshots(conn, kwin_unique, runtime).await {
             for window in windows {
@@ -26252,8 +26349,31 @@ fn paste_dialog_delivery(delivery: &mut input_bridge::TextDelivery, dialog: &Win
     ));
 }
 
-async fn finish_prepared_paste(preparation: PreparedPaste) -> input_bridge::TextDelivery {
+/// How long to look for the dialog of a paste that was delivered like this.
+fn paste_dialog_wait(delivery: &input_bridge::TextDelivery) -> Option<Duration> {
+    match (delivery.status, delivery.method) {
+        // The terminal has said that there is none, or nothing reached it.
+        ("verified", _) | (_, "terminal" | "paste_not_taken") => None,
+        // It has said that there is one: KWin shows it with its first picture.
+        (_, "paste_dialog") => Some(TERMINAL_PASTE_WAIT),
+        _ => Some(PASTE_DIALOG_WAIT),
+    }
+}
+
+/// `taken` tells whether an application has asked for the clipboard since the
+/// shortcut.
+async fn finish_prepared_paste(
+    preparation: PreparedPaste,
+    taken: impl Fn() -> bool,
+) -> input_bridge::TextDelivery {
     match preparation {
+        PreparedPaste::Terminal {
+            application,
+            dialogs,
+        } => {
+            let (method, warning) = terminal_paste_outcome(&application, dialogs, taken).await;
+            unverified_paste_delivery(method, warning)
+        }
         PreparedPaste::Ready(receipt) => {
             match tokio::time::timeout(PASTE_VERIFICATION_TIMEOUT, receipt.confirm()).await {
                 Ok(delivery) => delivery,
