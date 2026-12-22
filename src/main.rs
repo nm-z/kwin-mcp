@@ -15755,8 +15755,8 @@ async fn cdp_tab_written(page: &chromiumoxide::Page) -> bool {
     .unwrap_or(false)
 }
 
-/// Whether a tab is the one its window shows.
-async fn cdp_tab_visible(page: &chromiumoxide::Page) -> bool {
+/// Whether a tab is the one its window shows. None when it does not answer.
+async fn cdp_tab_visible(page: &chromiumoxide::Page) -> Option<bool> {
     tokio::time::timeout(
         CDP_STEP_TIMEOUT,
         read_in_isolated_world(page, "document.visibilityState"),
@@ -15769,7 +15769,7 @@ async fn cdp_tab_visible(page: &chromiumoxide::Page) -> bool {
             .value()
             .and_then(|value| value.as_str().map(str::to_owned))
     })
-    .is_some_and(|state| state == "visible")
+    .map(|state| state == "visible")
 }
 
 /// Whether the browser behind the CDP connection is process `pid`, the client of
@@ -15797,30 +15797,32 @@ async fn cdp_is_process(browser: &chromiumoxide::Browser, pid: i32) -> bool {
 /// one, if several do; two windows can each show one, and then neither is
 /// taken). A tab has no title until its page arrives, and the caption holds
 /// Chrome's word for that. The tabs behind it can wait for theirs as well,
-/// so such a tab has to be the showing one. None leaves the address bar to do it.
+/// so such a tab has to be the showing one, and the answer says that it waits.
+/// A tab that fits and does not answer can be the one in question: then none is
+/// taken, and not the tab of another window with the same caption. None leaves
+/// the address bar to do it.
 async fn cdp_active_tab(
     browser: &chromiumoxide::Browser,
     targets: &[chromiumoxide::cdp::browser_protocol::target::TargetInfo],
     caption: &str,
-) -> Option<chromiumoxide::Page> {
+) -> Option<(chromiumoxide::Page, bool)> {
     let mut tabs = Vec::new();
-    let mut untitled = false;
     for target in targets.iter().filter(|target| target.r#type == "page") {
-        let waiting = target.title.is_empty()
+        let waits = target.title.is_empty()
             && browser_address::caption_names_untitled_tab(caption, &target.url);
-        if (waiting || browser_address::caption_names_tab(caption, &target.title))
-            && let Ok(Ok(page)) =
+        if waits || browser_address::caption_names_tab(caption, &target.title) {
+            let page =
                 tokio::time::timeout(CDP_STEP_TIMEOUT, browser.get_page(target.target_id.clone()))
                     .await
-        {
-            untitled |= waiting;
-            tabs.push(page);
+                    .ok()?
+                    .ok()?;
+            tabs.push((page, waits));
         }
     }
-    if tabs.len() > 1 || untitled {
+    if tabs.len() > 1 || tabs.iter().any(|(_, waits)| *waits) {
         let mut showing = Vec::new();
         for tab in tabs {
-            if cdp_tab_visible(&tab).await {
+            if cdp_tab_visible(&tab.0).await? {
                 showing.push(tab);
             }
         }
@@ -22038,10 +22040,18 @@ impl KwinMcp {
         })
     }
 
-    /// The tab the active window shows, when that window's process is the
-    /// browser the session's CDP connection reaches. A refusal starts with
-    /// `prefix` and carries its reason.
+    /// The tab the active window shows, whether its page has arrived or not.
     async fn active_browser_page(&self, prefix: &str) -> Result<chromiumoxide::Page, McpError> {
+        Ok(self.active_browser_tab(prefix).await?.0)
+    }
+
+    /// The tab the active window shows, when that window's process is the
+    /// browser the session's CDP connection reaches, and whether it still waits
+    /// for its page. A refusal starts with `prefix` and carries its reason.
+    async fn active_browser_tab(
+        &self,
+        prefix: &str,
+    ) -> Result<(chromiumoxide::Page, bool), McpError> {
         let refuse = |reason: &str, detail: String| {
             McpError::invalid_params(
                 format!("{prefix}: {detail}."),
@@ -22062,7 +22072,7 @@ impl KwinMcp {
         // The caption KWin reports can trail the title of a page that just
         // arrived: look again for a moment before giving the tab up.
         let mut looks = 0;
-        let page = loop {
+        let tab = loop {
             let active = active_window_info(&conn, &unique, &runtime)
                 .await
                 .map(|(_, _, geometry)| geometry)
@@ -22099,8 +22109,8 @@ impl KwinMcp {
                     ),
                 ));
             }
-            if let Some(page) = cdp_active_tab(&link.browser, &targets, &window.title).await {
-                break page;
+            if let Some(tab) = cdp_active_tab(&link.browser, &targets, &window.title).await {
+                break tab;
             }
             looks += 1;
             if looks > NAVIGATION_CAPTION_LOOKS {
@@ -22115,7 +22125,7 @@ impl KwinMcp {
             }
             tokio::time::sleep(NAVIGATION_POLL).await;
         };
-        Ok(page)
+        Ok(tab)
     }
 
     /// `active_browser_page` for a call that reads the page, with the tab's committed
@@ -22126,14 +22136,13 @@ impl KwinMcp {
         &self,
         prefix: &str,
     ) -> Result<(chromiumoxide::Page, (String, String)), McpError> {
-        let page = self.active_browser_page(prefix).await?;
+        let (page, waits) = self.active_browser_tab(prefix).await?;
         let deadline = tokio::time::Instant::now() + PAGE_READ_TIMEOUT;
         loop {
-            // A tab that does not answer is the caller's to report.
-            let Some(entry) = cdp_entry(&page).await else {
-                return Ok((page, Default::default()));
-            };
-            if !entry.0.is_empty() {
+            // No answer says nothing about the page: a tab that waits is asked again,
+            // and one that has a page is the caller's to report.
+            let entry = cdp_entry(&page).await.unwrap_or_default();
+            if !waits || !entry.0.is_empty() {
                 return Ok((page, entry));
             }
             if cdp_tab_written(&page).await {
@@ -23344,7 +23353,8 @@ impl KwinMcp {
             let settling = looks < NAVIGATION_CAPTION_LOOKS;
             looks += 1;
             if through_cdp && let Some((link, targets)) = &owner {
-                if let Some(page) = cdp_active_tab(&link.browser, targets, &window.title).await {
+                if let Some((page, _)) = cdp_active_tab(&link.browser, targets, &window.title).await
+                {
                     break (active, window, NavigationRoute::Cdp(page));
                 }
                 if settling {
