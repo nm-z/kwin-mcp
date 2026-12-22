@@ -185,11 +185,20 @@ fails against a server built before its fix (`KWIN_MCP_E2E_SERVER`):
   `session_side_single_instance`) binds its own socket, and the host instance
   receives nothing.
 - `session_keyring`: a private bus with an unlocked gnome-keyring stands in for
-  the host Secret Service (`KWIN_MCP_SECRET_SERVICE_ADDRESS`). The session reads
-  the host item with `secret-tool`, stores and changes items of its own, and the
-  host keyring is unchanged afterwards; after `secret-tool lock` a new session
-  copies nothing, says so, still stores its own items, and the host collection
-  is still locked. Needs gnome-keyring-daemon and secret-tool.
+  the host Secret Service (`KWIN_MCP_SECRET_SERVICE_ADDRESS`). A session started
+  with `host_secrets: true` reads the host item with `secret-tool`, stores and
+  changes items of its own, and the host keyring is unchanged afterwards; after
+  `secret-tool lock` a new session copies nothing, says so, still stores its own
+  items, and the host collection is still locked. Needs gnome-keyring-daemon and
+  secret-tool.
+- `only_the_browser_key_is_copied`: KWallet's own services, gnome-keyring and
+  Chrome run on a private bus with a private HOME and hold made-up values. After
+  that Chrome signed in to a local site, a session is given the browser's storage
+  key and no other item or file of the wallet and the keyring, and its Chrome is
+  signed in to the site. A session started with `host_secrets: true` gets the
+  items. `only_the_browser_key_is_copied_without_kwalletd` reads the wallet from
+  `ksecretd`. A failure names the kind of item, not its value. Needs Xvfb,
+  kwalletd6, ksecretd, gnome-keyring-daemon and secret-tool.
 - `renamed_element`: Chrome without a debugging port shows a `contenteditable`
   composer named by `aria-label`; the element search finds it by the name as
   typed (`...` for `…`), by `textbox` as well as `entry`, and by the tree's
