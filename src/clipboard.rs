@@ -3,7 +3,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -23,16 +23,67 @@ const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
 const WL_SEAT_VERSION: u32 = 1;
 const DATA_CONTROL_VERSION: u32 = 1;
 
+/// What made a viewer end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Other,
+    Signal,
+    WindowClosed,
+    /// To the session, to its machine, or to the desktop the window is on.
+    ConnectionLost,
+}
+
+impl Cause {
+    const ALL: [Self; 4] = [
+        Self::Other,
+        Self::Signal,
+        Self::WindowClosed,
+        Self::ConnectionLost,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::Signal => "signal",
+            Self::WindowClosed => "window_closed",
+            Self::ConnectionLost => "connection_lost",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Other => 1,
+            Self::Signal => 2,
+            Self::WindowClosed => 3,
+            Self::ConnectionLost => 4,
+        }
+    }
+}
+
+/// Ends every thread of a viewer. Zero until then; afterwards the cause that
+/// came first, since the ones after it are its consequences.
 #[derive(Clone, Default)]
-pub struct Shutdown(Arc<AtomicBool>);
+pub struct Shutdown(Arc<AtomicU8>);
 
 impl Shutdown {
     pub fn request(&self) {
-        self.0.store(true, Ordering::Release);
+        self.because(Cause::Other);
+    }
+
+    /// Only an atomic exchange, so a signal handler may call it.
+    pub fn because(&self, cause: Cause) {
+        let _ = self
+            .0
+            .compare_exchange(0, cause.code(), Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub fn requested(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cause().is_some()
+    }
+
+    pub fn cause(&self) -> Option<Cause> {
+        let code = self.0.load(Ordering::Acquire);
+        Cause::ALL.into_iter().find(|cause| cause.code() == code)
     }
 }
 
@@ -113,6 +164,7 @@ impl DispatchThread {
             .spawn(move || {
                 if let Err(error) = pump_queue(&mut queue, &mut state, &thread_shutdown) {
                     eprintln!("kwin-viewer: {thread_label} connection ended: {error}");
+                    thread_shutdown.because(Cause::ConnectionLost);
                 }
                 // A connection that ended cannot be recovered, and a viewer
                 // without it would sit on a frozen picture, so end the viewer.

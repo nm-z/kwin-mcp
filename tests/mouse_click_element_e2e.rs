@@ -74,12 +74,10 @@ impl Desk {
             }),
         );
         desk.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
-        // Only a case that filled a Chrome profile in its HOME asks for the copy.
-        let seeded = desk.home.join(".config/google-chrome").is_dir();
         let started = desk.request(
             "tools/call",
             json!({"name":"session_start", "arguments":{
-                "width":1280, "height":720, "host_browser_profile":seeded}}),
+                "width":1280, "height":720}}),
         );
         let field = |key: &str| {
             started["result"]["structuredContent"][key]
@@ -270,7 +268,9 @@ fn a_click_by_name_lands_after_the_layout_moved() {
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
 fn a_profile_picker_card_is_clicked_by_name() {
     let mut desk = Desk::start("picker", |home| {
-        let chrome = home.join(".config/google-chrome");
+        // Not the default directory: there the wrapper opens the last used
+        // profile and no picker shows (#976).
+        let chrome = home.join("two-profiles");
         std::fs::create_dir_all(&chrome).expect("create Chrome data directory");
         // Chrome opens the picker only for two profiles used in the last weeks.
         let now = std::time::SystemTime::now()
@@ -288,7 +288,7 @@ fn a_profile_picker_card_is_clicked_by_name() {
         }});
         std::fs::write(chrome.join("Local State"), state.to_string()).expect("write Local State");
     });
-    desk.launch("google-chrome-stable");
+    desk.launch("google-chrome-stable --user-data-dir=\"$HOME/two-profiles\"");
     let cards = desk.shown("Open Beta profile", 40);
     let card = cards["result"]["structuredContent"]["elements"]
         .as_array()
@@ -397,6 +397,7 @@ fn a_named_control_is_clicked_or_the_refusal_says_why() {
 /// Two browser windows on one page have one caption, and Chrome does not mark the
 /// active frame, so nothing tells which frame is the active window. The click is
 /// refused with that reason instead of landing on whichever frame was listed first.
+/// With CDP the page DOM names the button too, which does not change the reason.
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
 fn two_windows_with_one_caption_are_refused_with_the_reason() {
