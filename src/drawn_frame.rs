@@ -1,4 +1,4 @@
-//! Which window shows a frame that KWin lists no window for.
+//! Which window shows a frame that KWin lists no window for, and whether one does.
 //!
 //! Chrome draws its sign-in and permission prompts as Wayland subsurfaces of the
 //! browser window. KWin scripts list windows and popups but no subsurfaces, and
@@ -6,6 +6,11 @@
 //! the same states and bounds while the prompt is hidden behind another tab (#1110).
 //! So the picture of a window decides: what a shown frame holds stands in it at the
 //! reported bounds, with quiet space around it.
+//!
+//! Chrome's bubbles, the popups of its extensions and the list below its address bar
+//! are subsurfaces too, in frames without a title. Such a frame closes with its tab, but
+//! one of the address bar's is loaded before it is first shown and is reported in the
+//! meantime like an open one, over the buttons that are really there (#1122).
 
 use crate::browser_address::{BrowserUi, names_site};
 use crate::{Frame, FrameFacts, KWinScreenShot2Proxy, WindowSnapshot};
@@ -14,9 +19,10 @@ use std::time::Duration;
 
 pub(crate) type Bounds = (i32, i32, i32, i32);
 
-/// So many pixels around an element have to be of one colour.
+/// So many pixels around an element have to be quiet.
 const RING: i64 = 2;
-/// Pixels of one colour differ by at most this much in a channel.
+/// A quiet pixel differs from the one beside it by at most this much in a channel, so a
+/// colour gradient is quiet and the edge of a letter, a button or a page is not.
 const SAME_COLOUR: u8 = 12;
 /// Text and symbols differ by more than this from what surrounds them.
 const INK: u8 = 48;
@@ -28,7 +34,7 @@ const SURVEY_NODES: usize = 400;
 /// A search has 5 seconds by default, and the frames after this one need some too.
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// An element of a drawn frame that has none below it.
+/// An element of a drawn frame that holds no other one.
 pub(crate) struct Leaf {
     pub(crate) name: String,
     pub(crate) bounds: Bounds,
@@ -84,31 +90,10 @@ impl<'a> DrawnFrame<'a> {
             host: None,
         };
         for &(window, origin) in hosts {
-            // KWin draws a window with its subsurfaces, also when others cover it.
-            let capture = tokio::time::timeout(
-                crate::scaled_for_pressure(PICTURE_TIMEOUT),
-                crate::capture_source_inner(screenshots, Some(&window.id), false),
-            );
-            let picture = match capture.await {
-                Ok(Ok(picture)) => picture,
-                Ok(Err(error)) => {
-                    errors.push(format!(
-                        "picture of window {}: {}",
-                        window.id, error.message
-                    ));
-                    continue;
-                }
-                Err(_) => {
-                    errors.push(format!(
-                        "picture of window {}: KWin did not answer",
-                        window.id
-                    ));
-                    break;
-                }
+            let Ok(picture) = picture_of(window, screenshots, errors).await else {
+                break;
             };
-            let size = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
-            let whole = (0, 0, size(picture.0), size(picture.1));
-            if crate::find_ui_frame_aligned(window, whole)
+            if let Some(picture) = picture
                 && let Some(looks) = shows(&picture, &edges(&drawn.leaves, origin))
             {
                 for (leaf, look) in drawn.leaves.iter_mut().zip(looks) {
@@ -151,6 +136,101 @@ impl<'a> DrawnFrame<'a> {
             && (own.is_empty() || mostly(&own))
             && !mostly(&others)
     }
+}
+
+/// Whether the picture of `window` shows `popup`, an untitled frame with these bounds.
+/// `own` is the frame of the window itself and its bounds, from which those of the popup
+/// are measured. An element counts when it is there and what the window has below it is
+/// not: "Dismiss" of the hidden popup lies around the star of "Bookmark this tab".
+pub(crate) async fn shows_popup(
+    bus: &zbus::Connection,
+    popup: &atspi::ObjectRefOwned,
+    bounds: Bounds,
+    window: &WindowSnapshot,
+    own: (&atspi::ObjectRefOwned, Bounds),
+    screenshots: &KWinScreenShot2Proxy<'_>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let mut leaves = leaves(bus, popup).await;
+    // What is scrolled away has its place outside the popup.
+    leaves.retain(|leaf| inside(leaf.bounds, bounds));
+    let Ok(Some(picture)) = picture_of(window, screenshots, errors).await else {
+        return false;
+    };
+    let elements = edges(&leaves, own.1);
+    let mut seen = Vec::with_capacity(leaves.len());
+    for (leaf, element) in leaves.iter().zip(&elements) {
+        seen.push(
+            is_there(&picture, &elements, *element)
+                && !beneath(bus, own.0, leaf.bounds).await.is_some_and(|below| {
+                    // A larger element, such as the page, reaches out of the popup.
+                    inside(below, bounds)
+                        && look_at(&picture, &[], edge(below, own.1)) != Look::Absent
+                }),
+        );
+    }
+    // The marked row of a list has edges of its own, so half of two rows is enough.
+    let there = seen.iter().filter(|seen| **seen).count();
+    there > 0 && there * 2 >= seen.len()
+}
+
+/// The bounds of what a window's own frame has at the center of these bounds. A browser
+/// does not name its popups there.
+async fn beneath(
+    bus: &zbus::Connection,
+    own: &atspi::ObjectRefOwned,
+    (x, y, w, h): Bounds,
+) -> Option<Bounds> {
+    use atspi::proxy::proxy_ext::ProxyExt;
+    let hit = {
+        let frame = own.as_accessible_proxy(bus).await.ok()?;
+        frame
+            .proxies()
+            .await
+            .ok()?
+            .component()
+            .await
+            .ok()?
+            .get_accessible_at_point(x + w / 2, y + h / 2, atspi::CoordType::Screen)
+            .await
+            .ok()?
+    };
+    let below = hit.as_accessible_proxy(bus).await.ok()?;
+    Some(crate::atspi_node(&below).await.ok()?.bounds)
+}
+
+/// The picture of the window as KWin draws it: with its subsurfaces, also when others
+/// cover it, and without the popups that are windows of their own. None when it could not
+/// be taken or has another size than the window; an error when KWin did not answer.
+async fn picture_of(
+    window: &WindowSnapshot,
+    screenshots: &KWinScreenShot2Proxy<'_>,
+    errors: &mut Vec<String>,
+) -> Result<Option<Frame>, tokio::time::error::Elapsed> {
+    let capture = tokio::time::timeout(
+        crate::scaled_for_pressure(PICTURE_TIMEOUT),
+        crate::capture_source_inner(screenshots, Some(&window.id), false),
+    );
+    let picture = match capture.await {
+        Ok(Ok(picture)) => picture,
+        Ok(Err(error)) => {
+            errors.push(format!(
+                "picture of window {}: {}",
+                window.id, error.message
+            ));
+            return Ok(None);
+        }
+        Err(elapsed) => {
+            errors.push(format!(
+                "picture of window {}: KWin did not answer",
+                window.id
+            ));
+            return Err(elapsed);
+        }
+    };
+    let size = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
+    let whole = (0, 0, size(picture.0), size(picture.1));
+    Ok(crate::find_ui_frame_aligned(window, whole).then_some(picture))
 }
 
 /// The shown windows of application `app` that a frame of it can be drawn into, the
@@ -289,44 +369,68 @@ fn overlap(a: Bounds, b: Bounds) -> bool {
     meet(a.0, a.2, b.0, b.2) && meet(a.1, a.3, b.1, b.3)
 }
 
-/// The elements below `frame` that have none below them, one for each place.
+/// Whether the whole of `part` lies in `whole`.
+fn inside(part: Bounds, whole: Bounds) -> bool {
+    let within = |start: i32, length: i32, other: i32, other_length: i32| {
+        other <= start
+            && i64::from(start) + i64::from(length) <= i64::from(other) + i64::from(other_length)
+    };
+    within(part.0, part.2, whole.0, whole.2) && within(part.1, part.3, whole.1, whole.3)
+}
+
+/// The elements below `frame` that hold no other one, one for each place. A web page's
+/// button holds nodes that are none. What accessibility itself calls hidden, such as the
+/// options of a closed list, is left out.
 async fn leaves(bus: &zbus::Connection, frame: &atspi::ObjectRefOwned) -> Vec<Leaf> {
-    let mut leaves: Vec<Leaf> = Vec::new();
-    let mut stack = vec![frame.clone()];
+    let mut found: Vec<(Leaf, bool)> = Vec::new();
+    let mut stack = vec![(frame.clone(), None::<usize>)];
     for _ in 0..SURVEY_NODES {
-        let Some(object) = stack.pop() else { break };
+        let Some((object, mut holder)) = stack.pop() else {
+            break;
+        };
         let Ok(accessible) = object.as_accessible_proxy(bus).await else {
             continue;
         };
-        let children = accessible.get_children().await.unwrap_or_default();
-        if children.is_empty()
-            && let Ok(node) = crate::atspi_node(&accessible).await
+        if let Ok(node) = crate::atspi_node(&accessible).await
             && node.is_useful()
-            && leaves.iter().all(|leaf| leaf.bounds != node.bounds)
+            && node.states.iter().any(|state| state == "visible")
         {
-            leaves.push(Leaf {
+            if let Some((_, holds)) = holder.and_then(|holder| found.get_mut(holder)) {
+                *holds = true;
+            }
+            holder = Some(found.len());
+            let leaf = Leaf {
                 name: node.name,
                 bounds: node.bounds,
                 look: Look::Absent,
-            });
+            };
+            found.push((leaf, false));
         }
-        stack.extend(children.into_iter().rev());
+        let children = accessible.get_children().await.unwrap_or_default();
+        stack.extend(children.into_iter().rev().map(|child| (child, holder)));
+    }
+    let mut leaves: Vec<Leaf> = Vec::new();
+    for (leaf, holds) in found {
+        if !holds && leaves.iter().all(|other| other.bounds != leaf.bounds) {
+            leaves.push(leaf);
+        }
     }
     leaves
 }
 
-/// `[left, top, right, bottom]` of each leaf in the pixels of a window whose frame has
-/// the bounds `origin`.
 fn edges(leaves: &[Leaf], origin: Bounds) -> Vec<[i64; 4]> {
     leaves
         .iter()
-        .map(|leaf| {
-            let (x, y, w, h) = leaf.bounds;
-            let left = i64::from(x) - i64::from(origin.0);
-            let top = i64::from(y) - i64::from(origin.1);
-            [left, top, left + i64::from(w), top + i64::from(h)]
-        })
+        .map(|leaf| edge(leaf.bounds, origin))
         .collect()
+}
+
+/// `[left, top, right, bottom]` of these bounds in the pixels of a window whose frame has
+/// the bounds `origin`.
+fn edge((x, y, w, h): Bounds, origin: Bounds) -> [i64; 4] {
+    let left = i64::from(x) - i64::from(origin.0);
+    let top = i64::from(y) - i64::from(origin.1);
+    [left, top, left + i64::from(w), top + i64::from(h)]
 }
 
 /// How the picture shows each of the elements, or None when it does not show a frame
@@ -346,39 +450,75 @@ fn mostly(seen: &[bool]) -> bool {
     seen.iter().filter(|seen| **seen).count() * 2 > seen.len()
 }
 
-/// An element is there when something is drawn in its bounds and one colour is around
+/// Whether the picture shows an element of a popup. A row of a list reaches to the edges
+/// of its popup, and a button fills a small one: those have quiet space within their
+/// bounds instead of around them.
+fn is_there(picture: &Frame, elements: &[[i64; 4]], element: [i64; 4]) -> bool {
+    let [left, top, right, bottom] = element;
+    look_at(picture, elements, element) != Look::Absent
+        || right - left > 2 * RING
+            && bottom - top > 2 * RING
+            && look_at(
+                picture,
+                &[],
+                [left + RING, top + RING, right - RING, bottom - RING],
+            ) != Look::Absent
+}
+
+/// An element is there when something is drawn in its bounds and quiet space is around
 /// them. What the others of `elements` cover of that ring is left out.
 fn look_at(picture: &Frame, elements: &[[i64; 4]], element: [i64; 4]) -> Look {
     let [left, top, right, bottom] = element;
     let within = |[left, top, right, bottom]: [i64; 4], margin: i64, x: i64, y: i64| {
         (left - margin..right + margin).contains(&x) && (top - margin..bottom + margin).contains(&y)
     };
-    let mut ground: Option<[u8; 3]> = None;
-    for y in top - RING..bottom + RING {
-        for x in left - RING..right + RING {
-            // A letter's smoothed edge can lie one pixel outside its bounds.
-            if within(element, 0, x, y)
-                || elements
-                    .iter()
-                    .any(|other| *other != element && within(*other, RING + 1, x, y))
-            {
-                continue;
-            }
-            let Some(pixel) = colour(picture, x, y) else {
-                return Look::Absent;
-            };
-            if difference(pixel, *ground.get_or_insert(pixel)) > SAME_COLOUR {
-                return Look::Absent;
+    // A letter's smoothed edge can lie one pixel outside its bounds.
+    let taken = |x: i64, y: i64| {
+        elements
+            .iter()
+            .any(|other| *other != element && within(*other, RING + 1, x, y))
+    };
+    let mut ring = false;
+    for away in 1..=RING {
+        let (across, down) = (left - away..right + away, top - away..bottom + away);
+        let sides: [Vec<(i64, i64)>; 4] = [
+            across.clone().map(|x| (x, top - away)).collect(),
+            across.map(|x| (x, bottom + away - 1)).collect(),
+            down.clone().map(|y| (left - away, y)).collect(),
+            down.map(|y| (right + away - 1, y)).collect(),
+        ];
+        for side in sides {
+            let mut before: Option<[u8; 3]> = None;
+            for (x, y) in side {
+                if taken(x, y) {
+                    before = None;
+                    continue;
+                }
+                let Some(pixel) = colour(picture, x, y) else {
+                    return Look::Absent;
+                };
+                if before.is_some_and(|before| difference(pixel, before) > SAME_COLOUR) {
+                    return Look::Absent;
+                }
+                before = Some(pixel);
+                ring = true;
             }
         }
     }
-    let Some(ground) = ground else {
+    if !ring {
         return Look::Absent;
+    }
+    // Ink differs from the ring on every side of it, which a gradient does not.
+    let ink = |x: i64, y: i64| {
+        colour(picture, x, y).is_some_and(|pixel| {
+            [(left - 1, y), (right, y), (x, top - 1), (x, bottom)]
+                .into_iter()
+                .filter(|(x, y)| !taken(*x, *y))
+                .filter_map(|(x, y)| colour(picture, x, y))
+                .all(|ground| difference(pixel, ground) > INK)
+        })
     };
-    let mut inked = (left..right).filter(|x| {
-        (top..bottom)
-            .any(|y| colour(picture, *x, y).is_some_and(|pixel| difference(pixel, ground) > INK))
-    });
+    let mut inked = (left..right).filter(|x| (top..bottom).any(|y| ink(*x, y)));
     let Some(first) = inked.next() else {
         return Look::Absent;
     };
@@ -405,7 +545,7 @@ fn difference(a: [u8; 3], b: [u8; 3]) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, shows};
+    use super::{Look, inside, is_there, look_at, shows};
     use crate::Frame;
 
     const WHITE: [u8; 3] = [255, 255, 255];
@@ -452,6 +592,70 @@ mod tests {
             write(&mut picture, element, ink);
         }
         picture
+    }
+
+    /// A picture whose colour changes by one step every second pixel, from left to right.
+    fn gradient() -> Frame {
+        let mut picture = blank(PANEL);
+        for x in 0..480 {
+            let shade = u8::try_from(x / 2).unwrap_or(u8::MAX);
+            fill(&mut picture, [x, 0, x + 1, 260], [shade, 40, 120]);
+        }
+        picture
+    }
+
+    #[test]
+    fn issue1122_a_button_on_a_gradient_is_there() {
+        // An extension's popup can have any background.
+        let button = [100, 60, 300, 100];
+        let mut picture = gradient();
+        assert!(!is_there(&picture, &[button], button), "nothing is drawn");
+        write(&mut picture, [130, 65, 270, 95], WHITE);
+        assert!(is_there(&picture, &[button], button));
+    }
+
+    /// The rows of a list reach to the edges of their popup, where the page begins.
+    #[test]
+    fn issue1122_the_rows_of_an_open_list_are_there() {
+        let rows = [[60, 40, 420, 80], [60, 80, 420, 120], [60, 120, 420, 160]];
+        let mut page = blank(WHITE);
+        for top in (0..240).step_by(19) {
+            write(&mut page, [2, top, 478, top + 19], PANEL);
+        }
+        for row in rows {
+            assert!(!is_there(&page, &rows, row), "{row:?} without the list");
+        }
+        fill(&mut page, [60, 40, 420, 160], PANEL);
+        for row in rows {
+            let [left, top, ..] = row;
+            write(&mut page, [left + 40, top + 8, left + 160, top + 32], WHITE);
+            assert!(is_there(&page, &rows, row), "{row:?} in the open list");
+        }
+    }
+
+    /// "Dismiss" of the popup that is not open lies around the star of the address bar,
+    /// and looks there where the bar has the colour of its surroundings.
+    #[test]
+    fn issue1122_the_star_below_a_closed_popup_is_told_from_its_button() {
+        let (dismiss, star) = ([200, 51, 236, 87], [208, 51, 232, 75]);
+        let mut closed = blank(PANEL);
+        fill(&mut closed, [213, 56, 227, 70], WHITE);
+        assert!(is_there(&closed, &[dismiss], dismiss));
+        assert_ne!(look_at(&closed, &[], star), Look::Absent);
+        // Open, its cross stands in the middle of the button and across the star's edge.
+        let mut open = blank(PANEL);
+        fill(&mut open, [210, 61, 226, 77], WHITE);
+        assert!(is_there(&open, &[dismiss], dismiss));
+        assert_eq!(look_at(&open, &[], star), Look::Absent);
+    }
+
+    #[test]
+    fn issue1122_what_reaches_out_of_a_popup_is_not_inside() {
+        let popup = (99, 25, 1064, 107);
+        assert!(inside((1105, 51, 24, 24), popup));
+        assert!(inside(popup, popup));
+        assert!(!inside((0, 87, 1280, 633), popup), "the page");
+        assert!(!inside((1105, 120, 24, 24), popup), "scrolled away");
     }
 
     #[test]
