@@ -18,7 +18,7 @@ MCP server for KWin Wayland GUI automation. Single-binary Rust using `rmcp` + `r
 | `browser_read` | Read the page in the active tab of the focused Chromium-family window through CDP: its text, its outer HTML, or its links with their absolute targets, optionally scoped by a CSS selector, at most 30,000 characters per call with `next_offset` to continue. Never returns cookies, storage or the values of fields. |
 | `browser_eval` | Run JavaScript in the page of the active tab of the focused Chromium-family window through CDP and return its value: a string as it is, anything else as JSON, paged like `browser_read`. It runs in an isolated world that sees the page's DOM but not its scripts' variables, and that the page's scripts do not see; there `document.cookie` reads empty, Web Storage, IndexedDB and Cache Storage are absent, and password fields read empty. For compact rows from a long listing page (#959). An `--app` window, whose class comes from its address, counts as a browser window when its process is the browser the CDP connection reaches; `browser_read` and `browser_navigate` do the same (#1069), and `keyboard_type` asks there for a focused field, as in any browser window (#1088). An Electron app is no browser, also with the CDP port: its page is the program itself (#1089). |
 | `mouse_click` | Click at window-relative coordinates. |
-| `browser_navigate` | Open a URL in the active tab of the focused Chromium-family window and verify where the tab landed. With CDP the tab is navigated directly. Without it, or with `method: address_bar`, the address bar is focused through accessibility, the URL is typed (pasted when longer than 128 characters, restoring the session clipboard), and Return is pressed only once the bar holds exactly the URL. Returns `title`, `url` and `method`, with `redirected: true` after a redirect. A download, Chrome's error page, a tab that kept its page, a tab switch or a search is an error with a `reason`. A URL without a scheme is opened as `http://`. Up to 2097152 characters with CDP, 512000 without. A bot-protected shop answered navigations through CDP with its error page and the same addresses typed with the page, although Chrome sends the same request headers either way (#958): `method: address_bar` types the address as a person does also when CDP is there. |
+| `browser_navigate` | Open a URL in the active tab of the focused Chromium-family window and verify where the tab landed. With CDP the tab is navigated directly. Without it, or with `method: address_bar`, the address bar is focused through accessibility, the URL is typed (pasted when longer than 128 characters, restoring the session clipboard), and Return is pressed only once the bar has the keyboard and holds exactly the URL. Returns `title`, `url` and `method`, with `redirected: true` after a redirect. A download, Chrome's error page, a tab that kept its page, a tab switch or a search is an error with a `reason`. A URL without a scheme is opened as `http://`. Up to 2097152 characters with CDP, 512000 without. A bot-protected shop answered navigations through CDP with its error page and the same addresses typed with the page, although Chrome sends the same request headers either way (#958): `method: address_bar` types the address as a person does also when CDP is there. |
 | `mouse_click_element` | Find an element by name/role at click time (as `find_ui_elements`) and click the center of its bounds; `index` picks among several. For pages whose layout shifts between steps. Activates another window of the session when the match is only there; a refusal says why and the next step. |
 | `mouse_move` | Move pointer to window-relative coordinates. |
 | `mouse_scroll` | Scroll at window-relative coordinates. Reports `view_changed` (false at the end of the content), and with CDP `scroll_y`, `scroll_max_y`, `at_end`. |
@@ -136,7 +136,7 @@ A link's target is part of what the element tools report ([#947](https://github.
 - `find_ui_elements` gives every element of role `link` an `href`, the absolute URL the browser would open: a relative, scheme-relative or fragment-only `href` is resolved against its document (an iframe's links against the iframe's address), and `javascript:` and `mailto:` targets are returned as written. The `cdp` backend reads the element's resolved `href` property; the `atspi` backend reads the URI of the object's AT-SPI Hyperlink interface, which Chrome publishes already resolved (it puts no target in the object attributes). The two agree. An `<a>` without `href` and a `role=link` element have no `href` field. `compact=true` leaves `href` out: compact is the cheap list of click targets, and a tracking URL is longer than everything else it keeps. A target longer than 8,000 characters (a `data:` URL) is cut to its first and last 4,000 with `…[N more characters]…` between, and `href_chars` gives its length.
 - `accessibility_tree` adds the target to link rows only with `show_links=true`, as a last field `href=URL`, so the default tree of a link-heavy page keeps its depth. A target longer than 1,000 characters is shown as its first and last 500 with `…[N more characters]…` between, the rule long names follow at 8,000; the element search returns that target whole. With `role=link` the links of a results page are one level, returned in pages as described above.
 - `accessibility_tree` returns the window tree (AT-SPI: the browser frame, tab strip, toolbar and the page inside them, with AT-SPI role names) whether or not a CDP port is open. `source=page` returns the page tree of the active tab of the focused browser window through CDP, with the browser role names (`RootWebArea`, `StaticText`); a `root=ID` taken from a page tree continues in it. It needs `cdp_port` and refuses with the same reasons as `browser_read`.
-- `browser_read` returns the page itself through CDP, without a save dialog: `format=text` (the text a reader sees, `innerText`; when Chrome has rendered under a quarter of the DOM's text, as on a results page that shows its results some time after load, the DOM's text instead, one block per line and without scripts, styles, templates or field values, with `text_source: dom` and `rendered_chars` in the result, #978), `html` (outer HTML without style sheets and without what scripts hold: code, and JSON data blocks, where a page keeps its state and tokens; only `application/ld+json` metadata stays), or `links` (one line per `a[href]`: its text, a tab, its absolute target; `strip_query=true` drops each target's `?query` and `#fragment`, where shops keep their tracking, and `dedupe=true` keeps one line per target, in the order targets first appear, named by the first of its links with a name). `selector` limits the read to the elements a CSS selector matches. A call returns at most `max_chars` characters (1 to 30,000, counted as JavaScript counts them) starting at `offset`, with `total_chars` and, while more remains, `next_offset`. It reads the active tab of the focused browser window and only its top document. It needs CDP: without a connection the error has `reason: cdp_unavailable` and says how to launch the browser so that one exists; the two tools above work either way. The connection launch_app made is not needed for good: the CDP tools connect again to the session's port when there is no connection (a server reload, which every install causes, keeps none) or the kept one stops answering (#957), and `reason: cdp_unresponsive` means the browser answered on neither; `browser_navigate` then types the address and says why in `cdp_skipped`. It does not read `chrome://` or extension pages.
+- `browser_read` returns the page itself through CDP, without a save dialog: `format=text` (the text a reader sees, `innerText`; when Chrome has rendered under a quarter of the DOM's text, as on a results page that shows its results some time after load, the DOM's text instead, one block per line and without scripts, styles, templates or field values, with `text_source: dom` and `rendered_chars` in the result, #978), `html` (outer HTML without style sheets and without what scripts hold: code, and JSON data blocks, where a page keeps its state and tokens; only `application/ld+json` metadata stays), or `links` (one line per `a[href]`: its text, a tab, its absolute target; `strip_query=true` drops each target's `?query` and `#fragment`, where shops keep their tracking, and `dedupe=true` keeps one line per target, in the order targets first appear, named by the first of its links with a name). `selector` limits the read to the elements a CSS selector matches. A call returns at most `max_chars` characters (1 to 30,000, counted as JavaScript counts them) starting at `offset`, with `total_chars` and, while more remains, `next_offset`. It reads the active tab of the focused browser window and only its top document. It needs CDP: without a connection the error has `reason: cdp_unavailable` and says how to launch the browser so that one exists; the two tools above work either way. The connection launch_app made is not needed for good: the CDP tools connect again to the session's port when there is no connection (a server reload, which every install causes, keeps none) or the kept one stops answering (#957), and `reason: cdp_unresponsive` means the browser answered on neither in time, which says nothing about the page (#1115); `browser_navigate` then types the address and says why in `cdp_skipped`. It does not read `chrome://` or extension pages.
 
 `browser_read` reads the DOM only. It never reads `document.cookie`, `localStorage` or `sessionStorage`, and it returns no field's current value; in `html` the `value` attribute a page wrote on a password field is removed (also on a field that a "show password" switch turned into a text field, recognised by `autocomplete`, `name` or `id`, and inside a `<template>`). `format=links` lists every `a[href]` of the document, including links the accessibility tree leaves out (collapsed menus, links without a name), so it can list more targets than the tree does; every target the tree shows is in it.
 
@@ -187,6 +187,25 @@ A successful `org.kde.kwin.Script.run` response does not verify the resulting wi
 
 **Starting kwin-mcp from a sandboxed client.** A client that runs inside its own sandbox (for example a Codex worker under `bwrap`) starts the server with `NoNewPrivs=1`, as does anything that client starts in turn (a mux, its shims, a test runner). `session_start` works there: the server starts the session's namespaces in an order that needs no privilege from `exec` (see `src/netns_holder.rs`), inside the client's sandbox, with the same scope, limits and teardown. The session is built on what that sandbox sees, not on the host outside it. `session_start` still fails with `setting up uid map: Operation not permitted` or `cannot create the session's user and network namespaces` when the client's sandbox forbids nested user namespaces altogether (`bwrap --disable-userns`, a seccomp filter, `user.max_user_namespaces=0`); the error reports the settings it saw. Start the server outside such a sandbox: set the client's server command to `systemd-run --user --quiet --wait --pipe --collect /path/to/kwin-mcp --width 1920 --height 1080 …` (`--pipe` keeps the stdio transport; the unit runs from the user manager).
 
+**When the viewer ends.** The server watches the viewer's process and tells its end, with the time, the title of the active window, a picture of the whole screen (`viewer-end-TIME.png` beside `viewer.log`) and one of these reasons:
+
+| Reason | What happened |
+| --- | --- |
+| `closed_by_user` | The window was closed. |
+| `closed_by_agent` | `viewer_close`. |
+| `crashed` | The viewer failed, or another program ended it; `detail` has the error, exit status or signal. |
+| `connection_lost` | The viewer lost the session's picture, the connection to the session's machine, or the desktop it was on, and the session did not end with it. |
+| `session_ended` | The session stopped, expired or died, or its server exited. |
+| `not_reopened` | `viewer_open` closed a viewer that did not answer for a new one, and the new one did not open. |
+
+The agent hears it in three ways:
+
+- `viewer_open` returns `on_end.run_in_background_now`, the command `kwin-mcp --viewer-end SERVER_PID SESSION_ID`. It returns the moment the viewer ends and prints one line, for example `viewer: closed by the user at 5:52:10 PM, 2 s ago; on the screen: "Sign in"; picture: /…/viewer-end-1.png`. A client that tells its agent when a background command ends wakes an idle agent this way.
+- Every result and error of that session starts with the viewer's state, from `viewer_open` until `viewer_close`: `viewer: open since …`, or the line above. Structured results have it in `_viewer`. `clipboard_write target=host` also says when no viewer is open to paste into.
+- The client gets a `notifications/message` with logger `viewer`.
+
+When what the user waits for is ready after a viewer was closed, click its box, take a screenshot, and call `viewer_open` with `clipboard`: it fills this desktop's clipboard and then opens the window. When the clipboard cannot be filled, the viewer opens all the same and the result says why in `clipboard_error`.
+
 **Viewer on a host with no desktop.** `viewer_open` shows the session on the screen of the host the server runs on. When that host has no desktop session (a headless build or GPU box, or a worker that cannot reach one), it reports `unavailable` with the reason and a ready command: `kwin-viewer --remote HOST /tmp/kwin-mcp-<pid>-<n> WIDTH HEIGHT`. Run that command on the machine whose screen should show the session, inside its logged-in desktop session (from an SSH shell there it finds the user's `wayland-N` socket in `XDG_RUNTIME_DIR` or `/run/user/<uid>` by itself; with no live socket it says so). That machine must reach HOST over SSH without a prompt (`BatchMode=yes`, so key or agent authentication; a password prompt makes it fail immediately), and `kwin-viewer` must exist at the same path on HOST (set `KWIN_VIEWER_REMOTE_BIN` otherwise). The viewer shows the session and forwards input to it; closing it or stopping the session ends it. The server reaches the desktop even when logind lists no active Wayland session, as long as a live `wayland-N` socket is in the runtime directory.
 
 Pass `--autoclean` to remove the server-owned workdir and its disk-backed overlay cache after stop, failed start, timeout, transport close, launching-client death, or SIGTERM/SIGINT/SIGHUP. Cleanup repairs permissions only inside those directories and does not follow symlinks. If either removal fails, `session_stop` reports the failing path and keeps ownership for a retry. Without the flag, the workdir remains after stop. Because `host_shared_dir` is that workdir, files host tools wrote there are deleted with it; `session_start` reports `workdir_removed_on_stop: true` (and `ttl_minutes`) when this server runs with `--autoclean` or `--ttl`, so copy outputs elsewhere before `session_stop`.
@@ -216,6 +235,21 @@ With a network the listener binds the address this machine has in it and no othe
 Then pass `host` to `session_start` on the local server: a hostname or IP address with an optional `:port`, for example `{"host": "sentry"}` or `{"host": "192.168.1.20:47913"}`. The local server connects to that listener (one connection per host, reused by later starts), and the listener starts the desktop as its own child process exactly as a local `session_start` does. The returned `session_id` is the listener's; every later call with it is routed over the socket and its result returned unchanged. `session_list` gives each session a `host`: this machine's hostname for local sessions, the `name:port` passed to `session_start` for remote ones.
 
 Without `host`, or with `host: "local"`, the session runs on this machine.
+
+**The machine with the most room.** With a list of machines, a `session_start` without `host` goes to the one with the most room ([#1075](https://github.com/nm-z/kwin-mcp/issues/1075)). The list is `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/session-hosts.json`, and every machine can have the same one:
+
+```json
+{"daemon": "placement.sock",
+ "hosts": {"desk": "desk.lan", "rack": "rack.lan:47913"}}
+```
+
+`daemon` is the Unix socket of a daemon that knows the room of every machine, below `$XDG_RUNTIME_DIR` when the path is relative. `hosts` has the daemon's name of each machine and its address for `host`. kwin-mcp ranks nothing itself. It sends the daemon one line of JSON and reads one line. An answer has `"ok":true`, or `"ok":false` with `error`, one word, and `text`, one line for a person:
+
+- `{"v":1,"id":1,"op":"place","for":"kwin-mcp desktop","needs":{"memory_mib":1152,"cores":1}}` takes room for one desktop. `"target"` is added for one machine (`local` for this one), and `"not"` with the machines that did not answer. The answer names the machine, says whether it is this one, and has a lease and the numbers of all machines.
+- `{"v":1,"id":1,"op":"bind","lease":ID,"pid":PID}` ties the lease to the desktop, so its room is free again when the desktop ends. The kwin-mcp that runs the desktop says it to the daemon on its own machine, so a listener needs the list too.
+- `{"v":1,"id":1,"op":"end","lease":ID,"target":NAME}` gives back a lease that no desktop was started with.
+
+The result has `placement`: the machine, its numbers, and `why`. A session stays on this machine when it needs something of it (`host_browser_profile`, `host_secrets`, `host_write_paths`, `writable_paths`, `security_keys`), when `launch_app` starts it, or when the daemon gives no answer within 10 seconds. When no machine has room, nothing is started and the error has the numbers. A machine that `host` names is used even when it has no room.
 
 **Shared secret.** Both sides read `${XDG_CONFIG_HOME:-~/.config}/kwin-mcp/remote-secret`: one line of printable ASCII, in a regular file owned by the user with mode 0600. Copy the same file to every machine. The listener refuses to start when the file is missing, empty, or readable by group or others; it accepts only peers whose WebSocket handshake presents the secret (`Authorization: Bearer`, compared in constant time) and answers others with 401. The secret is never logged. The connection is plain `ws://`, so the secret and all session traffic cross the network unencrypted: bind a LAN address and do not expose the port beyond a trusted network.
 
@@ -449,8 +483,45 @@ owned desktops; the attachment response identifies the selected foreign desktop.
 Only stop an attached session when the user requests it. An exited owner or a
 stopped session cannot be revived by attachment.
 
-Nested mounts under HOME require separate overlays. Regular files directly in
-their ancestor directories are copied into the private session. For files larger
+### Mounts below HOME
+
+A session gets one overlay over HOME. The kernel refuses it when a mount lies
+below HOME (a network share, a FUSE mount, another overlay): a user namespace may
+not see what such a mount covers. Each folder beside the mounts then gets an
+overlay of its own, several hundred in a large HOME, and the kernel logs two lines
+for each.
+
+Root can end this once per machine by mounting HOME a second time, read-only and
+without the mounts below it, where kwin-mcp looks for it. The mounts themselves
+still show in the session, read-only as before. In a checkout of this repository:
+
+```bash
+unit=$(systemd-escape -p --suffix=mount /run/kwin-mcp/home)
+sed "s/USER/$USER/g" systemd/kwin-mcp-home.conf |
+    sudo install -m 644 /dev/stdin /etc/tmpfiles.d/kwin-mcp-home.conf
+sed "s|/home/USER|$HOME|" systemd/kwin-mcp-home.mount |
+    sudo install -m 644 /dev/stdin "/etc/systemd/system/$unit"
+sudo systemd-tmpfiles --create kwin-mcp-home.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now "$unit"
+```
+
+`home_overlays` in the `session_start` result says which way a session took. A
+session uses the view only while it is mounted, shows the same directory as HOME
+and has no mounts below it; otherwise each folder gets its overlay as described.
+No session sees the view itself.
+
+To undo it:
+
+```bash
+unit=$(systemd-escape -p --suffix=mount /run/kwin-mcp/home)
+sudo systemctl disable --now "$unit"
+sudo rm "/etc/systemd/system/$unit" /etc/tmpfiles.d/kwin-mcp-home.conf
+sudo systemctl daemon-reload
+```
+
+Without the view, regular files directly in the ancestor directories of a mount
+are copied into the private session. For files larger
 than 64 MiB, kwin-mcp first tries a copy-on-write reflink. If the filesystem cannot
 clone the file, it uses a read-only bind instead of copying its data during
 startup. Other files and directory overlays keep their existing write behavior.
@@ -791,7 +862,7 @@ A key plugged in or switched on while the session runs works in it at once, also
 
 ### Host socket exposure
 
-At `session_start`, active pathname sockets beneath `$HOME` and non-graphical user-runtime sockets are exposed automatically. Sockets owned by processes attached to the host display, desktop application scopes, input devices, or the desktop session slice remain isolated. Beneath `$HOME` such a socket is absent in the session, not replaced by a placeholder: a whiteout in the overlay's upper layer hides the name, so an application that looks for its single-instance socket (Zed's `zed-stable.sock`) sees no running instance, starts its own, and creates its own socket in the overlay ([#869](https://github.com/nm-z/kwin-mcp/issues/869)). Only where there is no overlay to hide it in (a `host_write_paths` directory, a read-only bind) is the name masked with `/dev/null`. The host's Avahi socket (`/run/avahi-daemon/socket`) is bound read-only when it exists, so `.local` names resolve in a session as on the host; it answers lookups only. Parent directories are mounted read-only, which prevents host file writes but does not restrict operations offered by each exposed socket protocol. Hidden parent mounts also expose sibling files through their internal `/run/kwin-mcp-host-sockets` paths, except the host session D-Bus socket and the `keyring` and `p11-kit` entries of the user runtime directory, which are masked and never exposed. Socket replacements at discovered names remain live; new socket names require a new session.
+At `session_start`, active pathname sockets beneath `$HOME` and non-graphical user-runtime sockets are exposed automatically. Sockets owned by processes attached to the host display, desktop application scopes, input devices, or the desktop session slice remain isolated. Beneath `$HOME` such a socket is absent in the session, not replaced by a placeholder: a whiteout in the overlay's upper layer hides the name, so an application that looks for its single-instance socket (Zed's `zed-stable.sock`) sees no running instance, starts its own, and creates its own socket in the overlay ([#869](https://github.com/nm-z/kwin-mcp/issues/869)). Only where there is no overlay to hide it in (a `host_write_paths` directory, a read-only bind) is the name masked with `/dev/null`. The host's Avahi socket (`/run/avahi-daemon/socket`) is bound read-only when it exists, so `.local` names resolve in a session as on the host; it answers lookups only. Parent directories are mounted read-only, which prevents host file writes but does not restrict operations offered by each exposed socket protocol. Hidden parent mounts also expose sibling files through their internal `/run/kwin-mcp-host-sockets` paths, except the host session D-Bus socket and the `keyring` and `p11-kit` entries of the user runtime directory, which are masked and never exposed. Socket replacements at discovered names remain live; new socket names require a new session. A folder or a masked socket that its program removes while the session starts is left out, and the session starts without it.
 
 ### Host visibility
 
@@ -901,6 +972,16 @@ holds more than 5,000 elements before the paste, or 20,000 after it, is not read
 the result says so at once. With `verify: false` the call
 returns once KWin has acknowledged the shortcut, for a caller that checks the
 field itself ([#1077](https://github.com/nm-z/kwin-mcp/issues/1077)).
+
+A terminal shows its text on screen only, so a paste into one is `unverified`.
+`delivery.method` says what is known ([#1111](https://github.com/nm-z/kwin-mcp/issues/1111)):
+`terminal` (it took the clipboard and opened no dialog), `paste_dialog` (it asks
+first; Konsole does so for control characters and for more than 8,000 characters),
+`paste_not_taken` (no application asked for the clipboard within 10 seconds),
+`terminal_unanswered`, or `terminal_unobserved` when it does not tell its windows or
+another program owns the clipboard. kwin-mcp asks the terminal after it took the clipboard, so
+a slow one gives the same answer later. A terminal without accessibility, such as
+xterm, is `paste_target_unobservable`.
 
 For a terminal command, paste without a trailing newline, inspect the terminal,
 and use `keyboard_key({"key":"Return"})` when you intend to execute it. Pasted
@@ -1501,9 +1582,15 @@ operations. If an operation is blocked in the kernel, cleanup retains ownership
 until that operation returns; it then stops preparation and removes the owned
 storage. Do not remove that storage manually while the operation still uses it.
 
-When sandbox startup fails, the response preserves available sandbox stderr
-before autoclean removes its log. Long logs include only a bounded tail and a
-truncation flag. The D-Bus readiness marker is published only after its socket
+When sandbox startup fails, the error ends with the last lines of the sandbox's
+stderr, at most 20 lines and 2 KiB, and names the file with the whole log. In
+those lines a file below `HOME` is named only where the line says why the sandbox
+ended; elsewhere it reads `~/…`. Every later call for the failed handle repeats
+the reason. That file is `${XDG_STATE_HOME:-~/.local/state}/kwin-mcp/failed-starts/SESSION_ID.log`,
+with file permissions `0600`. It has the last 1 MiB of the log and outlives the
+workdir and the server; the newest 20 are kept. The error data has the lines
+as `sandbox_stderr_tail`, the file as `sandbox_stderr_path`, which is null when
+nothing was written, and `sandbox_stderr_truncated`. The D-Bus readiness marker is published only after its socket
 exists; a sandbox that exits before a startup signal reports its exit status. A readiness timeout also reports the owned sandbox PID, its process state, and its kernel wait channel before cleanup. This distinguishes a stopped launcher from a running or blocked one even when stderr is empty. Only bounded process-state fields are captured; command lines and environments are not included.
 Run `ruby tests/startup_diagnostics_e2e.rb SERVER EVIDENCE` to exercise real
 D-Bus failures, noisy diagnostics, normal KWin startup, and cleanup.

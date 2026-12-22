@@ -1,0 +1,142 @@
+# Builds the commit once and runs clippy, fmt and the unit tests, and for master and for a
+# batch of branches every desktop case, each in a virtual machine of its own. A pull
+# request gets the desktop cases that a line `Cases: PATTERN` of its text names when it is
+# pushed to. source/ci/Makefile says how.
+name: desktop tests
+on:
+  pull_request:
+  push:
+    branches: [master, batch-*]
+permissions:
+  contents: read
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  machine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - id: kept
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: machine
+          key: machine-${{ hashFiles('source/ci/Dockerfile', 'source/ci/guest/**') }}
+          lookup-only: true
+      - if: steps.kept.outputs.cache-hit != 'true'
+        run: make -f source/ci/Makefile machine
+
+  programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      asked: ${{ steps.plan.outputs.asked }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: make -s -f source/ci/Makefile plan | tee -a "$GITHUB_OUTPUT"
+      - id: builder
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: builder.tar.zst
+          key: builder-${{ hashFiles('source/ci/Dockerfile') }}
+      - if: steps.builder.outputs.cache-hit != 'true'
+        run: make -f source/ci/Makefile builder
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo
+            target
+          key: programs-${{ hashFiles('source/Cargo.lock', 'source/ci/Dockerfile', 'source/ci/build.mk') }}
+      - run: make -f source/ci/Makefile programs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: |
+            programs.tar.zst
+            cases
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  check:
+    name: clippy and fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - id: builder
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: builder.tar.zst
+          key: builder-${{ hashFiles('source/ci/Dockerfile') }}
+      - if: steps.builder.outputs.cache-hit != 'true'
+        run: make -f source/ci/Makefile builder
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            cargo
+            target
+          key: check-${{ hashFiles('source/Cargo.lock', 'source/ci/Dockerfile', 'source/ci/build.mk') }}
+      - run: make -f source/ci/Makefile check
+
+  cases:
+    name: cases ${{ matrix.shard }}
+    needs: [machine, programs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.programs.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: machine
+          key: machine-${{ hashFiles('source/ci/Dockerfile', 'source/ci/guest/**') }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs}
+      - run: make -f source/ci/Makefile disk
+      - env:
+          CASES: ${{ needs.programs.outputs.asked }}
+        run: make -f source/ci/Makefile --jobs=2 --keep-going run SHARD=${{ matrix.shard }} SHARDS=${{ needs.programs.outputs.shards }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-${{ matrix.shard }}
+          path: |
+            results-*.tsv
+            failed
+            ran/**/log
+            ran/**/console
+          retention-days: 14
+          overwrite: true
+
+  summary:
+    needs: [programs, check, cases]
+    if: always() && needs.programs.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {path: source, persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: results-*, merge-multiple: true}
+      - run: echo 'clippy and fmt, ${{ needs.check.result }}' >> "$GITHUB_STEP_SUMMARY"
+      - env:
+          ASKED: ${{ needs.programs.outputs.asked }}
+        run: awk -f source/ci/summary.awk cases results-*.tsv >> "$GITHUB_STEP_SUMMARY"
