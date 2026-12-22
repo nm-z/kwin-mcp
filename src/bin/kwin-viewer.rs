@@ -17,7 +17,7 @@
 
 use async_tungstenite::tungstenite::Message;
 use kwin_mcp::clipboard::{
-    ClipContents, Clipboard, DISPATCH_POLL_INTERVAL, DispatchThread, Shutdown, text_contents,
+    Cause, ClipContents, Clipboard, DISPATCH_POLL_INTERVAL, DispatchThread, Shutdown, text_contents,
 };
 use kwin_mcp::viewer_stream::{ClipText, Header, Mode, ModeControl, Notice, Payload, Request};
 use kwin_mcp::{dsc, links, remote, viewer_stream};
@@ -49,6 +49,7 @@ use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_unstable_v
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::PhysicalKey;
+use winit::platform::wayland::WindowAttributesExtWayland;
 
 // Bindings ceilings — the wayland-protocols-plasma 0.3.12 XMLs cap here even
 // though the container's KWin advertises higher. Binding above a binding's
@@ -101,6 +102,8 @@ fn draws_unshown(ready: bool, waiting: bool, since_last_draw: Duration) -> bool 
 }
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 const VIEWER_STATUS_HEARTBEAT: Duration = Duration::from_secs(1);
+// The window's application ID: how a desktop, and keyboard_type in one, knows it.
+const APPLICATION_ID: &str = "kwin-viewer";
 const INITIAL_VIEWER_WIDTH: f64 = 1920.0;
 const INITIAL_VIEWER_HEIGHT: f64 = 1080.0;
 
@@ -290,8 +293,22 @@ fn held_modifier_names(held: &std::collections::BTreeSet<u32>) -> Vec<&'static s
 /// Atomically publish the viewer's lifecycle state: starting,
 /// ready (the first session frame's render graph was submitted successfully), closed, or failed.
 fn write_status(session: &std::path::Path, state: &str, detail: &str) {
+    publish_status(session, state, detail, None);
+}
+
+/// The last status of a viewer kwin-mcp started: how `result` and the first
+/// cause of its shutdown say it ended (#1081).
+fn write_end(session: &std::path::Path, shutdown: &Shutdown, result: &anyhow::Result<()>) {
+    let cause = shutdown.cause().map(Cause::name);
+    match result {
+        Ok(()) => publish_status(session, "closed", "viewer exited", cause),
+        Err(error) => publish_status(session, "failed", &format!("{error:#}"), cause),
+    }
+}
+
+fn publish_status(session: &std::path::Path, state: &str, detail: &str, cause: Option<&str>) {
     let temporary = session.join(format!("{VIEWER_STATUS_FILE}.tmp"));
-    let body = serde_json::json!({"state": state, "detail": detail, "pid": std::process::id(), "input_activity_reporting": true});
+    let body = serde_json::json!({"state": state, "detail": detail, "cause": cause, "pid": std::process::id(), "input_activity_reporting": true});
     if std::fs::write(&temporary, body.to_string()).is_ok() {
         let _ = std::fs::rename(&temporary, session.join(VIEWER_STATUS_FILE));
     }
@@ -439,11 +456,11 @@ impl Dispatch<ZkdeScreencastStreamUnstableV1, ()> for WlState {
             // instead of holding the window open on a stale frame.
             zs_stream::Event::Failed { error } => {
                 state.failed = Some(error);
-                state.shutdown.request();
+                state.shutdown.because(Cause::ConnectionLost);
             }
             zs_stream::Event::Closed => {
                 state.closed = true;
-                state.shutdown.request();
+                state.shutdown.because(Cause::ConnectionLost);
             }
             _ => {}
         }
@@ -1099,15 +1116,9 @@ fn main() -> anyhow::Result<()> {
             let session_dir = argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?;
             let session_path = std::path::PathBuf::from(&session_dir);
             write_status(&session_path, "starting", "");
-            let result = run(session_dir, argv);
-            match &result {
-                Ok(()) => write_status(
-                    &session_path,
-                    "closed",
-                    "viewer exited: window closed or session ended",
-                ),
-                Err(error) => write_status(&session_path, "failed", &format!("{error:#}")),
-            }
+            let shutdown = Shutdown::default();
+            let result = run(session_dir, argv, shutdown.clone());
+            write_end(&session_path, &shutdown, &result);
             result
         }
     }
@@ -1270,6 +1281,7 @@ impl SessionLink {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             Some(format!("{e:#}"));
+                        shutdown.because(Cause::ConnectionLost);
                     }
                     // Losing the video feed ends the viewer the same way a dead
                     // wayland connection does.
@@ -1336,7 +1348,13 @@ fn viewer_options(argv: impl Iterator<Item = String>) -> anyhow::Result<((u32, u
     Ok((size, before || after))
 }
 
-fn run(session_dir: String, argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
+// `shutdown` is one signal for the whole process. Every thread created here
+// watches it, and every one of them sets it when its own connection ends.
+fn run(
+    session_dir: String,
+    argv: impl Iterator<Item = String>,
+    shutdown: Shutdown,
+) -> anyhow::Result<()> {
     let (virt, frameless) = viewer_options(argv)?;
     let session_path = std::path::PathBuf::from(&session_dir);
     anyhow::ensure!(
@@ -1352,10 +1370,6 @@ fn run(session_dir: String, argv: impl Iterator<Item = String>) -> anyhow::Resul
 
     pipewire::init();
 
-    // One signal for the whole process. Every thread created below watches it,
-    // and every one of them sets it when its own connection ends.
-    let shutdown = Shutdown::default();
-
     // A server-initiated close (viewer_close, a session stop) sends SIGTERM.
     // Catch the stop signals so the window loop leaves through its ordered
     // teardown, which releases held keys, instead of the process dying and
@@ -1364,9 +1378,9 @@ fn run(session_dir: String, argv: impl Iterator<Item = String>) -> anyhow::Resul
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let shutdown = shutdown.clone();
         // SAFETY: Shutdown::request only does an atomic store.
-        if let Err(error) =
-            unsafe { signal_hook_registry::register(signal, move || shutdown.request()) }
-        {
+        if let Err(error) = unsafe {
+            signal_hook_registry::register(signal, move || shutdown.because(Cause::Signal))
+        } {
             eprintln!("kwin-viewer: cannot catch signal {signal}: {error}");
         }
     }
@@ -1533,7 +1547,8 @@ fn window_loop(
     let surface = Arc::new(Mutex::new(None::<vk::SurfaceFormatKHR>));
     let window = WindowBuilder::default()
         .window(|wa| {
-            wa.with_title(&initial_title)
+            wa.with_name(APPLICATION_ID, APPLICATION_ID)
+                .with_title(&initial_title)
                 .with_inner_size(initial_size)
                 .with_decorations(!frameless)
         })
@@ -1814,7 +1829,7 @@ fn window_loop(
                 if let Some(dir) = status_dir {
                     write_status(dir, "closed", "host window closed");
                 }
-                shutdown.request();
+                shutdown.because(Cause::WindowClosed);
             }
             if let WindowEvent::Resized(size) = event {
                 resized.set(Some((*size, Instant::now())));
@@ -3724,15 +3739,9 @@ fn run_stream(mut argv: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let status_dir = PathBuf::from(argv.next().ok_or_else(|| anyhow::anyhow!(USAGE))?);
     let frameless = argv.next().as_deref() == Some("--frameless");
     write_status(&status_dir, "starting", "connecting to the session's host");
-    let result = stream_viewer(&authority, &status_dir, frameless);
-    match &result {
-        Ok(()) => write_status(
-            &status_dir,
-            "closed",
-            "viewer exited: window closed or stream ended",
-        ),
-        Err(error) => write_status(&status_dir, "failed", &format!("{error:#}")),
-    }
+    let shutdown = Shutdown::default();
+    let result = stream_viewer(&authority, &status_dir, frameless, shutdown.clone());
+    write_end(&status_dir, &shutdown, &result);
     result
 }
 
@@ -4126,6 +4135,7 @@ fn stream_viewer(
     authority: &str,
     status_dir: &std::path::Path,
     frameless: bool,
+    shutdown: Shutdown,
 ) -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
     ensure_host_display()?;
@@ -4151,7 +4161,6 @@ fn stream_viewer(
     let sender_clipboard = clipboard_text_bytes;
 
     let title = Arc::new(Mutex::new(first_title));
-    let shutdown = Shutdown::default();
     let mailbox: FrameMailbox = Arc::new((Mutex::new(None), Condvar::new()));
     let stats = Arc::new(StreamStats::default());
     path.write(status_dir);
@@ -4460,7 +4469,8 @@ fn stream_viewer(
                     break;
                 }
             }
-            shutdown.request();
+            // Every way out of the loop but a shutdown is the end of the stream.
+            shutdown.because(Cause::ConnectionLost);
         })?;
     }
     {
@@ -4640,7 +4650,7 @@ impl OpSink {
                         "kwin-viewer: stream: the session's host took none of {STREAM_INPUT_QUEUE} input records; closing"
                     );
                 }
-                shutdown.request();
+                shutdown.because(Cause::ConnectionLost);
             }
         }
     }
