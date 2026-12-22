@@ -3432,6 +3432,7 @@ impl Eis {
     }
 
     fn from_fd(fd: std::os::fd::OwnedFd) -> anyhow::Result<Self> {
+        use std::os::fd::AsFd;
         let stream = std::os::unix::net::UnixStream::from(fd);
         let context = reis::ei::Context::new(stream)?;
         let resp = reis::handshake::ei_handshake_blocking(
@@ -3448,12 +3449,6 @@ impl Eis {
         let (mut abs, mut bt, mut sc, mut kb) = (None, None, None, None);
         let deadline = std::time::Instant::now() + EIS_NEGOTIATION_TIMEOUT;
         loop {
-            if dev.is_some() && kb.is_some() {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                anyhow::bail!("EIS negotiation timed out");
-            }
             context.read()?;
             while let Some(pending) = context.pending_event() {
                 match pending {
@@ -3531,7 +3526,21 @@ impl Eis {
                     | reis::event::EiEvent::TouchCancel(_) => {}
                 }
             }
-            std::thread::sleep(EIS_NEGOTIATION_POLL);
+            if dev.is_some() && kb.is_some() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                anyhow::bail!("EIS negotiation timed out");
+            }
+            // KWin answers each round at once, so wait for the answer and not
+            // for a fixed time (#1095).
+            let mut fds = [nix::poll::PollFd::new(
+                context.as_fd(),
+                nix::poll::PollFlags::POLLIN,
+            )];
+            let wait = u16::try_from(left.as_millis()).unwrap_or(u16::MAX);
+            let _ = nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(wait));
         }
         Ok(Self {
             audit: None,
@@ -4505,6 +4514,40 @@ fn descriptors_hidden(readable: usize, refused: usize) -> bool {
     refused > readable
 }
 
+/// Where root can mount HOME without the mounts below it
+/// (`systemd/kwin-mcp-home.mount`). The kernel refuses an overlay over a
+/// directory that has mounts below it to a user namespace, which may not see
+/// what they cover; over this view one overlay is enough (#1094).
+const HOME_VIEW: &str = "/run/kwin-mcp/home";
+
+/// [`HOME_VIEW`], which a test may put elsewhere.
+fn home_view_path() -> PathBuf {
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("KWIN_MCP_TEST_HOME_VIEW")
+    {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(HOME_VIEW)
+}
+
+/// Whether both paths lead to one directory.
+fn same_directory(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+    };
+    identity(left).is_some_and(|directory| identity(right) == Some(directory))
+}
+
+/// Whether `view` is a mount of `target` that has no mounts below it. An
+/// unmounted view leaves its mount point behind, which is another directory.
+fn is_home_view(target: &Path, view: &Path, mounts: &[procfs::process::MountInfo]) -> bool {
+    mounts.iter().any(|mount| mount.mount_point == view)
+        && mount_descendants(mounts, view).is_empty()
+        && same_directory(target, view)
+}
+
 fn mount_descendants(mounts: &[procfs::process::MountInfo], path: &Path) -> Vec<PathBuf> {
     let mut descendants: Vec<PathBuf> = mounts
         .iter()
@@ -4860,6 +4903,33 @@ impl OverlayPlan {
         ))
     }
 
+    /// How HOME is laid out in the session, for the session_start result.
+    fn home_layout(&self, target: &Path) -> String {
+        match self
+            .overlays
+            .iter()
+            .find(|overlay| overlay.destination == target)
+        {
+            Some(overlay) if overlay.lower == target => "one overlay".to_owned(),
+            Some(overlay) => format!("one overlay, over the view {}", overlay.lower.display()),
+            None => format!(
+                "{} overlays, since mounts lie below HOME and no view of it is mounted at {HOME_VIEW}",
+                self.overlays.len()
+            ),
+        }
+    }
+
+    /// The view of HOME the plan was made with, once it no longer shows HOME.
+    fn lost_home_view(&self) -> Option<&Path> {
+        let view = home_view_path();
+        self.overlays
+            .iter()
+            .find(|overlay| {
+                overlay.lower == view && !same_directory(&overlay.lower, &overlay.destination)
+            })
+            .map(|overlay| overlay.lower.as_path())
+    }
+
     fn add_bwrap_args(
         &self,
         command: &mut std::process::Command,
@@ -4877,12 +4947,12 @@ impl OverlayPlan {
         }
         // The plan is made seconds before bwrap runs. HOME entries that vanished
         // since (lock directories such as ~/.claude.json.lock) would make bwrap
-        // fail, so skip them; their staging stub stays an empty directory.
-        for overlay in self
-            .overlays
-            .iter()
-            .filter(|overlay| std::fs::symlink_metadata(&overlay.lower).is_ok())
-        {
+        // fail, so skip them; their staging stub stays an empty directory. The
+        // overlay over HOME itself is never skipped: without it the session
+        // would get the host's own files.
+        for overlay in self.overlays.iter().filter(|overlay| {
+            overlay.destination == target || std::fs::symlink_metadata(&overlay.lower).is_ok()
+        }) {
             overlay.add_bwrap_args(command);
         }
         for path in &self.read_only_binds {
@@ -5606,13 +5676,19 @@ fn prepare_overlay_plan(
     live_databases: &[PathBuf],
 ) -> anyhow::Result<OverlayPlan> {
     let excluded_mounts = mount_descendants(mounts, target);
-    if excluded_mounts.is_empty() {
+    let view = home_view_path();
+    let lower = if excluded_mounts.is_empty() {
+        Some(target.to_path_buf())
+    } else {
+        is_home_view(target, &view, mounts).then_some(view)
+    };
+    if let Some(lower) = lower {
         let upper = session_tmp.join("overlay-upper");
         let work = session_tmp.join("overlay-work");
         std::fs::create_dir_all(&upper)?;
         std::fs::create_dir_all(&work)?;
         let overlay = OverlayMount {
-            lower: target.to_path_buf(),
+            lower,
             upper,
             work,
             destination: target.to_path_buf(),
@@ -5621,7 +5697,7 @@ fn prepare_overlay_plan(
             host_write_paths: host_write_paths.to_vec(),
             staging_root: None,
             overlays: vec![overlay],
-            read_only_binds: Vec::new(),
+            read_only_binds: excluded_mounts,
             socket_binds: Vec::new(),
             graphical_socket_paths: Vec::new(),
             absent_socket_paths: Vec::new(),
@@ -19456,6 +19532,13 @@ impl KwinMcp {
                 pre_overlay_binds.push((exe.clone(), real.clone()));
             }
         }
+        if let Some(view) = overlay_plan.lost_home_view() {
+            let message = format!(
+                "the view of HOME at {} was unmounted while the session was starting; start the session again",
+                view.display()
+            );
+            return cleanup_err(message, &mut startup);
+        }
         overlay_plan.add_bwrap_args(&mut cmd, &overlay_target, &pre_overlay_binds);
         let kwinrc_str = kwinrc_path.display().to_string();
         let kdeglobals_str = kdeglobals_path.display().to_string();
@@ -20174,6 +20257,7 @@ impl KwinMcp {
             "height": screen_h,
             "viewer": viewer,
             "browser_profile": browser_profile_label(host_browser_profile),
+            "home_overlays": overlay_plan.home_layout(&overlay_target),
             "chrome_profiles": chrome_profiles,
             "cookie_errors": cookie_errors,
             "host_access": host_access,
@@ -37151,7 +37235,7 @@ mod chrome_profile_tests {
 
 #[cfg(test)]
 mod session_reach_tests {
-    use super::{mdns_socket_bind, prepare_overlay_plan};
+    use super::{is_home_view, mdns_socket_bind, prepare_overlay_plan};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
 
@@ -37160,6 +37244,57 @@ mod session_reach_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root)?;
         Ok(root)
+    }
+
+    #[test]
+    fn a_view_of_home_is_a_mount_of_home_without_mounts_below_it() -> anyhow::Result<()> {
+        let root = scratch("home-view")?;
+        let (home, view, other) = (root.join("home"), root.join("view"), root.join("other"));
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&other)?;
+        // A link stands in for the mount, which leads to the same directory.
+        std::os::unix::fs::symlink(&home, &view)?;
+        let mounted = |path: &std::path::Path| {
+            procfs::process::MountInfo::from_line(&format!(
+                "40 30 8:1 / {} ro,relatime - ext4 /dev/sda1 rw",
+                path.display()
+            ))
+        };
+        assert!(is_home_view(&home, &view, &[mounted(&view)?]));
+        assert!(!is_home_view(&home, &view, &[]), "nothing is mounted there");
+        assert!(
+            !is_home_view(&home, &view, &[mounted(&view)?, mounted(&view.join("a"))?]),
+            "the kernel would refuse an overlay over it"
+        );
+        assert!(
+            !is_home_view(&home, &other, &[mounted(&other)?]),
+            "a mount of another directory, or an unmounted view's empty mount point"
+        );
+        assert!(!is_home_view(&home, &root.join("absent"), &[]));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_mount_below_home_splits_the_overlay_only_without_a_view() -> anyhow::Result<()> {
+        let root = scratch("split")?;
+        let (home, twin) = (root.join("home"), root.join("twin"));
+        for entry in 0..20 {
+            std::fs::create_dir_all(home.join(format!("entry-{entry}/below")))?;
+        }
+        let whole = prepare_overlay_plan(&home, &twin, &[], &[], &[], &[])?;
+        assert_eq!(whole.overlays.len(), 1);
+        assert_eq!(whole.home_layout(&home), "one overlay");
+        let mount = procfs::process::MountInfo::from_line(&format!(
+            "40 30 0:50 / {} rw,relatime - tmpfs none rw",
+            home.join("entry-7/below").display()
+        ))?;
+        let split = prepare_overlay_plan(&home, &twin, &[mount], &[], &[], &[])?;
+        assert_eq!(split.overlays.len(), 19, "one for each other entry");
+        assert!(split.home_layout(&home).starts_with("19 overlays"));
+        assert!(split.lost_home_view().is_none());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

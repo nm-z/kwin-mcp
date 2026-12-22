@@ -1,0 +1,15 @@
+# HOME without the mounts below it, read-only, for kwin-mcp (README, "Mounts below
+# HOME"). Root installs it once, under the name that systemd wants for its path:
+#   /etc/systemd/system/run-kwin\x2dmcp-home.mount
+# "private" keeps mounts that appear below HOME later out of it.
+[Unit]
+Description=HOME without the mounts below it, for kwin-mcp sessions
+
+[Mount]
+What=/home/USER
+Where=/run/kwin-mcp/home
+Type=none
+Options=bind,ro,private
+
+[Install]
+WantedBy=multi-user.target
