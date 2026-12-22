@@ -7278,7 +7278,7 @@ fn check_live_idle_expiry(block_cleanup: bool) {
         .join(runtime.file_name().expect("workdir name"));
     let log = client
         .home
-        .join(".local/state/kwin-mcp/session-lifecycle.jsonl");
+        .join(".local/state/kwin-mcp/session-lifecycle-v2.jsonl");
     let blocker = block_cleanup.then(|| CleanupBlocker::create(disk.join("synthetic-root-owned")));
     let deadline = Instant::now() + Duration::from_secs(85);
     let mut request = 3;

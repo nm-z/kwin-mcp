@@ -134,6 +134,21 @@ through ordinary HTML form POSTs to a local Ruby fixture. It also verifies that
 a generated-secret selection returns only protected/unverified paste metadata.
 The fixture submits no external form and cleans up its own desktop.
 
+`tests/memory_pressure_e2e.rs` checks that an idle desktop outlives a memory stall
+(#1066). A Chrome tab holds hundreds of MiB and a draft; a job outside the session then
+takes more RAM than is free, while a watchdog ends every session after 1 s of stall in
+2 s. The cases are a host low on RAM, a host with RAM to spare, and one so short of it
+that the desktop is frozen. That one comes twice: with a job that starts 45 s after the
+last request, and with one that waits until the desktop is in swap. A desktop that is
+still being written when the RAM runs out is lost, so the first depends on the speed of
+the swap. A last case uses up RAM and swap and checks that one of three desktops is
+stopped for it. They refuse to run on a machine with 6 GiB of RAM or more: boot a
+virtual machine with 2432 MiB, 4 GiB of swap on a disk of its own, KWin, Chrome, a
+compiler and passwordless sudo, and run the test binary there as the user of a systemd
+session, with `--test-threads=1`. With the server of 3a7f43a and
+`KWIN_MCP_E2E_EXPECT=ended` the first four check that the same job ended the desktop
+before. No case covers several servers on one host.
+
 The Rust lifecycle harness and Ruby fixtures use `KWIN_MCP_TEST_TMPDIR`,
 then `TMPDIR`, then `/var/tmp` as the fixture parent. The lifecycle harness
 creates a unique private HOME there and removes it when the client is dropped.
@@ -171,7 +186,7 @@ and checks a window, a screenshot, the session's network and files, and that
 KWIN_MCP_E2E=1 cargo test --test no_new_privs_e2e -- --ignored --test-threads=1
 ```
 
-## How sessions end (#867, #868, #879, #893, #899)
+## How sessions end (#867, #868, #879, #893, #899, #1150)
 
 `session_end_reports_e2e.rs` starts real desktops and ends them the ways the
 reports describe:
@@ -193,6 +208,15 @@ systemd-run --user --quiet --wait --pipe --collect --same-dir -p RuntimeMaxSec=9
   exited owner;
 - the owner re-executes while another server forwards calls to it: the running
   call finishes first and the next one is retried;
+- a call is forwarded while the owner refuses it for longer than 8 seconds of a
+  re-execution, and arrives; an owner stopped by SIGSTOP takes the connection and
+  answers nothing, and the caller is told so within 10 seconds;
+- a server re-executes itself (#1150) with a frozen desktop, which it resumes
+  before; into an image that finds one frozen; and with a compositor stopped by
+  SIGSTOP beside one that runs. The running desktop is served, also for a call that
+  another server forwards while the new image still waits; the other is listed
+  as `unreachable` with nothing of it removed, also after a second re-execution,
+  comes back when its compositor goes on, and can be stopped when it does not;
 - the desktop whose clipboard a server filled ends: an update still reaches that
   server (#1127);
 - `session_stop` with a stopped compositor, with processes that ignore
