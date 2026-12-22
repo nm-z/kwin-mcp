@@ -4,8 +4,12 @@
 //!   mdns_names (#864) `.local` names resolve in a session as they do on the host
 //!   absent_host_socket (#869) a host application's single-instance socket is absent in a
 //!                 session, not masked, so the session's own instance starts
-//!   session_keyring (#870) Secret Service clients get a session-local keyring holding the
-//!                 host's unlocked items; a locked collection is left alone
+//!   session_keyring (#870) Secret Service clients get a session-local keyring, holding the
+//!                 host's unlocked items when they were asked for; a locked collection is
+//!                 left alone
+//!   only_the_browser_key_is_copied (#1071) a session is given the browser's storage key and
+//!                 nothing else of the host's wallet and keyring, and its browser is still
+//!                 signed in; `_without_kwalletd` reads the wallet the second way
 //!   renamed_element (#891) the element search and accessibility_tree agree on names and
 //!                 roles, also after the page renamed the element
 //!   concurrent_localhost (#862) two sessions started together both reach host servers
@@ -185,10 +189,16 @@ impl Server {
     }
 
     fn start_session(&mut self) -> Value {
-        let started = self.data(
-            "session_start",
-            json!({"width":1280, "height":800, "startup_timeout_seconds":120}),
-        );
+        self.start_session_with(&json!({}))
+    }
+
+    /// Start a session with `more` arguments beside this file's usual ones.
+    fn start_session_with(&mut self, more: &Value) -> Value {
+        let mut arguments = json!({"width":1280, "height":800, "startup_timeout_seconds":120});
+        for (name, value) in more.as_object().into_iter().flatten() {
+            arguments[name] = value.clone();
+        }
+        let started = self.data("session_start", arguments);
         self.session = Some(
             started["session_id"]
                 .as_str()
@@ -201,6 +211,11 @@ impl Server {
                 .expect("host_shared_dir"),
         );
         started
+    }
+
+    fn stop_session(&mut self) {
+        self.data("session_stop", json!({}));
+        self.session = None;
     }
 
     /// Run `script` with bash inside the session and return what it printed.
@@ -521,6 +536,21 @@ impl KeyringFixture {
         child.wait().expect("secret-tool").success()
     }
 
+    /// Whether a program on the fixture's bus has the name.
+    fn owns(&self, name: &str) -> bool {
+        output_of(self.command("busctl").args([
+            &format!("--address={}", self.address),
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            "s",
+            name,
+        ]))
+        .1 == "b true"
+    }
+
     /// Whether the fixture's default collection is locked, read without a
     /// call that could ask for it to be unlocked.
     fn locked(&self) -> String {
@@ -552,7 +582,7 @@ fn session_keyring() {
     let host_bus = [("KWIN_MCP_SECRET_SERVICE_ADDRESS", keyring.address.as_str())];
     {
         let mut server = Server::start(&host_bus);
-        let started = server.start_session();
+        let started = server.start_session_with(&json!({"host_secrets":true}));
         assert_eq!(
             started["secrets"]["mode"], "session-local copy",
             "{started}"
@@ -613,7 +643,7 @@ fn session_keyring() {
     );
     assert_eq!(keyring.locked(), "b true");
     let mut server = Server::start(&host_bus);
-    let started = server.start_session();
+    let started = server.start_session_with(&json!({"host_secrets":true}));
     assert_eq!(
         started["secrets"]["mode"], "session-local, empty",
         "{started}"
@@ -640,6 +670,390 @@ fn session_keyring() {
         "b true",
         "the host collection was unlocked"
     );
+}
+
+/// Values of the made-up wallet and keyring. A failing case names what a
+/// session was given, never the value.
+const MADE_UP: [(&str, &str); 4] = [
+    ("a wallet entry", "made-up-entry-7f3a"),
+    ("another program's storage key", "made-up-program-key-91c2"),
+    (
+        "an entry beside the browser's key",
+        "made-up-neighbour-5d08",
+    ),
+    ("a keyring item", "host-secret"),
+];
+/// The sign-in cookie of the test site.
+const SIGN_IN: &str = "made_up_sign_in=yes";
+
+/// KWallet's own services on the fixture's bus, with an unlocked wallet.
+struct WalletFixture<'a> {
+    bus: &'a KeyringFixture,
+    handle: String,
+    _services: [Fixture; 2],
+}
+
+impl<'a> WalletFixture<'a> {
+    fn start(bus: &'a KeyringFixture) -> Self {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let data = bus.directory.join("home/.local/share/kwalletd");
+        let config = bus.directory.join("home/.config");
+        std::fs::create_dir_all(&data).expect("wallet directory");
+        std::fs::create_dir_all(&config).expect("wallet configuration directory");
+        std::fs::write(data.join("kdewallet.salt"), [7u8; 56]).expect("wallet salt");
+        std::fs::write(
+            config.join("kwalletrc"),
+            "[Wallet]\nEnabled=true\nFirst Use=false\nPrompt on Open=false\nClose When Idle=false\n",
+        )
+        .expect("wallet configuration");
+        // ksecretd takes the wallet's key the way a login hands it over: from a
+        // descriptor, then its environment from a socket. No password is asked.
+        let key = bus.directory.join("wallet-key");
+        std::fs::write(&key, [42u8; 56]).expect("made-up wallet key");
+        let login = bus.directory.join("run/login");
+        let listener = UnixListener::bind(&login).expect("login socket");
+        let log = bus.directory.join("wallet.log");
+        let service = |program: &str| {
+            let mut command = bus.command(program);
+            command
+                .env("QT_QPA_PLATFORM", "offscreen")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("LOG", &log);
+            command
+        };
+        let backend = Fixture(
+            service("bash")
+                .args([
+                    "-c",
+                    "exec ksecretd --pam-login 3 4 3<&0 4<&1 >>\"$LOG\" 2>&1 </dev/null",
+                ])
+                .env("PAM_KWALLET5_LOGIN", &login)
+                .stdin(std::fs::File::open(&key).expect("wallet key"))
+                .stdout(Stdio::from(OwnedFd::from(listener)))
+                .spawn()
+                .expect("spawn ksecretd"),
+        );
+        UnixStream::connect(&login)
+            .and_then(|mut stream| stream.write_all(b"QT_QPA_PLATFORM=offscreen\n"))
+            .expect("finish the login");
+        wait_until(30, "the made-up wallet to open", || {
+            bus.owns("org.kde.ksecretd").then_some(())
+        });
+        let frontend = Fixture(
+            service("bash")
+                .args(["-c", "exec kwalletd6 >>\"$LOG\" 2>&1"])
+                .spawn()
+                .expect("spawn kwalletd6"),
+        );
+        wait_until(30, "kwalletd6", || {
+            bus.owns("org.kde.kwalletd6").then_some(())
+        });
+        let mut wallet = Self {
+            bus,
+            handle: String::new(),
+            _services: [backend, frontend],
+        };
+        wallet.handle = wait_until(30, "a wallet handle", || {
+            let opened = wallet.call("open", "sxs", &["kdewallet", "0", "fixture"])?;
+            let handle = opened.strip_prefix("i ")?.to_owned();
+            (!handle.starts_with('-')).then_some(handle)
+        });
+        wallet
+    }
+
+    fn call(&self, method: &str, signature: &str, arguments: &[&str]) -> Option<String> {
+        let (answered, reply) = output_of(
+            self.bus
+                .command("busctl")
+                .arg(format!("--address={}", self.bus.address))
+                .args([
+                    "call",
+                    "org.kde.kwalletd6",
+                    "/modules/kwalletd6",
+                    "org.kde.KWallet",
+                    method,
+                    signature,
+                ])
+                .args(arguments),
+        );
+        answered.then_some(reply)
+    }
+
+    fn write(&self, folder: &str, entry: &str, value: &str) {
+        self.call("createFolder", "iss", &[&self.handle, folder, "fixture"]);
+        let written = self.call(
+            "writePassword",
+            "issss",
+            &[&self.handle, folder, entry, value, "fixture"],
+        );
+        assert_eq!(written.as_deref(), Some("i 0"), "write {folder}/{entry}");
+    }
+
+    fn has(&self, folder: &str, entry: &str) -> bool {
+        self.call(
+            "hasEntry",
+            "isss",
+            &[&self.handle, folder, entry, "fixture"],
+        )
+        .is_some_and(|reply| reply == "b true")
+    }
+}
+
+/// The paths a site was asked for, each with whether the sign-in cookie came
+/// with the request.
+type Visits = std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+
+/// A site that signs a browser in with a cookie at `/signin` and says on every
+/// other page whether the browser is signed in. Returns its port and its visits.
+fn serve_sign_in() -> (u16, Visits) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test site");
+    let port = listener.local_addr().expect("test site address").port();
+    let visits = Visits::default();
+    let seen = visits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let path = lines
+                    .next()
+                    .and_then(|line| line.split(' ').nth(1).map(str::to_owned))
+                    .unwrap_or_default();
+                let signed_in = lines
+                    .take_while(|line| !line.is_empty())
+                    .any(|line| line.contains(SIGN_IN));
+                let cookie = if path == "/signin" {
+                    format!("Set-Cookie: {SIGN_IN}; Max-Age=86400; Path=/; HttpOnly\r\n")
+                } else {
+                    String::new()
+                };
+                seen.lock().expect("visits").push((path, signed_in));
+                let title = if signed_in { "Signed in" } else { "Signed out" };
+                let body = format!("<!doctype html><title>{title}</title><h1>{title}</h1>");
+                let _ = write!(
+                    &stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (port, visits)
+}
+
+/// #1071: with real KWallet services and a real gnome-keyring standing in for
+/// the host's, all holding made-up values, a session gets the browser's storage
+/// key and no other item, and the browser copy is still signed in.
+fn only_the_browser_key(without_kwalletd: bool) {
+    require_e2e();
+    // Every server on this machine shares the note that kwalletd6 did not answer,
+    // and a session started within a minute of it reads the wallet the second way.
+    let note = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR"))
+        .join("kwin-mcp/kwalletd-unreachable");
+    let start = |server: &mut Server, arguments: &Value| {
+        for _ in 0..5 {
+            let _ = std::fs::remove_file(&note);
+            let started = server.start_session_with(arguments);
+            let second_way = started["wallet"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("read from ksecretd"));
+            if second_way == without_kwalletd {
+                return started;
+            }
+            server.stop_session();
+        }
+        panic!("no session read the wallet the way this case tests");
+    };
+    let host = KeyringFixture::start();
+    let wallet = WalletFixture::start(&host);
+    let home = host.directory.join("home");
+    let (port, visits) = serve_sign_in();
+    let visited = |path: &str| {
+        visits
+            .lock()
+            .expect("visits")
+            .iter()
+            .rev()
+            .find(|(visited, _)| visited == path)
+            .map(|(_, signed_in)| *signed_in)
+    };
+
+    // The user signs in to the site with Chrome on the host.
+    let display = host.directory.join("display");
+    let _screen = Fixture(
+        host.command("Xvfb")
+            .args([
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                "1280x800x24",
+                "-nolisten",
+                "tcp",
+            ])
+            .stdout(std::fs::File::create(&display).expect("display number file"))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Xvfb"),
+    );
+    let number = wait_until(20, "the host's screen", || {
+        let text = std::fs::read_to_string(&display).ok()?;
+        text.ends_with('\n').then(|| text.trim().to_owned())
+    });
+    let mut browser = Fixture(
+        host.command("google-chrome-stable")
+            .env("DISPLAY", format!(":{number}"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .args([
+                "--password-store=kwallet6",
+                "--ozone-platform=x11",
+                "--no-first-run",
+                "--no-default-browser-check",
+                &format!("http://127.0.0.1:{port}/signin"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the host's Chrome"),
+    );
+    wait_until(60, "the host's sign-in", || visited("/signin"));
+    let cookies = home.join(".config/google-chrome/Default");
+    let stored = |marker: &[u8]| {
+        [
+            "Cookies",
+            "Cookies-wal",
+            "Cookies-journal",
+            "Network/Cookies",
+        ]
+        .iter()
+        .filter_map(|name| std::fs::read(cookies.join(name)).ok())
+        .any(|bytes| bytes.windows(marker.len()).any(|window| window == marker))
+    };
+    // Chrome writes a new cookie to its database within half a minute.
+    wait_until(60, "the host's Chrome to keep the sign-in", || {
+        stored(b"made_up_sign_in").then_some(())
+    });
+    assert!(
+        wallet.has("Chrome Keys", "Chrome Safe Storage") && stored(b"v11"),
+        "the host's Chrome did not encrypt its profile with a key from the wallet"
+    );
+    let _ = Command::new("kill")
+        .arg(browser.0.id().to_string())
+        .status();
+    wait_until(30, "the host's Chrome to exit", || {
+        browser.0.try_wait().ok().flatten()
+    });
+
+    let [entry, program, neighbour, _keyring] = MADE_UP.map(|(_, value)| value);
+    wallet.write("Made Up", "entry", entry);
+    wallet.write("Made Up Keys", "Made Up Safe Storage", program);
+    wallet.write("Chrome Keys", "neighbour", neighbour);
+
+    let mut environment = vec![("DBUS_SESSION_BUS_ADDRESS", host.address.as_str())];
+    if without_kwalletd {
+        environment.push(("KWIN_MCP_WALLET_FROM_SECRET_SERVICE", "1"));
+    }
+    let mut server = Server::start_in(home.clone(), &environment);
+    // Everything of the host's that a program in the session is given.
+    let given = format!(
+        "wallet() {{ busctl --user call org.kde.kwalletd6 /modules/kwalletd6 org.kde.KWallet \"$@\" 2>/dev/null; }}\n\
+         handle=$(wallet open sxs kdewallet 0 probe | cut -d' ' -f2)\n\
+         wallet readPassword isss \"$handle\" 'Made Up' entry probe\n\
+         wallet readPassword isss \"$handle\" 'Made Up Keys' 'Made Up Safe Storage' probe\n\
+         wallet readPassword isss \"$handle\" 'Chrome Keys' neighbour probe\n\
+         echo \"browser key: $(wallet hasEntry isss \"$handle\" 'Chrome Keys' 'Chrome Safe Storage' probe)\"\n\
+         {LOOKUP_HOST}; echo\n\
+         echo \"files: $(ls -A ~/.local/share/keyrings ~/.local/share/kwalletd | grep -c '[^:]$')\""
+    );
+    let leaked = |printed: &str| -> Vec<&str> {
+        MADE_UP
+            .iter()
+            .filter(|(_, value)| printed.contains(value))
+            .map(|(what, _)| *what)
+            .collect()
+    };
+
+    // A session on empty profiles is given nothing, the browser's key included (#1070).
+    let limits = json!({"memory_high":2, "memory_max":3});
+    let started = server.start_session_with(&limits);
+    let printed = server.shell(&given);
+    assert_eq!(
+        leaked(&printed),
+        Vec::<&str>::new(),
+        "a session that asked for nothing was given items of the host"
+    );
+    assert!(
+        printed.contains("browser key: b false") && printed.contains("files: 0"),
+        "a session that asked for nothing was given the browser's key or the wallet's files"
+    );
+    assert_eq!(started["wallet"]["mode"], "empty", "{started}");
+    assert_eq!(started["secrets"]["items"], 0, "{started}");
+    server.stop_session();
+
+    // Copies of the browser profiles come with the key they are encrypted with.
+    let mut copies = limits.clone();
+    copies["host_browser_profile"] = json!(true);
+    let started = start(&mut server, &copies);
+    let printed = server.shell(&given);
+    assert_eq!(
+        leaked(&printed),
+        Vec::<&str>::new(),
+        "a session was given items of the host"
+    );
+    assert!(
+        printed.contains("files: 0"),
+        "a session was given the wallet's or the keyring's files"
+    );
+    assert!(
+        printed.contains("browser key: b true"),
+        "the session has no storage key for its browser"
+    );
+    assert_eq!(started["wallet"]["mode"], "browser keys only", "{started}");
+    assert_eq!(started["wallet"]["entries"], 1, "{started}");
+    assert_eq!(started["secrets"]["items"], 0, "{started}");
+    // The browser copy is signed in where the user signed in on the host.
+    server.data(
+        "launch_app",
+        json!({"command": format!("google-chrome-stable http://127.0.0.1:{port}/account"),
+               "window_timeout_seconds":60}),
+    );
+    assert!(
+        wait_until(60, "the session's Chrome to ask for the page", || visited(
+            "/account"
+        )),
+        "the session's Chrome is signed out"
+    );
+    server.stop_session();
+
+    // A caller that asks for the host's items gets them.
+    let mut asked = copies;
+    asked["host_secrets"] = json!(true);
+    let started = start(&mut server, &asked);
+    let printed = server.shell(&given);
+    assert_eq!(
+        leaked(&printed),
+        MADE_UP.map(|(what, _)| what),
+        "host_secrets=true"
+    );
+    assert!(
+        printed.contains("files: 0"),
+        "a session was given the wallet's or the keyring's files"
+    );
+    assert_eq!(started["wallet"]["mode"], "session-local copy", "{started}");
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, Xvfb, kwalletd6, ksecretd, gnome-keyring-daemon, and secret-tool"]
+fn only_the_browser_key_is_copied() {
+    only_the_browser_key(false);
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, Xvfb, kwalletd6, ksecretd, gnome-keyring-daemon, and secret-tool"]
+fn only_the_browser_key_is_copied_without_kwalletd() {
+    only_the_browser_key(true);
 }
 
 const COMPOSER_PAGE: &str = "<!doctype html><html><head><title>composer</title></head><body>\

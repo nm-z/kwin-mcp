@@ -376,6 +376,7 @@ fn the_host_profile_stays_out_of_a_session_that_did_not_ask() {
     for round in ["first", "second"] {
         let started = desk.session(json!({}));
         assert_eq!(started["browser_profile"], json!("empty"), "{started}");
+        assert_eq!(started["wallet"]["mode"], json!("empty"), "{started}");
         assert!(started["chrome_profiles"].is_null(), "{started}");
         assert_eq!(desk.run(FIND_MARKERS), "", "{round}: host files reached it");
         assert_eq!(
