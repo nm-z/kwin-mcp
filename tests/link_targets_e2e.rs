@@ -350,7 +350,8 @@ impl Wire {
         std::fs::copy(path, directory.join(format!("{name}.png"))).expect("copy evidence");
     }
 
-    /// Search for links named `query` and wait until the page's are there.
+    /// Search for links named `query` and wait until the page's are there. Each has its
+    /// surface in place of the surface's index.
     fn links(&mut self, query: &str, extra: Value) -> Vec<Value> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -360,7 +361,15 @@ impl Wire {
                 arguments[key] = value.clone();
             }
             let found = self.data("find_ui_elements", arguments);
-            let elements = found["elements"].as_array().cloned().unwrap_or_default();
+            let mut elements = found["elements"].as_array().cloned().unwrap_or_default();
+            for element in &mut elements {
+                if let Some(index) = element["surface"]
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                {
+                    element["surface"] = found["surfaces"][index].clone();
+                }
+            }
             if !elements.is_empty() {
                 return elements;
             }
@@ -533,7 +542,7 @@ fn special_targets(base: &str) -> Vec<(&'static str, Option<String>)> {
 
 #[test]
 #[ignore = "requires KDE, KWin, bubblewrap, pasta, Chrome, and input devices"]
-fn with_cdp_both_backends_the_tree_and_the_page_read_agree_on_every_target() {
+fn with_cdp_both_sources_the_tree_and_the_page_read_agree_on_every_target() {
     let fixture = Fixture::start();
     let base = fixture.base();
     let mut wire = Wire::start("cdp");
@@ -546,31 +555,42 @@ fn with_cdp_both_backends_the_tree_and_the_page_read_agree_on_every_target() {
         "no CDP: {launched}"
     );
 
-    // The element search: every card link, from the page and from AT-SPI. Right
-    // after the launch the CDP connection does not list the tab yet, and a search
-    // then holds the AT-SPI matches only.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let found = loop {
-        let found = wire.links("Listing 7 ", json!({}));
-        if found.iter().any(|element| element["backend"] == "cdp") {
-            break found;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no match from the page: {found:?}"
-        );
-        thread::sleep(Duration::from_millis(500));
-    };
-    wire.keep("cdp-page");
+    // The element search: every card link once, from AT-SPI while the page is shown and
+    // from the page itself while another tab is in front. Right after the launch the CDP
+    // connection does not list the tab yet.
     let expected: BTreeMap<String, Option<String>> = std::iter::once(7)
         .chain(70..=79)
         .map(|n| (card_name(n), Some(format!("{base}{}", card_target(n)))))
         .collect();
-    assert_eq!(targets(&found, "cdp"), expected, "page targets");
-    assert_eq!(targets(&found, "atspi"), expected, "AT-SPI targets");
-    for (name, target) in special_targets(&base) {
-        let found = wire.links(name, json!({"exact":true}));
-        for backend in ["cdp", "atspi"] {
+    wire.keep("cdp-page");
+    for (backend, key) in [("cdp", "ctrl+t"), ("atspi", "ctrl+w")] {
+        wire.data("keyboard_key", json!({"key":key}));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let found = loop {
+            let found = wire.links("Listing 7 ", json!({}));
+            if found.len() == expected.len()
+                && found.iter().all(|element| element["backend"] == backend)
+            {
+                break found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not each link once from {backend}: {found:?}"
+            );
+            thread::sleep(Duration::from_millis(500));
+        };
+        assert_eq!(targets(&found, backend), expected, "{backend} targets");
+        // The one entry of a shown page has the address that only the page's own search
+        // knows, so that search found the link too.
+        let address = format!("{base}/index.html");
+        assert!(
+            found
+                .iter()
+                .all(|element| element["surface"]["url"] == address.as_str()),
+            "found by one search alone: {found:?}"
+        );
+        for (name, target) in special_targets(&base) {
+            let found = wire.links(name, json!({"exact":true}));
             assert_eq!(
                 targets(&found, backend).get(name),
                 Some(&target),

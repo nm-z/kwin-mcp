@@ -831,18 +831,30 @@ fn ui_name_whitespace() {
         "find_ui_elements",
         json!({"query":"Sign in", "role":"button", "visible_only":true}),
     );
-    let target = found["elements"]
+    let named: Vec<&Value> = found["elements"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|element| {
-            element["backend"] == json!("cdp")
-                && element["role"] == json!("button")
-                && element["name"] == json!(accessible_name)
-        });
+        .filter(|element| {
+            element["role"] == json!("button") && element["name"] == json!(accessible_name)
+        })
+        .collect();
+    assert_eq!(
+        named.len(),
+        1,
+        "find_ui_elements lists the button returned by accessibility_tree once: {found}"
+    );
+    // The page's own search found it by that name too: only it knows the address.
+    let surface = named
+        .first()
+        .and_then(|element| element["surface"].as_u64())
+        .and_then(|index| usize::try_from(index).ok())
+        .map(|index| &found["surfaces"][index]);
     assert!(
-        target.is_some(),
-        "find_ui_elements missed the button returned by accessibility_tree: {found}"
+        surface
+            .and_then(|surface| surface["url"].as_str())
+            .is_some_and(|url| url.ends_with("/issue633.html")),
+        "the page's own search missed the button: {found}"
     );
     server.stop_session();
 }
