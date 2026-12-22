@@ -266,7 +266,10 @@ and temp root. Chrome and the ordinary desktop dependencies are required.
 
 ## Typing and paste targets
 
-`tests/typing_targets_e2e.rs` has two ignored cases. The Chrome case types into
+`tests/typing_targets_e2e.rs` has four ignored cases. One types into an `--app`
+window, which is refused without a focused field like any browser window (#1088);
+one gives an Electron app that calls itself Chrome the CDP port, and checks that the
+page tools refuse it and that it takes keys like any application (#1089). The Chrome case types into
 a number input, the in-page search bar and the DevTools console prompt, repeats
 the first two after DevTools was opened and closed, checks that a read-only
 input is refused by name and that a 360,000-character field is typed into and
