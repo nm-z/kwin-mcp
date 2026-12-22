@@ -260,14 +260,28 @@ fn refused(reply: &Value, workdir: &Path, why: &str) {
     assert!(!workdir.join("viewer.log").exists(), "a viewer started");
 }
 
-fn opened(reply: &Value) {
+/// Checks that `shown`, the result of a viewer_open for `session`, brought its
+/// viewer. For one that still starts it calls again, as an agent does: a busy
+/// machine takes its time (#1112).
+fn opened(server: &mut Server, session: &str, shown: &Value) {
+    let status = |reply: &Value| reply["result"]["structuredContent"]["status"].clone();
+    let slow = status(shown) == "starting";
+    let mut reply = shown.clone();
+    for _ in 0..5 {
+        if status(&reply) != "starting" {
+            break;
+        }
+        reply = server.tool("viewer_open", json!({"session_id":session}));
+    }
     let content = &reply["result"]["structuredContent"];
     let log = content["viewer"]["log"]
         .as_str()
         .and_then(|log| std::fs::read_to_string(log).ok())
         .unwrap_or_default();
-    assert_eq!(content["status"], "opened", "{reply}\n{log}");
+    let status = if slow { "already_open" } else { "opened" };
+    assert_eq!(content["status"], status, "{reply}\n{log}");
     assert_eq!(content["viewer"]["state"], "ready", "{reply}\n{log}");
+    assert_eq!(viewer_pid(&reply), viewer_pid(shown), "{reply}\n{log}");
 }
 
 /// Runs the command a viewer_open names for hearing of the viewer's end, and
@@ -573,7 +587,8 @@ fn a_viewer_open_sent_with_the_screenshot_opens_nothing() {
     assert!(taken["error"].is_null(), "{taken}");
 
     // The agent has the result now, and a refused call was not its last one.
-    opened(&server.tool(open().0, open().1));
+    let shown = server.tool(open().0, open().1);
+    opened(&mut server, &session, &shown);
 
     // An open viewer stays open, whatever the order.
     let [_, again] = server.pair(shot(), open());
@@ -633,7 +648,8 @@ fn a_viewer_opens_only_when_the_last_call_was_a_screenshot() {
     // Another session's calls do not count.
     server.look(&session);
     server.tool("mouse_move", json!({"session_id":new, "x":10, "y":10}));
-    opened(&open(&mut server));
+    let shown = open(&mut server);
+    opened(&mut server, &session, &shown);
 
     // Once it was open, the user may have changed the page.
     let closed = server.tool("viewer_close", json!({"session_id":session}));
@@ -670,7 +686,7 @@ fn the_agent_hears_that_the_user_closed_the_viewer() {
     // One call fills the clipboard and then opens the window.
     server.look(&session);
     let shown = server.tool("viewer_open", on(json!({"clipboard":"246813"})));
-    opened(&shown);
+    opened(&mut server, &session, &shown);
     let filled = desk.tool("clipboard_read", json!({}));
     assert!(filled.to_string().contains("246813"), "{filled}");
     let waiting = on_end(&shown);
@@ -733,7 +749,7 @@ fn the_agent_hears_that_the_user_closed_the_viewer() {
     // reaches the viewer as keys.
     server.look(&session);
     let shown = server.tool("viewer_open", on(json!({})));
-    opened(&shown);
+    opened(&mut server, &session, &shown);
     let waiting = on_end(&shown);
     server.look(&session);
     close_window(&mut desk, &session);
@@ -791,7 +807,7 @@ fn a_viewer_opens_although_the_clipboard_cannot_be_filled() {
         "viewer_open",
         json!({"session_id":session, "clipboard":"246813"}),
     );
-    opened(&shown);
+    opened(&mut server, &session, &shown);
     assert!(
         shown["result"]["structuredContent"]["clipboard_error"].is_string(),
         "{shown}"
@@ -820,7 +836,7 @@ fn every_end_of_a_viewer_has_its_own_word() {
     let show = |server: &mut Server| {
         server.look(&session);
         let shown = server.tool("viewer_open", json!({"session_id":session}));
-        opened(&shown);
+        opened(server, &session, &shown);
         shown
     };
     for (signal, detail) in [
@@ -1018,7 +1034,8 @@ fn a_viewer_whose_desktop_does_not_answer_ends_with_that_reason() {
 
     // Nothing of it is in the way of the next one.
     server.look(&session);
-    opened(&server.tool("viewer_open", json!({"session_id":session})));
+    let shown = server.tool("viewer_open", json!({"session_id":session}));
+    opened(&mut server, &session, &shown);
 }
 
 // #1063: the server that owns the session answers for the calls of others,
@@ -1048,7 +1065,7 @@ fn a_viewer_opened_through_another_server_follows_the_same_rule() {
 
     caller.look(&session);
     let shown = caller.tool(open().0, open().1);
-    opened(&shown);
+    opened(&mut caller, &session, &shown);
 
     // The agent that opened it hears of its end, not only the owner's (#1081).
     let waiting = on_end(&shown);
