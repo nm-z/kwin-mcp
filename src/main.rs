@@ -4220,7 +4220,13 @@ impl ProcessRequest {
                     return;
                 }
                 use std::os::unix::process::CommandExt;
-                let _ = reply.send(command.exec());
+                let error = command.exec();
+                // `exec` puts SIGPIPE back to its default before it tries, and this
+                // server goes on: a closed pipe must not kill it.
+                unsafe {
+                    nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_IGN);
+                }
+                let _ = reply.send(error);
             }
         }
     }
@@ -31865,6 +31871,9 @@ fn restore_state() -> anyhow::Result<Option<ServerRestore>> {
     let Some(number) = std::env::var_os(RESUME_DESCRIPTOR) else {
         return Ok(None);
     };
+    // The sessions are this image's from here on, so a signal ends them in order. The
+    // handlers that see it come up with the server, which looks for one from before.
+    signal_sender::watch();
     let number: i32 = number.to_string_lossy().parse()?;
     let mut file = std::fs::File::from(adopt_descriptor(number)?);
     use std::io::Seek;
@@ -31891,6 +31900,9 @@ fn restore_state() -> anyhow::Result<Option<ServerRestore>> {
 }
 impl SessionRouter {
     async fn reattach(&self, state: ServerRestore) -> anyhow::Result<Vec<u8>> {
+        if let Some(pause) = test_reload_pause("reattach") {
+            tokio::time::sleep(pause).await;
+        }
         // First, so that the listeners get a goodbye when the rest fails.
         self.remote.restore(state.remote, state.client).await;
         self.next
@@ -32233,6 +32245,12 @@ impl SessionRouter {
         unsafe {
             use std::os::unix::process::CommandExt;
             command.pre_exec(move || {
+                // The next image would know nothing of it.
+                if let Some(cause) = signal_sender::arrived() {
+                    return Err(std::io::Error::other(format!(
+                        "{cause} came before the exec, and this server ends"
+                    )));
+                }
                 for socket in &remote_sockets {
                     nix::fcntl::fcntl(
                         std::os::fd::BorrowedFd::borrow_raw(*socket),
@@ -32243,12 +32261,16 @@ impl SessionRouter {
                 Ok(())
             });
         }
+        if let Some(pause) = test_reload_pause("waiting") {
+            tokio::time::sleep(pause).await;
+        }
+        if let Some(pause) = test_reload_pause("blocking") {
+            std::thread::sleep(pause);
+        }
         if binary_stamp(executable) != stamp {
             anyhow::bail!("{} changed once more meanwhile", executable.display());
         }
-        let error = exec_on_main(command).await?;
-        wire.thaw();
-        Err(error.into())
+        Err(exec_on_main(command).await?.into())
     }
 }
 
@@ -32286,6 +32308,37 @@ fn ensure_program(path: &Path) -> anyhow::Result<()> {
     );
     Ok(())
 }
+/// The client's requests and the calls other servers forward, which wait for a
+/// re-execution. They go on when there was none.
+struct ReloadPause<'a> {
+    router: &'a SessionRouter,
+    wire: &'a SessionStdio,
+    /// The re-execution failed by itself.
+    failed: bool,
+}
+
+impl Drop for ReloadPause<'_> {
+    fn drop(&mut self) {
+        self.wire.thaw();
+        self.router.control_calls.resume();
+        if !self.failed {
+            eprintln!("reload: given up before the exec, because this server ends");
+        }
+    }
+}
+
+/// How long a debug build stands still at `place` of a reload, for a test that names
+/// it: `waiting` and `blocking` between the locks and the exec, where the runtime goes
+/// on or a thread of it is held, and `reattach` in the next image.
+fn test_reload_pause(place: &str) -> Option<Duration> {
+    let named = cfg!(debug_assertions)
+        && std::env::var("KWIN_MCP_TEST_RELOAD_PAUSE").is_ok_and(|named| named == place);
+    named.then(|| {
+        eprintln!("reload: test pause: {place}");
+        Duration::from_secs(5)
+    })
+}
+
 async fn watch_reload(
     router: SessionRouter,
     wire: SessionStdio,
@@ -32359,12 +32412,17 @@ async fn watch_reload(
             if binary_stamp(&executable) != next {
                 continue;
             }
-            if let Err(error) = router
+            let mut pause = ReloadPause {
+                router: &router,
+                wire: &wire,
+                failed: false,
+            };
+            let outcome = router
                 .reexecute(&wire, peer.peer_info().cloned(), &executable)
-                .await
-            {
-                wire.thaw();
-                router.control_calls.resume();
+                .await;
+            pause.failed = true;
+            drop(pause);
+            if let Err(error) = outcome {
                 eprintln!("reload: re-execution failed: {error}");
             }
             // A file that has changed since then is another one, for the next look.
@@ -32817,7 +32875,12 @@ async fn serve_client(
     // Why the server is going away. It is logged, given to every call that is
     // still running, and kept in the lifecycle record of each session stopped.
     let mut cause;
-    let waited = {
+    // One that came during a reload, before the handlers above were there.
+    let early = signal_sender::arrived();
+    let waited = if let Some(early) = early {
+        cause = early;
+        None
+    } else {
         let wait_future = service.waiting();
         tokio::pin!(wait_future);
         loop {
@@ -32850,6 +32913,10 @@ async fn serve_client(
         }
     };
     eprintln!("shutdown: {cause}");
+    // A reload under way holds the locks that `close` waits for, and waits itself for
+    // the loop above, the only one to carry out its exec (#1139).
+    reload.abort();
+    let _ = reload.await;
     // Sessions on other machines end with this server's client, --keep-sessions
     // or not: closing the connections makes their listeners stop them.
     shutdown.remote.close().await;
@@ -32863,7 +32930,6 @@ async fn serve_client(
         && session_control.is_some()
         && let Some(idle) = shutdown.least_idle_running_session().await
     {
-        reload.abort();
         eprintln!(
             "shutdown: keeping running sessions for forwarded requests until they have been idle {} minute(s) (idle now: {} s)",
             grace.as_secs() / 60,
@@ -32920,8 +32986,6 @@ async fn serve_client(
     if waited.is_none() {
         cancellation.cancel();
     }
-    reload.abort();
-    let _ = reload.await;
     shutdown.end(reaper).await;
     if let Some(session_control) = session_control {
         session_control.abort();
@@ -33034,10 +33098,25 @@ mod signal_sender {
         nix::errno::Errno::set_raw(errno);
     }
 
-    /// Starts recording the senders of SIGTERM, SIGINT and SIGHUP. Called just
+    /// The first of the watched signals that has arrived, with its sender.
+    pub(crate) fn arrived() -> Option<String> {
+        let sender = SENDERS
+            .iter()
+            .find(|sender| sender.seen.load(Ordering::Relaxed))?;
+        let name = nix::sys::signal::Signal::try_from(sender.signal)
+            .map_or("a signal", |signal| signal.as_str());
+        Some(super::signal_cause(name, sender.signal))
+    }
+
+    /// Starts recording the senders of SIGTERM, SIGINT and SIGHUP. Called
     /// before the server installs its own handlers for them, so that this
-    /// handler has run by the time the server sees the signal.
+    /// handler has run by the time the server sees the signal. A second call
+    /// changes nothing.
     pub(crate) fn watch() {
+        static WATCHED: AtomicBool = AtomicBool::new(false);
+        if WATCHED.swap(true, Ordering::Relaxed) {
+            return;
+        }
         for sender in &SENDERS {
             // SAFETY: `record` calls only async-signal-safe functions.
             let registered = unsafe {

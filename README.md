@@ -1245,7 +1245,10 @@ exited, what ended it, and to call `session_start` again. A server that is
 killed outright records nothing; the later call still names the exited owner.
 A server that re-executes itself for a new binary finishes the calls other
 servers forwarded to it first, and a forwarding server retries for up to
-5 seconds while the owner is running, so such a call is slower, not lost.
+5 seconds while the owner is running, so such a call is slower, not lost. A
+signal that comes meanwhile ends the server all the same. Before the exec the log
+says that the reload was given up (`reload: given up before the exec`) or that the
+signal came before it, and after the exec the new image stops the sessions.
 
 Completed server-shutdown records are also mirrored to the legacy
 `session-lifecycle.jsonl` format for older servers. Explicit stops and expiry

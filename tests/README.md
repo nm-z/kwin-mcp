@@ -64,6 +64,11 @@ Six more are about a server that is replaced or gives up:
 `a_session_that_was_given_up_is_stopped_at_its_listener` and
 `a_second_loss_has_a_time_of_its_own`. `KWIN_MCP_TEST_REMOTE_RECONNECT_SECONDS` sets
 the time between two dials in a debug build.
+`a_signal_during_a_reload_ends_the_server_and_its_desktops` sends SIGTERM at three
+places of a reload: twice before the exec and once in the next image. The server and
+its desktops, one here and one on a listener, have to end each time, and the log says
+which image ended them. `KWIN_MCP_TEST_RELOAD_PAUSE` names the place at which a debug
+build stands still for 5 seconds.
 `KWIN_MCP_E2E_SERVER` runs the file against another server, and with
 `KWIN_MCP_E2E_EVIDENCE` the logs of its servers and listeners stay in that directory.
 
