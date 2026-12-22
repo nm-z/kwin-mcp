@@ -44,6 +44,12 @@ names an Edge launcher (an unpacked `.deb`'s `opt/microsoft/msedge/microsoft-edg
 on a path a session sees, such as under `/var/tmp`), and reports itself skipped
 otherwise.
 
+`tests/caption_titles_e2e.rs` opens made-up PDFs and pages from 127.0.0.1 whose
+titles hold characters that KWin's caption lacks (#1068), in a Wayland and in an
+X11 Chrome window, and checks that `browser_eval`, `browser_read` and the address
+bar route of `browser_navigate` reach the showing tab, and that two windows with
+one caption are refused. It is run the same way.
+
 `ruby tests/native_paste_e2e.rb /path/to/kwin-mcp /absolute/evidence` exercises
 native Ctrl+V and Shift+Insert through a fresh stdio/KWin/Chrome session. It checks
 multiline UTF-8 field receipts and independently receives the complete values

@@ -187,10 +187,19 @@ pub fn shown_url(url: &str) -> String {
 }
 
 /// Whether a KWin caption is that of a window whose active tab has `title`:
-/// the title alone, or followed by the browser's own segments.
+/// the title alone, or followed by the browser's own segments. Both compare as
+/// `caption_text`, so tabs whose titles differ in invisible characters alone
+/// share a caption.
 pub fn caption_names_tab(caption: &str, title: &str) -> bool {
-    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (caption, title) = (collapse(caption), collapse(title));
+    // Chrome joins the lines of a title in its window's, which ends at a NUL.
+    // The title of a PDF can hold both (#1068).
+    let title = title
+        .split('\0')
+        .next()
+        .unwrap_or_default()
+        .replace('\n', "");
+    let caption = crate::input_bridge::caption_text(caption);
+    let title = crate::input_bridge::caption_text(&title);
     !title.is_empty()
         && caption
             .strip_prefix(&title)
@@ -696,5 +705,44 @@ mod tests {
         // #866: a tab is not the window's tab because its title starts the caption.
         assert!(!caption_names_tab("page-alpha - Google Chrome", "page"));
         assert!(!caption_names_tab("New Tab - Google Chrome", ""));
+    }
+
+    #[test]
+    fn a_caption_names_its_tab_whatever_invisible_characters_the_title_has() {
+        // #1068: the caption lost the U+FEFF at the start and kept the one at the end.
+        assert!(caption_names_tab(
+            "Alpha report\u{feff} - Google Chrome",
+            "\u{feff}Alpha report\u{feff}"
+        ));
+        for invisible in [
+            '\u{ad}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{e0001}',
+        ] {
+            let title = format!("Alpha report{invisible}");
+            // A Wayland window's caption keeps the character, an X11 window's does not.
+            assert!(caption_names_tab(
+                &format!("{title} - Google Chrome"),
+                &title
+            ));
+            assert!(caption_names_tab("Alpha report - Google Chrome", &title));
+            assert!(!caption_names_tab("Alpha report 2 - Google Chrome", &title));
+            assert!(!caption_names_tab(
+                "- Google Chrome",
+                &invisible.to_string()
+            ));
+        }
+        assert!(caption_names_tab(
+            "Alphareport - Google Chrome",
+            "Alpha\nreport"
+        ));
+        assert!(caption_names_tab("Alpha", "Alpha\0report"));
+        assert!(!caption_names_tab(
+            "Alpha report - Google Chrome",
+            "\0Alpha"
+        ));
     }
 }
