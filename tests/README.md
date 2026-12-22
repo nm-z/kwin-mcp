@@ -47,6 +47,18 @@ paragraph. In an editor with 21,000
 paragraphs the result is unverified and says why, after one read at most. The
 counts come from the server's log; the times are printed and are no condition. `KWIN_MCP_E2E_SERVER` runs it against another server.
 
+`remote_session_e2e::a_session_and_its_application_outlive_a_lost_connection`
+puts a small proxy between server and listener and cuts it twice, once so that the
+listener learns of it and once so that it does not. The session and its window are
+the same afterwards, and another server with the same shared secret does not see
+them. `KWIN_MCP_TEST_REMOTE_KEEP_SECONDS` shortens the 10 minutes in a debug build.
+`a_start_whose_connection_is_lost_leaves_no_desktop` cuts it during a start, and
+`a_stop_under_way_is_finished_when_its_caller_comes_back_or_leaves` has a caller come
+back and leave, and a local server end, while a desktop of theirs expires. In `a_gap_that_ends_no_connection_is_noticed_and_outlived` the server's only
+way is a `pasta` that is stopped, so nothing but the keepalive tells of the gap.
+`KWIN_MCP_E2E_SERVER` runs the file against another server, and with
+`KWIN_MCP_E2E_EVIDENCE` the logs of its servers and listeners stay in that directory.
+
 `remote_session_e2e::a_listener_on_a_network_follows_the_address_of_its_machine`
 starts `--listen 10.78.0.0/24` in a network namespace of its own, without an
 address first, then with one, then with another. It needs no desktop.

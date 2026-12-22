@@ -7,9 +7,11 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A private HOME holding the shared secret, under `KWIN_MCP_TEST_TMPDIR` or
@@ -31,8 +33,33 @@ fn home_with_secret(label: &str, secret: Option<&str>) -> PathBuf {
     home
 }
 
+/// The server under test: `KWIN_MCP_E2E_SERVER`, or the one cargo built.
+fn binary() -> PathBuf {
+    std::env::var_os("KWIN_MCP_E2E_SERVER")
+        .map_or_else(|| env!("CARGO_BIN_EXE_kwin-mcp").into(), PathBuf::from)
+}
+
+/// Where a process of the test at `home` logs to. The file stays after the test
+/// when `KWIN_MCP_E2E_EVIDENCE` names a directory for it.
+fn log_path(home: &Path, name: &str) -> PathBuf {
+    let label = home.file_name().unwrap_or_default().to_string_lossy();
+    std::env::var_os("KWIN_MCP_E2E_EVIDENCE")
+        .map_or_else(|| home.to_owned(), PathBuf::from)
+        .join(format!("{label}-{name}.log"))
+}
+
+fn log_file(path: &Path) -> Stdio {
+    Stdio::from(
+        std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("open a log"),
+    )
+}
+
 fn kwin_mcp(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_kwin-mcp"));
+    let mut command = Command::new(binary());
     command
         .env("HOME", home)
         .env("XDG_CACHE_HOME", home.join(".cache"))
@@ -55,9 +82,13 @@ fn initialize_params() -> Value {
     })
 }
 
+/// How long the listeners of these tests keep the sessions of a lost caller.
+const KEEP_SECONDS: &str = "15";
+
 struct Listener {
     child: Child,
     address: String,
+    log: PathBuf,
 }
 
 impl Drop for Listener {
@@ -74,20 +105,30 @@ impl Listener {
 
     /// A listener on a free port, started with these options.
     fn start_with(home: &Path, options: &[&str]) -> Self {
-        Self::spawn(home, format!("127.0.0.1:{}", free_port()), options)
+        Self::spawn(home, format!("127.0.0.1:{}", free_port()), options, &[])
+    }
+
+    /// A listener on a free port with these variables in its environment.
+    fn start_in(home: &Path, options: &[&str], environment: &[(&str, &str)]) -> Self {
+        let address = format!("127.0.0.1:{}", free_port());
+        Self::spawn(home, address, options, environment)
     }
 
     fn start_at(home: &Path, address: String) -> Self {
-        Self::spawn(home, address, &["--autoclean"])
+        Self::spawn(home, address, &["--autoclean"], &[])
     }
 
-    fn spawn(home: &Path, address: String, options: &[&str]) -> Self {
+    fn spawn(home: &Path, address: String, options: &[&str], environment: &[(&str, &str)]) -> Self {
+        let log = log_path(home, "listener");
         let mut child = kwin_mcp(home)
             .args(["--listen", &address])
             .args(options)
+            // A killed caller's sessions wait this long, not ten minutes.
+            .env("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", KEEP_SECONDS)
+            .envs(environment.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(log_file(&log))
             .spawn()
             .expect("spawn listener");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -99,7 +140,40 @@ impl Listener {
             assert!(Instant::now() < deadline, "the listener never accepted");
             std::thread::sleep(Duration::from_millis(100));
         }
-        Self { child, address }
+        Self {
+            child,
+            address,
+            log,
+        }
+    }
+
+    /// Waits until the log has `text` so many times.
+    fn logs(&self, text: &str, times: usize, within: Duration) {
+        wait_for(text, within, || {
+            let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+            log.matches(text).count() >= times
+        });
+    }
+
+    /// The disk folders of the desktops this listener has, which a stop removes.
+    fn desktops(&self, home: &Path) -> Vec<PathBuf> {
+        let own = format!("kwin-mcp-{}-", self.child.id());
+        std::fs::read_dir(home.join(".cache/kwin-mcp"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&own))
+            .map(|entry| entry.path())
+            .collect()
+    }
+}
+
+/// Waits until `done`.
+fn wait_for(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + within;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -122,7 +196,7 @@ impl Drop for Server {
 impl Server {
     fn start(home: &Path) -> Self {
         let mut command = kwin_mcp(home);
-        command.stderr(Stdio::null());
+        command.stderr(log_file(&log_path(home, "server")));
         Self::start_command(command)
     }
 
@@ -132,7 +206,7 @@ impl Server {
     fn start_copy(home: &Path) -> (Self, PathBuf) {
         let program = home.join("bin/kwin-mcp");
         std::fs::create_dir_all(home.join("bin")).expect("create the private bin directory");
-        std::fs::copy(env!("CARGO_BIN_EXE_kwin-mcp"), &program).expect("copy kwin-mcp");
+        std::fs::copy(binary(), &program).expect("copy kwin-mcp");
         let mut command = Command::new(&program);
         command
             .env("HOME", home)
@@ -175,6 +249,11 @@ impl Server {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.reply(id)
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         writeln!(
@@ -184,6 +263,10 @@ impl Server {
         )
         .expect("send request");
         self.stdin.flush().expect("flush request");
+        id
+    }
+
+    fn reply(&mut self, id: u64) -> Value {
         loop {
             let mut line = String::new();
             let read = self.stdout.read_line(&mut line).expect("read reply");
@@ -226,11 +309,23 @@ impl Server {
                 record = listed.clone();
             }
         }
-        assert_eq!(record["host"], host, "remote session not listed: {listed}");
+        // A session on this machine has its name there.
+        assert!(
+            host == "local" || record["host"] == host,
+            "remote session not listed: {listed}"
+        );
         assert_eq!(record["status"], "running", "{record}");
         let sandbox = record["sandbox_pid"].as_u64().expect("sandbox pid");
         (started["result"]["structuredContent"].clone(), sandbox)
     }
+}
+
+fn signal(child: &Child, name: &str) {
+    let sent = Command::new("kill")
+        .args([&format!("-{name}"), &child.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(sent.success(), "kill -{name}");
 }
 
 /// Waits until process `pid` is gone.
@@ -694,12 +789,27 @@ fn a_session_runs_on_the_listener_and_ends_with_its_owner() {
         "session_stop left the remote sandbox running"
     );
 
-    // The owning server dies without stopping its second session.
+    // The owning server ends as it should: its second session ends with it.
+    let (_, owned) = server.start_remote(&host);
+    signal(&server.child, "TERM");
+    server.child.wait().expect("reap the owning server");
+    assert!(
+        exited(owned, Duration::from_secs(12)),
+        "the listener kept a session whose owner said goodbye"
+    );
+
+    // Another one dies. The listener cannot tell that from a broken network:
+    // the session waits for its owner and ends after a while (#1082).
+    let mut server = Server::start(&home);
     let (_, orphan) = server.start_remote(&host);
     server.child.kill().expect("kill the owning server");
     server.child.wait().expect("reap the owning server");
     assert!(
-        exited(orphan, Duration::from_secs(30)),
+        !exited(orphan, Duration::from_secs(5)),
+        "the session did not wait for its owner"
+    );
+    assert!(
+        exited(orphan, Duration::from_secs(45)),
         "the listener kept a session whose owner is gone"
     );
     assert!(
@@ -742,7 +852,7 @@ fn a_listener_on_a_network_follows_the_address_of_its_machine() {
     let home = home_with_secret("lease", Some("lease-secret-0123456789"));
     let output = Command::new("unshare")
         .args(["--map-root-user", "--net", "bash", "-c", ADDRESSES, "bash"])
-        .arg(env!("CARGO_BIN_EXE_kwin-mcp"))
+        .arg(binary())
         .env("HOME", &home)
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env_remove("XDG_CONFIG_HOME")
@@ -890,6 +1000,441 @@ fn a_session_without_a_host_goes_to_the_machine_with_the_most_room() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+// ── A lost connection (#1082) ───────────────────────────────────────────
+
+/// The network between a server and a listener: it passes connections on until
+/// it is cut.
+struct Network {
+    address: String,
+    state: Arc<Mutex<NetworkState>>,
+}
+
+#[derive(Default)]
+struct NetworkState {
+    cut: bool,
+    /// The two ends of each connection: the server's and the listener's.
+    connections: Vec<(TcpStream, TcpStream)>,
+    /// The listener's ends it was not told the end of. They stay open.
+    silent: Vec<TcpStream>,
+}
+
+impl Network {
+    fn to(listener: &str) -> Self {
+        let entrance = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the network");
+        let address = entrance.local_addr().expect("network address").to_string();
+        let state = Arc::new(Mutex::new(NetworkState::default()));
+        let (shared, target) = (state.clone(), listener.to_owned());
+        std::thread::spawn(move || {
+            for near in entrance.incoming().flatten() {
+                let mut state = shared.lock().expect("network state");
+                if state.cut {
+                    continue;
+                }
+                let far = TcpStream::connect(&target).expect("reach the listener");
+                for (from, to) in [(&near, &far), (&far, &near)] {
+                    let (mut from, mut to) = (
+                        from.try_clone().expect("clone a stream"),
+                        to.try_clone().expect("clone a stream"),
+                    );
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                    });
+                }
+                state.connections.push((near, far));
+            }
+        });
+        Self { address, state }
+    }
+
+    /// Ends every connection for the server. The listener is told only with
+    /// `told`: a real gap can last longer on one side than on the other.
+    fn cut(&self, told: bool) {
+        self.state.lock().expect("network state").cut = true;
+        self.reset(told);
+    }
+
+    /// The same for the connections there are now; a new one passes at once.
+    fn reset(&self, told: bool) {
+        let mut state = self.state.lock().expect("network state");
+        // Two of its fields at once, which the guard itself does not give.
+        let state = &mut *state;
+        for (near, far) in state.connections.drain(..) {
+            let _ = near.shutdown(Shutdown::Both);
+            if told {
+                let _ = far.shutdown(Shutdown::Both);
+            } else {
+                state.silent.push(far);
+            }
+        }
+    }
+
+    fn mend(&self) {
+        self.state.lock().expect("network state").cut = false;
+    }
+}
+
+/// The record of `session` in session_list, waited for until `status` is there.
+fn record_with_status(server: &mut Server, session: &str, status: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let listed = server.tool("session_list", json!({}));
+        let record = listed["result"]["structuredContent"]["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|record| record["session_id"] == session)
+            .cloned()
+            .unwrap_or_default();
+        if record["status"] == status {
+            return record;
+        }
+        assert!(Instant::now() < deadline, "not {status}: {listed}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The windows of `session`.
+fn windows(server: &mut Server, session: &str) -> Vec<Value> {
+    let listed = server.tool("window_list", json!({"session_id":session}));
+    assert!(listed["error"].is_null(), "{listed}");
+    listed["result"]["structuredContent"]["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .map(|window| window["id"].clone())
+        .collect()
+}
+
+/// Opens Konsole in `session` and returns the windows there are then.
+fn open_konsole(server: &mut Server, session: &str) -> Vec<Value> {
+    let launched = server.tool(
+        "launch_app",
+        json!({"session_id":session, "command":"konsole", "window_timeout_seconds":40}),
+    );
+    assert!(launched["error"].is_null(), "{launched}");
+    let open = windows(server, session);
+    assert!(!open.is_empty(), "Konsole has no window");
+    open
+}
+
+/// A network namespace whose only way to this machine is a pasta of its own.
+/// While that stands still, packets vanish and no connection ends.
+struct Way {
+    namespace: Child,
+    pasta: Child,
+}
+
+impl Drop for Way {
+    fn drop(&mut self) {
+        for child in [&mut self.pasta, &mut self.namespace] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Way {
+    /// This machine's loopback, seen from the namespace.
+    const HERE: &str = "10.78.0.1";
+
+    fn open() -> Self {
+        let mut namespace = Command::new("unshare")
+            .args(["--map-current-user", "--net", "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run unshare");
+        // cat answers once unshare has become it, in the namespace.
+        let mut answer = String::new();
+        let mut input = namespace.stdin.as_ref().expect("stdin of cat");
+        writeln!(input, "ready").expect("write to cat");
+        BufReader::new(namespace.stdout.as_mut().expect("stdout of cat"))
+            .read_line(&mut answer)
+            .expect("read from cat");
+        assert_eq!(answer, "ready\n");
+        let pasta = Command::new("pasta")
+            .args(["--config-net", "--ipv4-only", "--quiet", "--foreground"])
+            .args(["--address", "10.78.0.5", "--netmask", "24"])
+            .args(["--gateway", Self::HERE])
+            .args(["-t", "none", "-u", "none", "-T", "none", "-U", "none"])
+            .arg(namespace.id().to_string())
+            .spawn()
+            .expect("run pasta");
+        let way = Self { namespace, pasta };
+        wait_for(
+            "pasta to configure the namespace",
+            Duration::from_secs(10),
+            || {
+                let addresses = way
+                    .enter()
+                    .args(["ip", "-brief", "address"])
+                    .output()
+                    .expect("run ip");
+                String::from_utf8_lossy(&addresses.stdout).contains("10.78.0.5")
+            },
+        );
+        way
+    }
+
+    /// A command that runs its arguments in the namespace.
+    fn enter(&self) -> Command {
+        let mut command = Command::new("nsenter");
+        command
+            .args(["--preserve-credentials", "--user", "--net", "--target"])
+            .arg(self.namespace.id().to_string());
+        command
+    }
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Konsole, and user namespaces; takes two minutes"]
+fn a_gap_that_ends_no_connection_is_noticed_and_outlived() {
+    let home = home_with_secret("silent", Some("silent-secret-0123456789"));
+    let listener = Listener::start_in(
+        &home,
+        &["--autoclean"],
+        &[("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", "300")],
+    );
+    let port = listener.address.rsplit(':').next().expect("port");
+    let host = format!("{}:{port}", Way::HERE);
+    let way = Way::open();
+    let mut command = way.enter();
+    command
+        .arg(binary())
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env_remove("XDG_CONFIG_HOME")
+        .stderr(log_file(&log_path(&home, "server")));
+    let mut server = Server::start_command(command);
+    let (session, sandbox) = server.start_remote(&host);
+    let before = open_konsole(&mut server, &session);
+    let reason = |answer: &Value| answer["error"]["data"]["reason"].clone();
+
+    signal(&way.pasta, "STOP");
+    // This one goes into the gap, and nothing says so before the keepalive does.
+    let sent = server.tool("window_list", json!({"session_id":session}));
+    assert_eq!(reason(&sent), "remote_connection_failed", "{sent}");
+    let record = record_with_status(&mut server, &session, "reconnecting");
+    assert_eq!(record["host"], host, "{record}");
+    let unsent = server.tool("window_list", json!({"session_id":session}));
+    assert_eq!(
+        reason(&unsent),
+        "remote_connection_reconnecting",
+        "{unsent}"
+    );
+    assert_eq!(unsent["error"]["data"]["retry_safe"], true, "{unsent}");
+
+    signal(&way.pasta, "CONT");
+    let record = record_with_status(&mut server, &session, "running");
+    assert_eq!(record["sandbox_pid"], sandbox, "{record}");
+    assert_eq!(windows(&mut server, &session), before);
+    let stopped = server.tool("session_stop", json!({"session_id":session}));
+    assert!(stopped["error"].is_null(), "{stopped}");
+    assert!(exited(sandbox, Duration::from_secs(20)));
+
+    drop(server);
+    drop(way);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, pasta, Konsole, and input devices"]
+fn a_session_and_its_application_outlive_a_lost_connection() {
+    let home = home_with_secret("gap", Some("gap-secret-0123456789"));
+    let listener = Listener::start(&home);
+    let network = Network::to(&listener.address);
+    let mut server = Server::start(&home);
+    let host = network.address.clone();
+    let (session, sandbox) = server.start_remote(&host);
+    let before = open_konsole(&mut server, &session);
+
+    // Once the listener learns of the loss, and once it does not and still
+    // holds the old connection when the server is back.
+    for told in [true, false] {
+        network.cut(told);
+        let record = record_with_status(&mut server, &session, "reconnecting");
+        assert_eq!(record["host"], host, "{record}");
+        network.mend();
+        let record = record_with_status(&mut server, &session, "running");
+        assert_eq!(record["sandbox_pid"], sandbox, "{record}");
+        assert_eq!(
+            windows(&mut server, &session),
+            before,
+            "listener told: {told}"
+        );
+    }
+
+    // A server with the same shared secret does not get them.
+    let mut other = Server::start(&home);
+    let (own, _) = other.start_remote(&listener.address);
+    let listed = other.tool("session_list", json!({}));
+    let seen: Vec<_> = listed["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .expect("session records")
+        .iter()
+        .map(|record| record["session_id"].clone())
+        .collect();
+    assert_eq!(seen, [json!(own)], "{listed}");
+    let stopped = other.tool("session_stop", json!({"session_id":own}));
+    assert!(stopped["error"].is_null(), "{stopped}");
+
+    let stopped = server.tool("session_stop", json!({"session_id":session}));
+    assert!(stopped["error"].is_null(), "{stopped}");
+    assert!(exited(sandbox, Duration::from_secs(20)));
+    drop(other);
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, and pasta"]
+fn a_start_whose_connection_is_lost_leaves_no_desktop() {
+    let home = home_with_secret("unanswered", Some("unanswered-secret-0123456789"));
+    // Each start stands still for a while, in which its connection is lost. A
+    // desktop that only waits for its caller would outlast the test.
+    let listener = Listener::start_in(
+        &home,
+        &["--autoclean"],
+        &[
+            ("KWIN_MCP_TEST_STARTUP_DELAY_STAGE", "after-bwrap"),
+            ("KWIN_MCP_TEST_STARTUP_DELAY_MS", "4000"),
+            ("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", "300"),
+        ],
+    );
+    let network = Network::to(&listener.address);
+    let mut server = Server::start(&home);
+    let under_way = "session_start: test delay at after-bwrap";
+    let started = "session_start: EIS ready";
+    let gone = Duration::from_secs(30);
+    let mut lose_a_start = |number: usize, told: bool| {
+        let start = server.send(
+            "tools/call",
+            json!({"name":"session_start", "arguments":{"host":network.address}}),
+        );
+        listener.logs(under_way, number, Duration::from_secs(30));
+        assert_eq!(listener.desktops(&home).len(), 1);
+        network.cut(told);
+        let answer = server.reply(start);
+        assert_eq!(
+            answer["error"]["data"]["reason"], "remote_host_unreachable",
+            "{answer}"
+        );
+    };
+
+    // The listener learns of the loss during the start, and the caller stays away.
+    lose_a_start(1, true);
+    wait_for("the listener to stop its desktop", gone, || {
+        listener.desktops(&home).is_empty()
+    });
+    network.mend();
+
+    // Only the caller knows, and it is back before the start has ended.
+    lose_a_start(2, false);
+    network.mend();
+    wait_for("the desktop to go after the caller's return", gone, || {
+        listener.desktops(&home).is_empty()
+    });
+
+    // Only the caller knows, and the listener gave its answer to nobody.
+    lose_a_start(3, false);
+    listener.logs(started, 3, Duration::from_secs(30));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(listener.desktops(&home).len(), 1);
+    network.mend();
+    wait_for("the caller to have the desktop stopped", gone, || {
+        listener.desktops(&home).is_empty()
+    });
+
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// What the lifecycle log at `home` says about the end of `session`.
+fn recorded_ends(home: &Path, session: &str) -> Vec<[Value; 2]> {
+    std::fs::read_to_string(home.join(".local/state/kwin-mcp/session-lifecycle-v2.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["session_id"] == session)
+        .map(|record| [record["state"].clone(), record["workdir_cleanup"].clone()])
+        .collect()
+}
+
+#[test]
+#[ignore = "requires KDE, KWin, bubblewrap, and pasta; takes over a minute"]
+fn a_stop_under_way_is_finished_when_its_caller_comes_back_or_leaves() {
+    let home = home_with_secret("expiry", Some("expiry-secret-0123456789"));
+    let ttl = ["--ttl", "1"];
+    let listener = Listener::start_in(&home, &ttl, &[("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", "300")]);
+    let network = Network::to(&listener.address);
+    let mut command = kwin_mcp(&home);
+    command
+        .args(ttl)
+        .stderr(log_file(&log_path(&home, "local")));
+    let mut local = Server::start_command(command);
+    let mut server = Server::start(&home);
+    // Three desktops that expire after a minute, one after the other. A stopped
+    // compositor does not answer the request to close its windows, so each stop
+    // stands still for 3 seconds before it ends the desktop's processes.
+    let host = network.address.clone();
+    let start = |server: &mut Server, host: &str| {
+        let (session, sandbox) = server.start_remote(host);
+        let stopped = Command::new("kill")
+            .args(["-STOP", &compositor(sandbox)])
+            .status()
+            .expect("run kill");
+        assert!(stopped.success(), "stop the compositor of {session}");
+        (session, sandbox)
+    };
+    let here = start(&mut local, "local");
+    let first = start(&mut server, &host);
+    let second = start(&mut server, &host);
+    let expiring = |server: &mut Server, session: &str| {
+        record_with_status(server, session, "expired");
+        let ends = recorded_ends(&home, session);
+        assert!(ends.is_empty(), "the stop was over already: {ends:?}");
+    };
+
+    // The client of a server ends in the middle of the stop, a caller comes back
+    // to its listener, and it leaves.
+    expiring(&mut local, &here.0);
+    signal(&local.child, "TERM");
+    expiring(&mut server, &first.0);
+    network.reset(true);
+    expiring(&mut server, &second.0);
+    signal(&server.child, "TERM");
+
+    let whole = [[json!("session_expired"), json!("removed")]];
+    for (session, sandbox) in [&here, &first, &second] {
+        assert!(
+            exited(*sandbox, Duration::from_secs(30)),
+            "the desktop of {session} was left half stopped"
+        );
+        wait_for("the end to be recorded", Duration::from_secs(30), || {
+            !recorded_ends(&home, session).is_empty()
+        });
+        assert_eq!(recorded_ends(&home, session), whole, "{session}");
+    }
+    // The end of a server hides a stop that was cut: the processes end with it, and
+    // the record is written. What is missing then are the stages of the stop, the
+    // one that saves the cookies among them.
+    let last_stage = "teardown: deleting the session's overlay and runtime files";
+    let whole_stops = |log: &Path| {
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        log.matches(last_stage).count()
+    };
+    assert_eq!(whole_stops(&log_path(&home, "local")), 1);
+    assert_eq!(whole_stops(&listener.log), 2);
+
+    drop(local);
+    drop(server);
+    drop(listener);
+    let _ = std::fs::remove_dir_all(home);
+}
+
 // ── The size of a listener's desktops (#984) ────────────────────────────
 
 /// The options of the listener that systemd/kwin-mcp-listen.service starts,
@@ -905,10 +1450,9 @@ fn size_sentence(instructions: &str) -> &str {
         .unwrap_or(instructions)
 }
 
-/// The size the compositor of the session whose sandbox is `sandbox` was
-/// started at: the `--width` and `--height` of the kwin_wayland process in
-/// the session's scope.
-fn compositor_size(sandbox: u64) -> (u32, u32) {
+/// The PID of the kwin_wayland process in the scope of the session whose
+/// sandbox is `sandbox`.
+fn compositor(sandbox: u64) -> String {
     let cgroup =
         std::fs::read_to_string(format!("/proc/{sandbox}/cgroup")).expect("sandbox cgroup");
     let scope = cgroup
@@ -928,6 +1472,12 @@ fn compositor_size(sandbox: u64) -> (u32, u32) {
     let [compositor] = compositors.as_slice() else {
         panic!("kwin_wayland in {scope}: {compositors:?}");
     };
+    (*compositor).to_owned()
+}
+
+/// The size that compositor was started at: its `--width` and `--height`.
+fn compositor_size(sandbox: u64) -> (u32, u32) {
+    let compositor = compositor(sandbox);
     let argv = std::fs::read(format!("/proc/{compositor}/cmdline")).expect("compositor argv");
     let argv: Vec<String> = argv
         .split(|byte| *byte == 0)

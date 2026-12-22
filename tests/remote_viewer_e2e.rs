@@ -93,6 +93,8 @@ impl Listener {
         let mut child = command
             .args(["--listen", &address, "--autoclean"])
             .args(options)
+            // A killed caller's sessions wait this long, not ten minutes.
+            .env("KWIN_MCP_TEST_REMOTE_KEEP_SECONDS", "5")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log_file(home, &format!("listener-{port}.log")))
@@ -1421,12 +1423,12 @@ fn a_remote_session_and_its_viewer_survive_the_callers_reexecution() {
     server.child.kill().expect("kill the calling server");
     server.child.wait().expect("reap the calling server");
     wait_for(
-        "the listener to notice its peer is gone",
-        Duration::from_secs(5),
+        "the listener to give up on its peer",
+        Duration::from_secs(20),
         || {
             (logged(
                 &listener_log,
-                "disconnected; stopping the sessions it started",
+                "did not come back; stopping the sessions it started",
             ) == 1)
                 .then_some(())
         },
