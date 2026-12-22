@@ -305,11 +305,12 @@ impl Count {
         let seen = replied.elapsed();
         let log = desktop.log_since(logged);
         let asked = log.contains(".receive(");
-        let timeout = log.contains("timeout reading from pipe");
+        // Qt asks twice, so one timeout is no lost paste yet.
+        let timeouts = log.matches("timeout reading from pipe").count();
         self.pastes += 1;
         keep(&format!("{}-{:03}.wl", self.name, self.pastes), &log);
         self.not_asked += usize::from(!asked);
-        self.timeouts += usize::from(timeout);
+        self.timeouts += timeouts;
         self.dialogs += usize::from(opened);
         self.missed += usize::from(opened && !reported);
         self.missed_by_name += usize::from(opened && reported && !named);
@@ -320,7 +321,7 @@ impl Count {
             self.fields.extend(dialog.keys().cloned());
         }
         println!(
-            "paste {}\t{kind}\theld {held_ms} ms\tresult {method}\tafter {} ms\tclipboard asked for {asked}\tpipe timeout {timeout}\tdialog {}",
+            "paste {}\t{kind}\theld {held_ms} ms\tresult {method}\tafter {} ms\tclipboard asked for {asked}\tpipe timeouts {timeouts}\tdialog {}",
             self.pastes,
             answered.as_millis(),
             if opened {
