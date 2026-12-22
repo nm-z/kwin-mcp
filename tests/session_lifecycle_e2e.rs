@@ -1375,25 +1375,44 @@ fn blocked_host_scan_answers_within_hard_limit_and_cleans_later() {
     // A thread sleep stands in for a stat blocked on a hung FUSE mount: no
     // async timeout can preempt it, so only the blocking-thread handoff keeps
     // session_start inside its hard limit.
-    let mut client = RpcClient::start_with_env(&[("KWIN_MCP_TEST_BLOCK_HOST_SCAN_MS", "50000")]);
+    let mut client = RpcClient::start_with_env(&[("KWIN_MCP_TEST_BLOCK_HOST_SCAN_MS", "15000")]);
     let server_pid = client.pid();
     initialize(&mut client);
     let started = Instant::now();
-    let first = call_tool(&mut client, 2, "session_start", json!({}));
+    let first = call_tool(
+        &mut client,
+        2,
+        "session_start",
+        json!({"startup_timeout_seconds": 5}),
+    );
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(22),
+        elapsed < Duration::from_secs(9),
         "first start took {elapsed:?}: {first}"
     );
     let message = first["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("exceeded 20s hard limit while scanning host mounts"),
+        message.contains("exceeded 5s hard limit: reading the host mount table"),
         "{first}"
     );
     assert_eq!(
         first["error"]["data"]["host_call_blocked"],
         json!(true),
         "{first}"
+    );
+
+    let ready = client.wait_for_stderr("host_xdg_dir ready path=", Duration::from_secs(1));
+    let workdir = PathBuf::from(ready.split_once("path=").expect("workdir").1.trim());
+    // The steps that need nothing of the scan ran beside it (#1135).
+    client.wait_for_stderr(
+        "stage: starting the session D-Bus proxy",
+        Duration::from_secs(1),
+    );
+    client.wait_for_stderr("stage: waiting for the host scan", Duration::from_secs(1));
+    assert!(
+        workdir.exists(),
+        "the blocked call may still write into {}",
+        workdir.display()
     );
 
     // Each session_start creates a new desktop. Address the timed-out handle
@@ -1409,17 +1428,16 @@ fn blocked_host_scan_answers_within_hard_limit_and_cleans_later() {
         json!({"session_id":failed_id}),
     );
     assert!(
-        started.elapsed() < Duration::from_secs(22),
-        "second start: {second}"
+        started.elapsed() < Duration::from_secs(5),
+        "the stop waited for the blocked call: {second}"
     );
     assert_eq!(
-        second["error"]["data"]["reason"],
-        json!("lifecycle_busy"),
+        second["result"]["structuredContent"]["status"],
+        json!("cleanup_pending"),
         "{second}"
     );
 
-    let workdir = PathBuf::from(format!("/tmp/kwin-mcp-{server_pid}-1"));
-    client.wait_for_stderr("blocked host scan returned", Duration::from_secs(30));
+    client.wait_for_stderr("blocked host call returned", Duration::from_secs(30));
     assert!(
         !workdir.exists(),
         "deferred cleanup left {}",
