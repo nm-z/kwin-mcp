@@ -159,13 +159,17 @@ impl Desk {
         self.request("tools/call", json!({"name":name, "arguments":arguments}))
     }
 
-    /// Runs a shell script in the session and returns what it printed.
+    /// Runs a shell script in the session and returns what it printed. It goes
+    /// there as a file: launch_app refuses a command that names a path the
+    /// session does not have.
     fn run(&mut self, script: &str) -> String {
         self.steps += 1;
-        let done = self.workdir.join(format!("step-{}.out", self.steps));
-        let part = self.workdir.join(format!("step-{}.part", self.steps));
+        let step = |kind: &str| self.workdir.join(format!("step-{}.{kind}", self.steps));
+        let (file, part, done) = (step("sh"), step("part"), step("out"));
+        std::fs::write(&file, script).expect("write a script");
         let command = format!(
-            "{{ {script}\n}} > '{}' 2>&1; mv '{}' '{}'",
+            "sh '{}' > '{}' 2>&1; mv '{}' '{}'",
+            file.display(),
             part.display(),
             part.display(),
             done.display()
@@ -256,13 +260,16 @@ fn a_view_of_home_makes_one_overlay_of_500_folders() {
     let overlays = desk.overlays();
     assert!((1..=A_FEW).contains(&overlays), "{overlays} overlays");
     desk.uses_home();
+    // The host has the view below /run, where it leads to these folders.
+    assert_eq!(
+        desk.run("find /run -name folder-250 2>/dev/null; echo searched"),
+        "searched",
+        "the session reaches the host's files on a second path"
+    );
     let view = desk.view.display().to_string();
     assert_eq!(
-        desk.run(&format!(
-            "ls -d {view} /run/kwin-mcp 2>/dev/null || echo none"
-        )),
-        "none",
-        "the session reaches the host's files on a second path"
+        desk.run(&format!("ls -d {view} 2>/dev/null || echo none")),
+        "none"
     );
 }
 
