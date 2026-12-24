@@ -561,9 +561,12 @@ pub fn merge(destination: &Path, source: &Path) -> Result<()> {
     merge_with(destination, source, MergeTarget::SavedSessions)
 }
 
-/// Fill gaps in the host snapshot with saved rows. A newer timestamp in the
-/// saved jar may be a failed sign-in, so never splice that value into a live
-/// host login. Filter tombstones on the saved side of the merge only.
+/// Merge the saved rows into the host snapshot; the newer row wins. A site that
+/// rotates its session token gave the newest one to the browser that ran last,
+/// which may be an earlier session's. A start on the host's older token hands the
+/// site a replaced one, and the site can end the login for the host too (#1154).
+/// Tombstones filter the saved side only: a session's logout never drops a host
+/// row (#1011).
 pub fn merge_scratch(destination: &Path, source: &Path) -> Result<()> {
     merge_with(destination, source, MergeTarget::HostSnapshot)
 }
@@ -627,12 +630,8 @@ fn merge_with(destination: &Path, source: &Path, target: MergeTarget) -> Result<
     if host {
         prune_expired(&transaction)?;
     }
-    let time_filter = if host {
-        ""
-    } else {
-        " AND last_update_utc >= ?"
-    };
-    let existing = format!("SELECT EXISTS(SELECT 1 FROM cookies WHERE {predicate}{time_filter})");
+    let existing =
+        format!("SELECT EXISTS(SELECT 1 FROM cookies WHERE {predicate} AND last_update_utc >= ?)");
     let mut rows = source.prepare(&format!("SELECT {fields} FROM cookies"))?;
     let mut rows = rows.query([])?;
     while let Some(row) = rows.next()? {
@@ -651,11 +650,7 @@ fn merge_with(destination: &Path, source: &Path, target: MergeTarget) -> Result<
                 continue;
             }
         }
-        // Any unexpired host row wins at start. At save time compare two
-        // sessions by timestamp as before, independent of their exit order.
-        if !host {
-            identity.push(values[updated].clone());
-        }
+        identity.push(values[updated].clone());
         let newer: bool =
             transaction.query_row(&existing, params_from_iter(&identity), |row| row.get(0))?;
         if !newer {

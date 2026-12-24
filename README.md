@@ -1066,10 +1066,12 @@ When a session stops, kwin-mcp saves its Chromium profile cookie databases under
 `${XDG_STATE_HOME:-~/.local/state}/kwin-mcp/browser-cookies`, keyed by browser and
 profile. The directory is private (`0700`), and the databases are private (`0600`).
 The next session merges these cookies into its isolated copy of the host profile.
-At startup an unexpired host row wins for its identity, even after a failed
-sign-in or logout in an isolated session. Deletions affect saved session rows
-only. Among saved sessions the newer `last_update_utc` wins. Partitioned
-cookies retain their partition identity. The host browser profile stays read-only.
+For each cookie identity the row with the newer `last_update_utc` wins, between
+the host and the saved jar as well as among saved sessions, so a session goes on
+with the token a site gave out last
+([#1154](https://github.com/nm-z/kwin-mcp/issues/1154)). Deletions affect saved
+session rows only: a logout in a session drops no host row. Partitioned cookies
+retain their partition identity. The host browser profile stays read-only.
 History, cached pages, saved tabs, and other profile changes remain disposable.
 
 Cookies keep their existing encryption and require the copied host wallet key.

@@ -3967,8 +3967,8 @@ fn browser_cookie_deletion_survives_stale_sessions_and_expiry_is_pruned() {
             [],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         )
-        .expect("check host precedence, expiry and failed session updates");
-    assert_eq!((live, expired, kept), (1, 0, 10));
+        .expect("check host rows, expiry and the newer session update");
+    assert_eq!((live, expired, kept), (1, 0, now));
     let hidden = call_tool(
         &mut client,
         11,
