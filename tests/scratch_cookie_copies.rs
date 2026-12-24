@@ -68,3 +68,46 @@ fn scratch_copies_hold_the_same_rows_as_durable_ones() {
     assert_eq!(rows(&scratch), expected);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// #1154: a session starts on the newest token, whichever browser got it. The
+/// host's row stays where it is the newer one, and where a session deleted its own.
+#[test]
+fn a_start_takes_the_newer_row_of_host_and_saved_jar() {
+    let directory = std::env::temp_dir().join(format!("kwin-mcp-newer-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("create fixture directory");
+    let session = directory.join("session.db");
+    let saved = directory.join("saved.db");
+    jar(
+        &session,
+        &[
+            ("deleted", "host", 10),
+            ("host-newer", "host", 30),
+            ("session-newer", "host", 10),
+        ],
+    );
+    jar(
+        &saved,
+        &[
+            ("deleted", "saved", 10),
+            ("host-newer", "saved", 20),
+            ("session-newer", "saved", 20),
+        ],
+    );
+    std::fs::write(
+        saved.with_extension("deleted.json"),
+        r#"{"columns":["host_key","name","path"],"rows":[{"key":[{"Text":"example.test"},{"Text":"deleted"},{"Text":"/"}],"through":10}]}"#,
+    )
+    .expect("write deletions");
+
+    merge_scratch(&session, &saved).expect("merge at start");
+
+    assert_eq!(
+        rows(&session),
+        vec![
+            ("deleted".to_owned(), "host".to_owned()),
+            ("host-newer".to_owned(), "host".to_owned()),
+            ("session-newer".to_owned(), "saved".to_owned()),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
