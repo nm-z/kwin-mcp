@@ -243,11 +243,14 @@ fn forward(host: &str, remote: u16) -> anyhow::Result<(Child, u16)> {
 fn await_answer(port: u16) -> anyhow::Result<()> {
     let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
     stream.set_read_timeout(Some(START_WAIT))?;
-    // Any answer will do: this request is refused.
+    // It refuses this request, with an answer or by closing the connection:
+    // either way it runs.
     stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    stream
-        .read_exact(&mut [0])
-        .context("the program did not answer")
+    match stream.read(&mut [0]) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+        Err(error) => Err(error).context("the program did not answer"),
+    }
 }
 
 /// The path of the user's session bus, when it is a socket with a name.
