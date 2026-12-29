@@ -61,7 +61,7 @@ impl Machine {
         std::fs::write(
             &command,
             format!(
-                "#!/bin/sh\nexec unshare --user --map-current-user --mount sh -c 'mount --bind {} \"$HOME\" && exec $SSH_ORIGINAL_COMMAND'\n",
+                "#!/bin/sh\nexport COMMAND=\"$SSH_ORIGINAL_COMMAND\" ME=$(id -u) GROUP=$(id -g)\nexec unshare --user --map-root-user --mount sh -c 'mount --bind {} \"$HOME\" && exec unshare --user --map-user=$ME --map-group=$GROUP $COMMAND'\n",
                 other_home.display()
             ),
         )
