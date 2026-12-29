@@ -74,7 +74,9 @@ pub fn receive_descriptor(socket: &UnixStream) -> anyhow::Result<OwnedFd> {
             return Ok(unsafe { OwnedFd::from_raw_fd(*descriptor) });
         }
     }
-    anyhow::bail!("the process that enters the home machine's files ended before it had mounted them")
+    anyhow::bail!(
+        "the process that enters the home machine's files ended before it had mounted them"
+    )
 }
 
 fn write(path: &str, text: &str) -> anyhow::Result<()> {
@@ -93,14 +95,24 @@ pub fn run(descriptor: RawFd) -> anyhow::Result<()> {
     let program: Program = serde_json::from_slice(&text)?;
 
     let (uid, gid) = (nix::unistd::geteuid(), nix::unistd::getegid());
-    nix::sched::unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWUTS)
-        .context("make a user namespace (kernel.unprivileged_userns_clone, user.max_user_namespaces)")?;
+    nix::sched::unshare(
+        CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWUTS,
+    )
+    .context(
+        "make a user namespace (kernel.unprivileged_userns_clone, user.max_user_namespaces)",
+    )?;
     write("/proc/self/setgroups", "deny")?;
     write("/proc/self/uid_map", &format!("{} {uid} 1\n", program.uid))?;
     write("/proc/self/gid_map", &format!("{} {gid} 1\n", program.gid))?;
     nix::unistd::sethostname(&program.host_name).context("take the home machine's name")?;
-    mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_SLAVE, None::<&str>)
-        .context("detach the mounts from this machine's")?;
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_SLAVE,
+        None::<&str>,
+    )
+    .context("detach the mounts from this machine's")?;
 
     let device = std::fs::OpenOptions::new()
         .read(true)
@@ -127,10 +139,23 @@ pub fn run(descriptor: RawFd) -> anyhow::Result<()> {
     // The files are served from here on.
     socket.read_exact(&mut [0])?;
 
-    let own = OWN.iter().map(|name| (Path::new("/").join(name), place.join(name)));
+    let own = OWN
+        .iter()
+        .map(|name| (Path::new("/").join(name), place.join(name)));
     for (own, there) in own.chain([(program.temporary.clone(), place.join("tmp"))]) {
-        mount(Some(&own), &there, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REC, None::<&str>)
-            .with_context(|| format!("put this machine's {} into the home machine's files", own.display()))?;
+        mount(
+            Some(&own),
+            &there,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .with_context(|| {
+            format!(
+                "put this machine's {} into the home machine's files",
+                own.display()
+            )
+        })?;
     }
     std::env::set_current_dir(place)?;
     nix::unistd::pivot_root(".", ".").context("make the home machine's files the root")?;
@@ -141,11 +166,20 @@ pub fn run(descriptor: RawFd) -> anyhow::Result<()> {
 
     use std::os::unix::ffi::OsStrExt;
     let text = |bytes: &[u8]| std::ffi::OsStr::from_bytes(bytes).to_owned();
-    let directory = if program.directory.is_dir() { program.directory.as_path() } else { Path::new("/") };
+    let directory = if program.directory.is_dir() {
+        program.directory.as_path()
+    } else {
+        Path::new("/")
+    };
     let error = std::process::Command::new(&program.path)
         .args(&program.arguments)
         .env_clear()
-        .envs(program.environment.iter().map(|(name, value)| (text(name), text(value))))
+        .envs(
+            program
+                .environment
+                .iter()
+                .map(|(name, value)| (text(name), text(value))),
+        )
         .current_dir(directory)
         .exec();
     Err(error).with_context(|| format!("start {}", program.path.display()))

@@ -34,7 +34,10 @@ fn make_places(roots: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     let mut places = Vec::new();
     for root in roots {
         for entry in std::fs::read_dir(root)?.flatten() {
-            let owner = entry.file_name().to_str().and_then(|name| name.strip_prefix(PLACE)?.parse::<u32>().ok());
+            let owner = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(PLACE)?.parse::<u32>().ok());
             if owner.is_some_and(|owner| !Path::new(&format!("/proc/{owner}")).exists()) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
@@ -61,7 +64,10 @@ fn remove_old_programs() -> std::io::Result<()> {
     File::open(&own)?.set_modified(now)?;
     let folder = own.parent().unwrap_or(Path::new("/"));
     for entry in std::fs::read_dir(folder)?.flatten() {
-        let ours = entry.file_name().to_str().is_some_and(|name| name.starts_with("program-"));
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("program-"));
         let old = entry
             .metadata()
             .and_then(|metadata| metadata.modified())
@@ -107,6 +113,31 @@ fn inherit(descriptor: &impl AsRawFd) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The speed in Mb/s of the interface over which the home machine is connected.
+/// The program sees only a connection of the loopback, which has no limit, and
+/// paces a viewer's pictures by this instead.
+fn link_speed() -> Option<u64> {
+    let connection = std::env::var("SSH_CONNECTION").ok()?;
+    let own: std::net::IpAddr = connection.split(' ').nth(2)?.parse().ok()?;
+    let interface = nix::ifaddrs::getifaddrs().ok()?.find(|interface| {
+        let Some(address) = &interface.address else {
+            return false;
+        };
+        match own {
+            std::net::IpAddr::V4(own) => address
+                .as_sockaddr_in()
+                .is_some_and(|address| address.ip() == own),
+            std::net::IpAddr::V6(own) => address
+                .as_sockaddr_in6()
+                .is_some_and(|address| address.ip() == own),
+        }
+    })?;
+    let speed =
+        std::fs::read_to_string(format!("/sys/class/net/{}/speed", interface.interface_name))
+            .ok()?;
+    speed.trim().parse().ok().filter(|speed| *speed > 0)
+}
+
 impl Lender {
     fn call(&self, name: &str, arguments: &str) -> Result<String, Errno> {
         if name == super::IN_USE {
@@ -128,18 +159,27 @@ impl Lender {
 
     /// Makes the home machine's security keys devices of this one.
     fn offer_keys(&self) {
-        let ask = super::wire::Ask::Call { name: super::key::KEYS.to_owned(), arguments: String::new() };
-        let Ok(Answer::Text(keys)) = self.peer.ask(ask) else { return };
+        let ask = super::wire::Ask::Call {
+            name: super::key::KEYS.to_owned(),
+            arguments: String::new(),
+        };
+        let Ok(Answer::Text(keys)) = self.peer.ask(ask) else {
+            return;
+        };
         for key in serde_json::from_str::<Vec<super::key::Key>>(&keys).unwrap_or_default() {
             let name = key.name.clone();
             if let Err(error) = super::key::offer(Arc::clone(&self.peer), key) {
-                eprintln!("lend: the key {name} of the home machine is not here: /dev/uhid: {error}; see data/70-kwin-mcp-home.rules");
+                eprintln!(
+                    "lend: the key {name} of the home machine is not here: /dev/uhid: {error}; see data/70-kwin-mcp-home.rules"
+                );
             }
         }
     }
 
     fn enter(&self, asked: Entering) -> anyhow::Result<Entered> {
-        let view = lock(&self.view).take().context("the home machine's files are entered already")?;
+        let view = lock(&self.view)
+            .take()
+            .context("the home machine's files are entered already")?;
         let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let number = port.local_addr()?.port();
         inherit(&port)?;
@@ -153,8 +193,15 @@ impl Lender {
         };
         if let Some(bus) = asked.session_bus {
             let here = self.place.join("bus");
-            serve_bus(UnixListener::bind(&here)?, Arc::clone(&self.peer), Endpoint::Unix(bus))?;
-            set("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", here.display()));
+            serve_bus(
+                UnixListener::bind(&here)?,
+                Arc::clone(&self.peer),
+                Endpoint::Unix(bus),
+            )?;
+            set(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", here.display()),
+            );
         }
         set("XDG_RUNTIME_DIR", own_runtime().display().to_string());
         set(QUESTION, questions.display().to_string());
@@ -164,9 +211,15 @@ impl Lender {
         self.offer_keys();
         let files = self.place.join("files");
         std::fs::create_dir(&files)?;
+        let mut arguments = asked.arguments;
+        if let Some(speed) = link_speed()
+            && arguments.iter().any(|argument| argument == "--listen")
+        {
+            arguments.extend(["--link-mbps".to_owned(), speed.to_string()]);
+        }
         let program = Program {
             path: asked.program,
-            arguments: asked.arguments,
+            arguments,
             environment,
             directory: asked.directory,
             host_name: asked.host_name,
@@ -178,7 +231,10 @@ impl Lender {
         let (mut here, there) = UnixStream::pair()?;
         inherit(&there)?;
         let mut command = std::process::Command::new("/proc/self/exe");
-        command.arg(enter::FLAG).arg(there.as_raw_fd().to_string()).stdin(std::process::Stdio::null());
+        command
+            .arg(enter::FLAG)
+            .arg(there.as_raw_fd().to_string())
+            .stdin(std::process::Stdio::null());
         // SAFETY: prctl is async-signal-safe and takes plain integers.
         unsafe {
             command.pre_exec(|| {
@@ -192,38 +248,48 @@ impl Lender {
         // thread waits for it. The program is what this process is for.
         let (started, child) = std::sync::mpsc::channel();
         let (entered, is_entered) = std::sync::mpsc::channel::<()>();
-        std::thread::Builder::new().name("program".to_owned()).spawn(move || {
-            let mut child = match command.spawn() {
-                Ok(child) => child,
-                Err(error) => {
-                    let _ = started.send(Err(error));
-                    return;
+        std::thread::Builder::new()
+            .name("program".to_owned())
+            .spawn(move || {
+                let mut child = match command.spawn() {
+                    Ok(child) => child,
+                    Err(error) => {
+                        let _ = started.send(Err(error));
+                        return;
+                    }
+                };
+                let _ = started.send(Ok(child.id()));
+                let status = child.wait();
+                eprintln!("lend: the program ended: {status:?}");
+                if is_entered.recv().is_ok() {
+                    leave();
                 }
-            };
-            let _ = started.send(Ok(child.id()));
-            let status = child.wait();
-            eprintln!("lend: the program ended: {status:?}");
-            if is_entered.recv().is_ok() {
-                leave();
-            }
-        })?;
-        let child = child.recv()?.context("start the program in the home machine's files")?;
+            })?;
+        let child = child
+            .recv()?
+            .context("start the program in the home machine's files")?;
         drop(there);
         drop(port);
         let text = serde_json::to_vec(&program)?;
         here.write_all(&u32::try_from(text.len())?.to_le_bytes())?;
         here.write_all(&text)?;
         let device = enter::receive_descriptor(&here)?;
-        std::thread::Builder::new().name("files".to_owned()).spawn(move || {
-            if let Err(error) = view.serve(Path::new("/"), device) {
-                eprintln!("lend: the home machine's files: {error}");
-            }
-        })?;
+        std::thread::Builder::new()
+            .name("files".to_owned())
+            .spawn(move || {
+                if let Err(error) = view.serve(Path::new("/"), device) {
+                    eprintln!("lend: the home machine's files: {error}");
+                }
+            })?;
         here.write_all(b"g")?;
-        here.read_exact(&mut [0]).context("the home machine's files could not be entered")?;
+        here.read_exact(&mut [0])
+            .context("the home machine's files could not be entered")?;
         *lock(&self.program) = Some(child);
         let _ = entered.send(());
-        Ok(Entered { port: number, temporary: self.temporary.clone() })
+        Ok(Entered {
+            port: number,
+            temporary: self.temporary.clone(),
+        })
     }
 }
 
@@ -231,7 +297,8 @@ impl Lender {
 fn has_children(program: u32) -> bool {
     std::fs::read_dir(format!("/proc/{program}/task")).is_ok_and(|threads| {
         threads.flatten().any(|thread| {
-            std::fs::read_to_string(thread.path().join("children")).is_ok_and(|children| !children.trim().is_empty())
+            std::fs::read_to_string(thread.path().join("children"))
+                .is_ok_and(|children| !children.trim().is_empty())
         })
     })
 }
@@ -246,15 +313,19 @@ fn disk() -> anyhow::Result<PathBuf> {
 /// Joins each connection to `listener` to the message bus `to` of the home
 /// machine.
 fn serve_bus(listener: UnixListener, peer: Arc<Peer>, to: Endpoint) -> std::io::Result<()> {
-    std::thread::Builder::new().name("bus".to_owned()).spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (peer, to) = (Arc::clone(&peer), to.clone());
-            let _ = std::thread::Builder::new().name("connect".to_owned()).spawn(move || {
-                // Refused there: the caller sees its connection end.
-                let _ = peer.tunnel(Socket::Bus(stream), to, |_| Ok(()));
-            });
-        }
-    })?;
+    std::thread::Builder::new()
+        .name("bus".to_owned())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (peer, to) = (Arc::clone(&peer), to.clone());
+                let _ = std::thread::Builder::new()
+                    .name("connect".to_owned())
+                    .spawn(move || {
+                        // Refused there: the caller sees its connection end.
+                        let _ = peer.tunnel(Socket::Bus(stream), to, |_| Ok(()));
+                    });
+            }
+        })?;
     Ok(())
 }
 
@@ -262,14 +333,18 @@ fn serve_bus(listener: UnixListener, peer: Arc<Peer>, to: Endpoint) -> std::io::
 /// [`Question`]. The answer is `ok` or `error ERRNO` in a line of its own, and
 /// then the text of a call, or the connection itself.
 fn serve_questions(listener: UnixListener, peer: Arc<Peer>) -> std::io::Result<()> {
-    std::thread::Builder::new().name("questions".to_owned()).spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let peer = Arc::clone(&peer);
-            let _ = std::thread::Builder::new().name("question".to_owned()).spawn(move || {
-                let _ = answer_question(stream, &peer);
-            });
-        }
-    })?;
+    std::thread::Builder::new()
+        .name("questions".to_owned())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let peer = Arc::clone(&peer);
+                let _ = std::thread::Builder::new()
+                    .name("question".to_owned())
+                    .spawn(move || {
+                        let _ = answer_question(stream, &peer);
+                    });
+            }
+        })?;
     Ok(())
 }
 
@@ -297,12 +372,16 @@ fn answer_question(mut stream: UnixStream, peer: &Arc<Peer>) -> std::io::Result<
         }
         Question::Unix(path) => {
             use std::os::unix::ffi::OsStrExt;
-            Endpoint::Unix(super::wire::Bytes::from(path.as_os_str().as_bytes().to_vec()))
+            Endpoint::Unix(super::wire::Bytes::from(
+                path.as_os_str().as_bytes().to_vec(),
+            ))
         }
         Question::Port { port, v6 } => Endpoint::Port { port, v6 },
         Question::Lock(path) => {
             use std::os::unix::ffi::OsStrExt;
-            Endpoint::Lock(super::wire::Bytes::from(path.as_os_str().as_bytes().to_vec()))
+            Endpoint::Lock(super::wire::Bytes::from(
+                path.as_os_str().as_bytes().to_vec(),
+            ))
         }
     };
     let mut told = stream.try_clone()?;
@@ -361,9 +440,15 @@ pub fn run() -> anyhow::Result<()> {
     if let Some(program) = lock(&own.program).take()
         && let Ok(program) = i32::try_from(program)
     {
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(program), nix::sys::signal::Signal::SIGTERM);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(program),
+            nix::sys::signal::Signal::SIGTERM,
+        );
         std::thread::sleep(super::END_GRACE);
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(program), nix::sys::signal::Signal::SIGKILL);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(program),
+            nix::sys::signal::Signal::SIGKILL,
+        );
     }
     leave()
 }

@@ -6,14 +6,17 @@
 //! page cache. Both hold until the other end notes a change, so what was used
 //! once costs nothing more than a file of this machine.
 
-use super::wire::{Answer, Ask, Attr, Bytes, Errno, Lock, Note, Peer, Serve, SetAttr, SetTime, Time, Work, lock};
+use super::wire::{
+    Answer, Ask, Attr, Bytes, Errno, Lock, Note, Peer, Serve, SetAttr, SetTime, Time, Work, lock,
+};
 use fuser::consts::{
     FOPEN_CACHE_DIR, FOPEN_KEEP_CACHE, FUSE_ASYNC_READ, FUSE_CACHE_SYMLINKS, FUSE_DO_READDIRPLUS,
     FUSE_PARALLEL_DIROPS, FUSE_POSIX_LOCKS, FUSE_READDIRPLUS_AUTO,
 };
 use fuser::{
-    FileAttr, FileType, Filesystem, KernelConfig, Notifier, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLock, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    FileAttr, FileType, Filesystem, KernelConfig, Notifier, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLock, ReplyOpen, ReplyStatfs,
+    ReplyWrite, Request, TimeOrNow,
 };
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -53,7 +56,10 @@ struct Entry {
 
 impl From<Attr> for Entry {
     fn from(attr: Attr) -> Self {
-        Self { attr: Some(attr), given: None }
+        Self {
+            attr: Some(attr),
+            given: None,
+        }
     }
 }
 
@@ -161,7 +167,8 @@ impl Serve for Notes {
     fn note(&self, note: Note) {
         match note {
             Note::Changed { watch, name, attr } => {
-                self.shared.changed(watch, &OsString::from_vec(name.into_vec()), attr);
+                self.shared
+                    .changed(watch, &OsString::from_vec(name.into_vec()), attr);
             }
             Note::Moved { watch } => self.shared.moved(watch),
             Note::Everything => self.shared.forget_all(),
@@ -197,7 +204,10 @@ fn system_time(time: Time) -> SystemTime {
 fn wire_time(time: SystemTime) -> Time {
     let whole = |seconds: u64| i64::try_from(seconds).unwrap_or(i64::MAX);
     match time.duration_since(UNIX_EPOCH) {
-        Ok(since) => Time { seconds: whole(since.as_secs()), nanos: since.subsec_nanos() },
+        Ok(since) => Time {
+            seconds: whole(since.as_secs()),
+            nanos: since.subsec_nanos(),
+        },
         Err(before) => {
             let before = before.duration();
             let round = u64::from(before.subsec_nanos() > 0);
@@ -258,7 +268,9 @@ fn absent(reply: ReplyEntry, holds: Duration) {
 }
 
 fn slice(bytes: &[u8], offset: u64, size: u32) -> &[u8] {
-    let start = usize::try_from(offset).unwrap_or(usize::MAX).min(bytes.len());
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
     let end = start
         .saturating_add(usize::try_from(size).unwrap_or(0))
         .min(bytes.len());
@@ -328,9 +340,14 @@ impl Tree {
     /// How long the kernel may keep what it is told of an entry in `parent`.
     /// Other names of the file can lie in directories nobody watches.
     fn holds(&self, parent: u64, attr: Option<&Attr>) -> Duration {
-        let watched = matches!(self.listed.get(&parent), Some(Listed::All(known)) if known.watch.is_some());
+        let watched =
+            matches!(self.listed.get(&parent), Some(Listed::All(known)) if known.watch.is_some());
         let elsewhere = attr.is_some_and(|attr| attr.links > 1 && !is_directory(attr));
-        if watched && !elsewhere { WATCHED } else { UNWATCHED }
+        if watched && !elsewhere {
+            WATCHED
+        } else {
+            UNWATCHED
+        }
     }
 
     /// Counts the entry as given to the kernel.
@@ -377,7 +394,10 @@ impl Tree {
                         entry.attr = Some(attr.clone());
                         false
                     }
-                    None => known.entries.insert(name.to_owned(), attr.clone().into()).is_none(),
+                    None => known
+                        .entries
+                        .insert(name.to_owned(), attr.clone().into())
+                        .is_none(),
                 },
                 None => {
                     if known.entries.remove(name).is_some() {
@@ -392,7 +412,9 @@ impl Tree {
 
     /// The directory's own times change with its entries.
     fn touched(&mut self, directory: u64) {
-        let Some(node) = self.nodes.get_mut(&directory) else { return };
+        let Some(node) = self.nodes.get_mut(&directory) else {
+            return;
+        };
         node.fresh = false;
         let (parent, name) = (node.parent, node.name.clone());
         self.stale(parent, &name);
@@ -427,12 +449,18 @@ impl Shared {
         match tree.listed.get(&parent) {
             None => Look::List,
             Some(Listed::Single) => Look::Ask,
-            Some(Listed::All(known)) if known.watch.is_none() && known.at.elapsed() > UNWATCHED => Look::List,
+            Some(Listed::All(known)) if known.watch.is_none() && known.at.elapsed() > UNWATCHED => {
+                Look::List
+            }
             Some(Listed::All(known)) => match known.entries.get(name).map(|entry| &entry.attr) {
                 None => Look::Absent,
                 Some(None) => Look::Ask,
                 // Its other names can lie in directories nobody watches.
-                Some(Some(attr)) if attr.links > 1 && !is_directory(attr) && known.at.elapsed() > UNWATCHED => Look::Ask,
+                Some(Some(attr))
+                    if attr.links > 1 && !is_directory(attr) && known.at.elapsed() > UNWATCHED =>
+                {
+                    Look::Ask
+                }
                 Some(Some(attr)) => Look::There(attr.clone()),
             },
         }
@@ -455,41 +483,48 @@ impl Shared {
         tree.asked.insert(directory, vec![then]);
         let path = tree.path(self.root(), directory).unwrap_or_default();
         let shared = Arc::clone(self);
-        self.peer.ask_then(Ask::List { path: Bytes::from(path) }, move |answer| {
-            let waiting = {
-                let mut tree = lock(&shared.tree);
-                tree.unlist(directory);
-                let listed = match answer {
-                    Ok(Answer::Listing(listing)) => {
-                        if let Some(watch) = listing.watch {
-                            tree.watches.insert(watch, directory);
+        self.peer.ask_then(
+            Ask::List {
+                path: Bytes::from(path),
+            },
+            move |answer| {
+                let waiting = {
+                    let mut tree = lock(&shared.tree);
+                    tree.unlist(directory);
+                    let listed = match answer {
+                        Ok(Answer::Listing(listing)) => {
+                            if let Some(watch) = listing.watch {
+                                tree.watches.insert(watch, directory);
+                            }
+                            tree.entries += listing.entries.len();
+                            Listed::All(Known {
+                                entries: listing
+                                    .entries
+                                    .into_iter()
+                                    .map(|(name, attr)| {
+                                        (OsString::from_vec(name.into_vec()), attr.into())
+                                    })
+                                    .collect(),
+                                watch: listing.watch,
+                                at: Instant::now(),
+                            })
                         }
-                        tree.entries += listing.entries.len();
-                        Listed::All(Known {
-                            entries: listing
-                                .entries
-                                .into_iter()
-                                .map(|(name, attr)| (OsString::from_vec(name.into_vec()), attr.into()))
-                                .collect(),
-                            watch: listing.watch,
-                            at: Instant::now(),
-                        })
+                        Ok(_) | Err(_) => Listed::Single,
+                    };
+                    if tree.entries > ENTRIES_MAX {
+                        let all: Vec<u64> = tree.listed.keys().copied().collect();
+                        for other in all {
+                            tree.unlist(other);
+                        }
                     }
-                    Ok(_) | Err(_) => Listed::Single,
+                    tree.listed.insert(directory, listed);
+                    tree.asked.remove(&directory).unwrap_or_default()
                 };
-                if tree.entries > ENTRIES_MAX {
-                    let all: Vec<u64> = tree.listed.keys().copied().collect();
-                    for other in all {
-                        tree.unlist(other);
-                    }
+                for then in waiting {
+                    then(&shared);
                 }
-                tree.listed.insert(directory, listed);
-                tree.asked.remove(&directory).unwrap_or_default()
-            };
-            for then in waiting {
-                then(&shared);
-            }
-        });
+            },
+        );
     }
 
     fn look_up(self: &Arc<Self>, parent: u64, name: OsString, reply: ReplyEntry, again: bool) {
@@ -497,11 +532,19 @@ impl Shared {
         match self.look(&tree, parent, &name) {
             Look::There(attr) => {
                 let id = tree.give(parent, &name, &attr);
-                reply.entry(&tree.holds(parent, Some(&attr)), &file_attr(id, &attr), attr.born);
+                reply.entry(
+                    &tree.holds(parent, Some(&attr)),
+                    &file_attr(id, &attr),
+                    attr.born,
+                );
             }
             Look::Absent => absent(reply, tree.holds(parent, None)),
             Look::List if again => {
-                self.list(&mut tree, parent, Box::new(move |shared| shared.look_up(parent, name, reply, false)));
+                self.list(
+                    &mut tree,
+                    parent,
+                    Box::new(move |shared| shared.look_up(parent, name, reply, false)),
+                );
             }
             Look::List | Look::Ask => {
                 let Some(path) = tree.path_in(self.root(), parent, &name) else {
@@ -511,7 +554,9 @@ impl Shared {
                 };
                 drop(tree);
                 let shared = Arc::clone(self);
-                self.peer.ask_then(Ask::Stat { path }, move |answer| shared.found(parent, &name, answer, reply));
+                self.peer.ask_then(Ask::Stat { path }, move |answer| {
+                    shared.found(parent, &name, answer, reply)
+                });
             }
         }
     }
@@ -523,7 +568,11 @@ impl Shared {
             Ok(Answer::Attr(attr)) => {
                 tree.record(parent, name, Some(&attr));
                 let id = tree.give(parent, name, &attr);
-                reply.entry(&tree.holds(parent, Some(&attr)), &file_attr(id, &attr), attr.born);
+                reply.entry(
+                    &tree.holds(parent, Some(&attr)),
+                    &file_attr(id, &attr),
+                    attr.born,
+                );
             }
             Ok(_) => reply.error(libc::EIO),
             Err(libc::ENOENT) => {
@@ -537,7 +586,9 @@ impl Shared {
     /// The directory itself was moved, removed or given other attributes.
     fn moved(&self, watch: i32) {
         let mut tree = lock(&self.tree);
-        let Some(directory) = tree.watches.get(&watch).copied() else { return };
+        let Some(directory) = tree.watches.get(&watch).copied() else {
+            return;
+        };
         tree.touched(directory);
         tree.unlist(directory);
         drop(tree);
@@ -546,7 +597,9 @@ impl Shared {
 
     fn changed(&self, watch: i32, name: &OsStr, attr: Option<Attr>) {
         let mut tree = lock(&self.tree);
-        let Some(directory) = tree.watches.get(&watch).copied() else { return };
+        let Some(directory) = tree.watches.get(&watch).copied() else {
+            return;
+        };
         let given = match tree.listed.get(&directory) {
             Some(Listed::All(known)) => known.entries.get(name).and_then(|entry| entry.given),
             // Its listing was dropped, and the kernel still has the name.
@@ -561,18 +614,25 @@ impl Shared {
         // brings the attributes as well.
         if let (Some(id), Some(node), Some(attr)) = (given, node, &attr)
             && node.attr.id == attr.id
-            && lock(&self.writes).get(&id).is_some_and(|file| file.open > 0)
+            && lock(&self.writes)
+                .get(&id)
+                .is_some_and(|file| file.open > 0)
         {
             return;
         }
         // What was done from here is known here, and the kernel has it.
         if let (Some(node), Some(attr)) = (node, &attr)
             && node.fresh
-            && (Attr { accessed: attr.accessed, ..node.attr.clone() }) == *attr
+            && (Attr {
+                accessed: attr.accessed,
+                ..node.attr.clone()
+            }) == *attr
         {
             return;
         }
-        let same_file = node.zip(attr.as_ref()).is_some_and(|(node, attr)| node.attr.id == attr.id);
+        let same_file = node
+            .zip(attr.as_ref())
+            .is_some_and(|(node, attr)| node.attr.id == attr.id);
         tree.record(directory, name, attr.as_ref());
         if !same_file {
             tree.touched(directory);
@@ -605,7 +665,10 @@ impl Shared {
                 node.fresh = false;
                 node.read = false;
             }
-            tree.nodes.iter().map(|(id, node)| (*id, node.parent, node.name.clone())).collect()
+            tree.nodes
+                .iter()
+                .map(|(id, node)| (*id, node.parent, node.name.clone()))
+                .collect()
         };
         for (id, parent, name) in known {
             self.tell(Tell::Entry(parent, name));
@@ -632,12 +695,17 @@ impl Shared {
     /// two writes can cross: the later time is the true one.
     fn written(&self, id: u64, attr: Attr) {
         let mut tree = lock(&self.tree);
-        let Some(node) = tree.nodes.get_mut(&id) else { return };
+        let Some(node) = tree.nodes.get_mut(&id) else {
+            return;
+        };
         let time = |attr: &Attr| (attr.changed.seconds, attr.changed.nanos);
         if node.attr.id != attr.id || time(&node.attr) > time(&attr) {
             return;
         }
-        node.attr = Attr { target: node.attr.target.take(), ..attr };
+        node.attr = Attr {
+            target: node.attr.target.take(),
+            ..attr
+        };
         node.at = Instant::now();
         node.fresh = true;
         let (parent, name, attr) = (node.parent, node.name.clone(), node.attr.clone());
@@ -651,9 +719,17 @@ impl Shared {
         lock(&self.writes).entry(id).or_default().open += 1;
         let before = self.unconfirmed.fetch_add(weight, Ordering::SeqCst);
         // Beyond the limit the program waits for this write to be confirmed.
-        let (now, later) = if before + weight <= UNCONFIRMED_MAX { (Some(reply), None) } else { (None, Some(reply)) };
+        let (now, later) = if before + weight <= UNCONFIRMED_MAX {
+            (Some(reply), None)
+        } else {
+            (None, Some(reply))
+        };
         let shared = Arc::clone(self);
-        let ask = Ask::Write { file, offset, bytes: Bytes::from(bytes.to_vec()) };
+        let ask = Ask::Write {
+            file,
+            offset,
+            bytes: Bytes::from(bytes.to_vec()),
+        };
         self.peer.ask_then(ask, move |answer| {
             shared.unconfirmed.fetch_sub(weight, Ordering::SeqCst);
             let refused = match answer {
@@ -680,7 +756,9 @@ impl Shared {
     /// A write to the file was confirmed or refused.
     fn confirmed(self: &Arc<Self>, id: u64, refused: Option<Errno>) {
         let mut writes = lock(&self.writes);
-        let Some(file) = writes.get_mut(&id) else { return };
+        let Some(file) = writes.get_mut(&id) else {
+            return;
+        };
         file.open = file.open.saturating_sub(1);
         if refused.is_some() {
             file.refused = refused;
@@ -724,7 +802,9 @@ impl Shared {
     /// The file has to be asked for again.
     fn stale(&self, id: u64) {
         let mut tree = lock(&self.tree);
-        let Some(node) = tree.nodes.get_mut(&id) else { return };
+        let Some(node) = tree.nodes.get_mut(&id) else {
+            return;
+        };
         node.fresh = false;
         let (parent, name) = (node.parent, node.name.clone());
         tree.stale(parent, &name);
@@ -734,11 +814,16 @@ impl Shared {
     /// is recorded.
     fn differs(&self, id: u64, attr: &Attr) -> bool {
         let mut tree = lock(&self.tree);
-        let Some(node) = tree.nodes.get_mut(&id) else { return true };
+        let Some(node) = tree.nodes.get_mut(&id) else {
+            return true;
+        };
         let differs = node.name.as_bytes().ends_with(SHARED_MEMORY)
             || node.attr.size != attr.size
             || node.attr.modified != attr.modified;
-        node.attr = Attr { target: node.attr.target.take(), ..attr.clone() };
+        node.attr = Attr {
+            target: node.attr.target.take(),
+            ..attr.clone()
+        };
         node.at = Instant::now();
         differs
     }
@@ -748,9 +833,14 @@ impl Shared {
             let tree = lock(&self.tree);
             if let Some(node) = tree.nodes.get(&id)
                 && node.fresh
-                && (node.attr.links <= 1 || is_directory(&node.attr) || node.at.elapsed() <= UNWATCHED)
+                && (node.attr.links <= 1
+                    || is_directory(&node.attr)
+                    || node.at.elapsed() <= UNWATCHED)
             {
-                reply.attr(&tree.holds(node.parent, Some(&node.attr)), &file_attr(id, &node.attr));
+                reply.attr(
+                    &tree.holds(node.parent, Some(&node.attr)),
+                    &file_attr(id, &node.attr),
+                );
                 return;
             }
             tree.path(self.root(), id)
@@ -760,11 +850,16 @@ impl Shared {
             return;
         };
         let shared = Arc::clone(self);
-        self.peer.ask_then(Ask::Stat { path: Bytes::from(path) }, move |answer| match answer {
-            Ok(Answer::Attr(attr)) => shared.attributes_are(id, &attr, reply),
-            Ok(_) => reply.error(libc::EIO),
-            Err(errno) => shared.last_known(id, errno, reply),
-        });
+        self.peer.ask_then(
+            Ask::Stat {
+                path: Bytes::from(path),
+            },
+            move |answer| match answer {
+                Ok(Answer::Attr(attr)) => shared.attributes_are(id, &attr, reply),
+                Ok(_) => reply.error(libc::EIO),
+                Err(errno) => shared.last_known(id, errno, reply),
+            },
+        );
     }
 
     fn attributes_are(&self, id: u64, attr: &Attr, reply: ReplyAttr) {
@@ -823,11 +918,18 @@ impl Shared {
                 None => {}
             }
         }
-        self.peer.ask_then(Ask::Read { file, offset, length: size }, move |answer| match answer {
-            Ok(Answer::Bytes(bytes)) => reply.data(&bytes),
-            Ok(_) => reply.error(libc::EIO),
-            Err(errno) => reply.error(errno),
-        });
+        self.peer.ask_then(
+            Ask::Read {
+                file,
+                offset,
+                length: size,
+            },
+            move |answer| match answer {
+                Ok(Answer::Bytes(bytes)) => reply.data(&bytes),
+                Ok(_) => reply.error(libc::EIO),
+                Err(errno) => reply.error(errno),
+            },
+        );
     }
 
     /// Asks for the whole of a small file that was just opened.
@@ -835,26 +937,35 @@ impl Shared {
         lock(&self.early).insert(file, Early::Coming(Vec::new()));
         let shared = Arc::clone(self);
         let length = u32::try_from(size).unwrap_or(u32::MAX);
-        self.peer.ask_then(Ask::Read { file, offset: 0, length }, move |answer| {
-            let result = match answer {
-                Ok(Answer::Bytes(bytes)) => Ok(bytes),
-                Ok(_) => Err(libc::EIO),
-                Err(errno) => Err(errno),
-            };
-            let mut early = lock(&shared.early);
-            // Closed before it came: the entry is gone, and nobody waits.
-            let Some(place) = early.get_mut(&file) else { return };
-            let before = std::mem::replace(place, Early::Here(result.clone(), Instant::now()));
-            drop(early);
-            if let Early::Coming(waiting) = before {
-                for (offset, size, reply) in waiting {
-                    match &result {
-                        Ok(bytes) => reply.data(slice(bytes, offset, size)),
-                        Err(errno) => reply.error(*errno),
+        self.peer.ask_then(
+            Ask::Read {
+                file,
+                offset: 0,
+                length,
+            },
+            move |answer| {
+                let result = match answer {
+                    Ok(Answer::Bytes(bytes)) => Ok(bytes),
+                    Ok(_) => Err(libc::EIO),
+                    Err(errno) => Err(errno),
+                };
+                let mut early = lock(&shared.early);
+                // Closed before it came: the entry is gone, and nobody waits.
+                let Some(place) = early.get_mut(&file) else {
+                    return;
+                };
+                let before = std::mem::replace(place, Early::Here(result.clone(), Instant::now()));
+                drop(early);
+                if let Early::Coming(waiting) = before {
+                    for (offset, size, reply) in waiting {
+                        match &result {
+                            Ok(bytes) => reply.data(slice(bytes, offset, size)),
+                            Err(errno) => reply.error(*errno),
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
     }
 
     /// What `readdir` shows of a directory, once every entry is known.
@@ -862,17 +973,27 @@ impl Shared {
         let mut tree = lock(&self.tree);
         let ready = match tree.listed.get(&id) {
             Some(Listed::All(known)) => {
-                (known.watch.is_some() || known.at.elapsed() <= UNWATCHED) && known.entries.values().all(|entry| entry.attr.is_some())
+                (known.watch.is_some() || known.at.elapsed() <= UNWATCHED)
+                    && known.entries.values().all(|entry| entry.attr.is_some())
             }
             Some(Listed::Single) | None => false,
         };
         if !ready && again {
-            self.list(&mut tree, id, Box::new(move |shared| shared.open_directory(id, reply, false)));
+            self.list(
+                &mut tree,
+                id,
+                Box::new(move |shared| shared.open_directory(id, reply, false)),
+            );
             return;
         }
         let mut shown = vec![
             (OsString::from("."), id, FileType::Directory, None),
-            (OsString::from(".."), tree.nodes.get(&id).map_or(ROOT, |node| node.parent), FileType::Directory, None),
+            (
+                OsString::from(".."),
+                tree.nodes.get(&id).map_or(ROOT, |node| node.parent),
+                FileType::Directory,
+                None,
+            ),
         ];
         match tree.listed.get(&id) {
             Some(Listed::All(known)) => {
@@ -885,9 +1006,14 @@ impl Shared {
                 let path = tree.path(self.root(), id).unwrap_or_default();
                 drop(tree);
                 // The reason, which the listing did not keep.
-                self.peer.ask_then(Ask::List { path: Bytes::from(path) }, move |answer| {
-                    reply.error(answer.err().unwrap_or(libc::EIO));
-                });
+                self.peer.ask_then(
+                    Ask::List {
+                        path: Bytes::from(path),
+                    },
+                    move |answer| {
+                        reply.error(answer.err().unwrap_or(libc::EIO));
+                    },
+                );
                 return;
             }
         }
@@ -895,7 +1021,14 @@ impl Shared {
         drop(tree);
         let handle = self.file();
         lock(&self.directories).insert(handle, Arc::new(shown));
-        reply.opened(handle, if watched { FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE } else { 0 });
+        reply.opened(
+            handle,
+            if watched {
+                FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE
+            } else {
+                0
+            },
+        );
     }
 
     fn entry_made(self: &Arc<Self>, parent: u64, name: OsString, ask: Ask, reply: ReplyEntry) {
@@ -937,11 +1070,13 @@ fn tell_kernel(told: &mpsc::Receiver<Tell>, kernel: &OnceLock<Notifier>) {
     let mut again: std::collections::VecDeque<(Instant, Tell)> = std::collections::VecDeque::new();
     loop {
         let next = match again.front() {
-            Some((due, _)) => match told.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(tell) => Some(tell),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            },
+            Some((due, _)) => {
+                match told.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(tell) => Some(tell),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
             None => match told.recv() {
                 Ok(tell) => Some(tell),
                 Err(mpsc::RecvError) => return,
@@ -1029,7 +1164,9 @@ impl View {
         let _ = shared.root.set(root.clone());
         let root = Bytes::from(root);
         let Ok(Answer::Attr(attr)) = shared.peer.ask(Ask::Stat { path: root }) else {
-            return Err(std::io::Error::other("the other end does not show its root"));
+            return Err(std::io::Error::other(
+                "the other end does not show its root",
+            ));
         };
         lock(&shared.tree).nodes.insert(
             ROOT,
@@ -1048,7 +1185,11 @@ impl View {
 }
 
 impl Filesystem for View {
-    fn init(&mut self, _request: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+    fn init(
+        &mut self,
+        _request: &Request<'_>,
+        config: &mut KernelConfig,
+    ) -> Result<(), libc::c_int> {
         let _ = config.add_capabilities(
             FUSE_ASYNC_READ
                 | FUSE_CACHE_SYMLINKS
@@ -1070,7 +1211,9 @@ impl Filesystem for View {
 
     fn forget(&mut self, _request: &Request<'_>, id: u64, count: u64) {
         let mut tree = lock(&self.0.tree);
-        let Some(node) = tree.nodes.get_mut(&id) else { return };
+        let Some(node) = tree.nodes.get_mut(&id) else {
+            return;
+        };
         node.lookups = node.lookups.saturating_sub(count);
         if node.lookups == 0 && id != ROOT {
             tree.nodes.remove(&id);
@@ -1080,7 +1223,8 @@ impl Filesystem for View {
     }
 
     fn getattr(&mut self, _request: &Request<'_>, id: u64, _file: Option<u64>, reply: ReplyAttr) {
-        self.0.after_writes(id, move |shared| shared.attributes(id, reply));
+        self.0
+            .after_writes(id, move |shared| shared.attributes(id, reply));
     }
 
     fn setattr(
@@ -1116,11 +1260,14 @@ impl Filesystem for View {
         self.0.after_writes(id, move |shared| {
             let peer = Arc::clone(&shared.peer);
             let shared = Arc::clone(shared);
-            peer.ask_then(Ask::Change { path, file, change }, move |answer| match answer {
-                Ok(Answer::Attr(attr)) => shared.attributes_are(id, &attr, reply),
-                Ok(_) => reply.error(libc::EIO),
-                Err(errno) => reply.error(errno),
-            });
+            peer.ask_then(
+                Ask::Change { path, file, change },
+                move |answer| match answer {
+                    Ok(Answer::Attr(attr)) => shared.attributes_are(id, &attr, reply),
+                    Ok(_) => reply.error(libc::EIO),
+                    Err(errno) => reply.error(errno),
+                },
+            );
         });
     }
 
@@ -1138,11 +1285,16 @@ impl Filesystem for View {
             reply.error(libc::ESTALE);
             return;
         };
-        self.0.peer.ask_then(Ask::Stat { path }, move |answer| match answer {
-            Ok(Answer::Attr(Attr { target: Some(target), .. })) => reply.data(&target),
-            Ok(_) => reply.error(libc::EINVAL),
-            Err(errno) => reply.error(errno),
-        });
+        self.0
+            .peer
+            .ask_then(Ask::Stat { path }, move |answer| match answer {
+                Ok(Answer::Attr(Attr {
+                    target: Some(target),
+                    ..
+                })) => reply.data(&target),
+                Ok(_) => reply.error(libc::EINVAL),
+                Err(errno) => reply.error(errno),
+            });
     }
 
     fn mknod(
@@ -1159,15 +1311,33 @@ impl Filesystem for View {
             reply.error(libc::ESTALE);
             return;
         };
-        self.0.entry_made(parent, name.to_owned(), Ask::MakeNode { path, mode, device }, reply);
+        self.0.entry_made(
+            parent,
+            name.to_owned(),
+            Ask::MakeNode { path, mode, device },
+            reply,
+        );
     }
 
-    fn mkdir(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, mode: u32, _umask: u32, reply: ReplyEntry) {
+    fn mkdir(
+        &mut self,
+        _request: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
         let Some(path) = self.0.path_in(parent, name) else {
             reply.error(libc::ESTALE);
             return;
         };
-        self.0.entry_made(parent, name.to_owned(), Ask::MakeDirectory { path, mode }, reply);
+        self.0.entry_made(
+            parent,
+            name.to_owned(),
+            Ask::MakeDirectory { path, mode },
+            reply,
+        );
     }
 
     fn unlink(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -1175,7 +1345,8 @@ impl Filesystem for View {
             reply.error(libc::ESTALE);
             return;
         };
-        self.0.entry_removed(parent, name.to_owned(), Ask::Remove { path }, reply);
+        self.0
+            .entry_removed(parent, name.to_owned(), Ask::Remove { path }, reply);
     }
 
     fn rmdir(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -1183,16 +1354,33 @@ impl Filesystem for View {
             reply.error(libc::ESTALE);
             return;
         };
-        self.0.entry_removed(parent, name.to_owned(), Ask::RemoveDirectory { path }, reply);
+        self.0.entry_removed(
+            parent,
+            name.to_owned(),
+            Ask::RemoveDirectory { path },
+            reply,
+        );
     }
 
-    fn symlink(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, target: &Path, reply: ReplyEntry) {
+    fn symlink(
+        &mut self,
+        _request: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
         let Some(path) = self.0.path_in(parent, name) else {
             reply.error(libc::ESTALE);
             return;
         };
         let target = Bytes::from(target.as_os_str().as_bytes().to_vec());
-        self.0.entry_made(parent, name.to_owned(), Ask::MakeSymlink { path, target }, reply);
+        self.0.entry_made(
+            parent,
+            name.to_owned(),
+            Ask::MakeSymlink { path, target },
+            reply,
+        );
     }
 
     fn rename(
@@ -1205,49 +1393,66 @@ impl Filesystem for View {
         flags: u32,
         reply: ReplyEmpty,
     ) {
-        let (Some(from), Some(to)) = (self.0.path_in(parent, name), self.0.path_in(new_parent, new_name)) else {
+        let (Some(from), Some(to)) = (
+            self.0.path_in(parent, name),
+            self.0.path_in(new_parent, new_name),
+        ) else {
             reply.error(libc::ESTALE);
             return;
         };
         let (name, new_name) = (name.to_owned(), new_name.to_owned());
         let shared = Arc::clone(&self.0);
-        self.0.peer.ask_then(Ask::Rename { from, to, flags }, move |answer| match answer {
-            Ok(_) => {
-                {
-                    let mut tree = lock(&shared.tree);
-                    // Both names are asked for again; the node goes along, so
-                    // open files and directories below it keep their path.
-                    let moved = tree
-                        .nodes
-                        .iter()
-                        .find(|(_, node)| node.parent == parent && node.name == name)
-                        .map(|(id, _)| *id);
-                    if let Some(node) = moved.and_then(|id| tree.nodes.get_mut(&id)) {
-                        node.parent = new_parent;
-                        node.name = new_name.clone();
-                        node.fresh = false;
-                    }
-                    for (directory, name) in [(parent, &name), (new_parent, &new_name)] {
-                        if let Some(Listed::All(known)) = tree.listed.get_mut(&directory)
-                            && known.entries.insert(name.clone(), Entry::default()).is_none()
-                        {
-                            tree.entries += 1;
+        self.0.peer.ask_then(
+            Ask::Rename { from, to, flags },
+            move |answer| match answer {
+                Ok(_) => {
+                    {
+                        let mut tree = lock(&shared.tree);
+                        // Both names are asked for again; the node goes along, so
+                        // open files and directories below it keep their path.
+                        let moved = tree
+                            .nodes
+                            .iter()
+                            .find(|(_, node)| node.parent == parent && node.name == name)
+                            .map(|(id, _)| *id);
+                        if let Some(node) = moved.and_then(|id| tree.nodes.get_mut(&id)) {
+                            node.parent = new_parent;
+                            node.name = new_name.clone();
+                            node.fresh = false;
                         }
-                        tree.touched(directory);
+                        for (directory, name) in [(parent, &name), (new_parent, &new_name)] {
+                            if let Some(Listed::All(known)) = tree.listed.get_mut(&directory)
+                                && known
+                                    .entries
+                                    .insert(name.clone(), Entry::default())
+                                    .is_none()
+                            {
+                                tree.entries += 1;
+                            }
+                            tree.touched(directory);
+                        }
                     }
+                    reply.ok();
                 }
-                reply.ok();
-            }
-            Err(errno) => reply.error(errno),
-        });
+                Err(errno) => reply.error(errno),
+            },
+        );
     }
 
-    fn link(&mut self, _request: &Request<'_>, id: u64, parent: u64, name: &OsStr, reply: ReplyEntry) {
+    fn link(
+        &mut self,
+        _request: &Request<'_>,
+        id: u64,
+        parent: u64,
+        name: &OsStr,
+        reply: ReplyEntry,
+    ) {
         let (Some(path), Some(to)) = (self.0.path(id), self.0.path_in(parent, name)) else {
             reply.error(libc::ESTALE);
             return;
         };
-        self.0.entry_made(parent, name.to_owned(), Ask::MakeLink { path, to }, reply);
+        self.0
+            .entry_made(parent, name.to_owned(), Ask::MakeLink { path, to }, reply);
     }
 
     fn open(&mut self, _request: &Request<'_>, id: u64, flags: i32, reply: ReplyOpen) {
@@ -1308,7 +1513,8 @@ impl Filesystem for View {
         reply: ReplyData,
     ) {
         let offset = u64::try_from(offset).unwrap_or(0);
-        self.0.after_writes(id, move |shared| shared.read(file, offset, size, reply));
+        self.0
+            .after_writes(id, move |shared| shared.read(file, offset, size, reply));
     }
 
     fn write(
@@ -1323,15 +1529,24 @@ impl Filesystem for View {
         _owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        self.0.write(id, file, u64::try_from(offset).unwrap_or(0), bytes, reply);
+        self.0
+            .write(id, file, u64::try_from(offset).unwrap_or(0), bytes, reply);
     }
 
     /// Whoever closes a file learns whether its writes arrived.
-    fn flush(&mut self, _request: &Request<'_>, id: u64, _file: u64, _owner: u64, reply: ReplyEmpty) {
-        self.0.after_writes(id, move |shared| match shared.refused(id) {
-            None => reply.ok(),
-            Some(errno) => reply.error(errno),
-        });
+    fn flush(
+        &mut self,
+        _request: &Request<'_>,
+        id: u64,
+        _file: u64,
+        _owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        self.0
+            .after_writes(id, move |shared| match shared.refused(id) {
+                None => reply.ok(),
+                Some(errno) => reply.error(errno),
+            });
     }
 
     fn release(
@@ -1350,17 +1565,25 @@ impl Filesystem for View {
     }
 
     fn fsync(&mut self, _request: &Request<'_>, id: u64, file: u64, data: bool, reply: ReplyEmpty) {
-        self.0.after_writes(id, move |shared| match shared.refused(id) {
-            None => shared.empty(Ask::Sync { file, data }, reply),
-            Some(errno) => reply.error(errno),
-        });
+        self.0
+            .after_writes(id, move |shared| match shared.refused(id) {
+                None => shared.empty(Ask::Sync { file, data }, reply),
+                Some(errno) => reply.error(errno),
+            });
     }
 
     fn opendir(&mut self, _request: &Request<'_>, id: u64, _flags: i32, reply: ReplyOpen) {
         self.0.open_directory(id, reply, true);
     }
 
-    fn readdir(&mut self, _request: &Request<'_>, _id: u64, handle: u64, offset: i64, mut reply: ReplyDirectory) {
+    fn readdir(
+        &mut self,
+        _request: &Request<'_>,
+        _id: u64,
+        handle: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
         let shown = lock(&self.0.directories).get(&handle).cloned();
         let Some(shown) = shown else {
             reply.error(libc::EBADF);
@@ -1405,7 +1628,11 @@ impl Filesystem for View {
                 }
                 Some(attr) => {
                     let id = tree.number(directory, name, attr);
-                    let holds = if current { tree.holds(directory, Some(attr)) } else { Duration::ZERO };
+                    let holds = if current {
+                        tree.holds(directory, Some(attr))
+                    } else {
+                        Duration::ZERO
+                    };
                     let full = reply.add(id, next, name, &holds, &file_attr(id, attr), attr.born);
                     if !full {
                         tree.give(directory, name, attr);
@@ -1421,7 +1648,14 @@ impl Filesystem for View {
         reply.ok();
     }
 
-    fn releasedir(&mut self, _request: &Request<'_>, _id: u64, handle: u64, _flags: i32, reply: ReplyEmpty) {
+    fn releasedir(
+        &mut self,
+        _request: &Request<'_>,
+        _id: u64,
+        handle: u64,
+        _flags: i32,
+        reply: ReplyEmpty,
+    ) {
         lock(&self.0.directories).remove(&handle);
         reply.ok();
     }
@@ -1431,13 +1665,26 @@ impl Filesystem for View {
             reply.error(libc::ESTALE);
             return;
         };
-        self.0.peer.ask_then(Ask::Space { path }, move |answer| match answer {
-            Ok(Answer::Space { blocks, free, available, files, files_free, block, name, fragment }) => {
-                reply.statfs(blocks, free, available, files, files_free, block, name, fragment);
-            }
-            Ok(_) => reply.error(libc::EIO),
-            Err(errno) => reply.error(errno),
-        });
+        self.0
+            .peer
+            .ask_then(Ask::Space { path }, move |answer| match answer {
+                Ok(Answer::Space {
+                    blocks,
+                    free,
+                    available,
+                    files,
+                    files_free,
+                    block,
+                    name,
+                    fragment,
+                }) => {
+                    reply.statfs(
+                        blocks, free, available, files, files_free, block, name, fragment,
+                    );
+                }
+                Ok(_) => reply.error(libc::EIO),
+                Err(errno) => reply.error(errno),
+            });
     }
 
     fn create(
@@ -1456,20 +1703,34 @@ impl Filesystem for View {
         };
         let (file, name) = (self.0.file(), name.to_owned());
         let shared = Arc::clone(&self.0);
-        self.0.peer.ask_then(Ask::Create { file, path, flags, mode }, move |answer| match answer {
-            Ok(Answer::Attr(attr)) => {
-                shared.made(parent, &name, Some(&attr));
-                let mut tree = lock(&shared.tree);
-                let id = tree.give(parent, &name, &attr);
-                if let Some(node) = tree.nodes.get_mut(&id) {
-                    node.read = true;
+        self.0.peer.ask_then(
+            Ask::Create {
+                file,
+                path,
+                flags,
+                mode,
+            },
+            move |answer| match answer {
+                Ok(Answer::Attr(attr)) => {
+                    shared.made(parent, &name, Some(&attr));
+                    let mut tree = lock(&shared.tree);
+                    let id = tree.give(parent, &name, &attr);
+                    if let Some(node) = tree.nodes.get_mut(&id) {
+                        node.read = true;
+                    }
+                    let holds = tree.holds(parent, Some(&attr));
+                    reply.created(
+                        &holds,
+                        &file_attr(id, &attr),
+                        attr.born,
+                        file,
+                        FOPEN_KEEP_CACHE,
+                    );
                 }
-                let holds = tree.holds(parent, Some(&attr));
-                reply.created(&holds, &file_attr(id, &attr), attr.born, file, FOPEN_KEEP_CACHE);
-            }
-            Ok(_) => reply.error(libc::EIO),
-            Err(errno) => reply.error(errno),
-        });
+                Ok(_) => reply.error(libc::EIO),
+                Err(errno) => reply.error(errno),
+            },
+        );
     }
 
     fn getlk(
@@ -1484,12 +1745,19 @@ impl Filesystem for View {
         pid: u32,
         reply: ReplyLock,
     ) {
-        let lock = Lock { kind, start, end, pid };
-        self.0.peer.ask_then(Ask::GetLock { file, lock }, move |answer| match answer {
-            Ok(Answer::Lock(lock)) => reply.locked(lock.start, lock.end, lock.kind, lock.pid),
-            Ok(_) => reply.error(libc::EIO),
-            Err(errno) => reply.error(errno),
-        });
+        let lock = Lock {
+            kind,
+            start,
+            end,
+            pid,
+        };
+        self.0
+            .peer
+            .ask_then(Ask::GetLock { file, lock }, move |answer| match answer {
+                Ok(Answer::Lock(lock)) => reply.locked(lock.start, lock.end, lock.kind, lock.pid),
+                Ok(_) => reply.error(libc::EIO),
+                Err(errno) => reply.error(errno),
+            });
     }
 
     /// A program that takes a lock wants to see what the last holder wrote, so
@@ -1507,21 +1775,29 @@ impl Filesystem for View {
         wait: bool,
         reply: ReplyEmpty,
     ) {
-        let lock = Lock { kind, start, end, pid: 0 };
+        let lock = Lock {
+            kind,
+            start,
+            end,
+            pid: 0,
+        };
         // The next holder of the lock is to find what was written under it.
         self.0.after_writes(id, move |shared| {
             let peer = Arc::clone(&shared.peer);
             let shared = Arc::clone(shared);
-            peer.ask_then(Ask::SetLock { file, lock, wait }, move |answer| match answer {
-                Ok(Answer::Attr(attr)) => {
-                    if kind != libc::F_UNLCK && shared.differs(id, &attr) {
-                        shared.tell(Tell::Contents(id));
+            peer.ask_then(
+                Ask::SetLock { file, lock, wait },
+                move |answer| match answer {
+                    Ok(Answer::Attr(attr)) => {
+                        if kind != libc::F_UNLCK && shared.differs(id, &attr) {
+                            shared.tell(Tell::Contents(id));
+                        }
+                        shared.tell(Tell::Locked(reply));
                     }
-                    shared.tell(Tell::Locked(reply));
-                }
-                Ok(_) => reply.error(libc::EIO),
-                Err(errno) => reply.error(errno),
-            });
+                    Ok(_) => reply.error(libc::EIO),
+                    Err(errno) => reply.error(errno),
+                },
+            );
         });
     }
 }

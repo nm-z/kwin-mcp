@@ -52,7 +52,9 @@ const END_GRACE: Duration = Duration::from_secs(10);
 /// The socket for questions to the home machine, in a program that runs in its
 /// files on a machine it borrowed. None at home.
 pub fn questions() -> Option<PathBuf> {
-    std::env::var_os(QUESTION).filter(|path| !path.is_empty()).map(PathBuf::from)
+    std::env::var_os(QUESTION)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 /// `path` of another machine whose files are seen at `place`.
@@ -63,7 +65,10 @@ pub fn seen_at(place: &Path, path: &Path) -> PathBuf {
 /// Asks the home machine, through its socket `questions` here, for text.
 pub fn call(questions: &Path, name: &str, arguments: String) -> std::io::Result<String> {
     use std::io::Read;
-    let question = Question::Call { name: name.to_owned(), arguments };
+    let question = Question::Call {
+        name: name.to_owned(),
+        arguments,
+    };
     let mut text = String::new();
     lend::question(questions, &question)?
         .map_err(std::io::Error::from_raw_os_error)?

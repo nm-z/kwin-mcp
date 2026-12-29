@@ -89,37 +89,106 @@ pub struct Lock {
 /// the asking end gave to an open file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Ask {
-    List { path: Bytes },
-    Stat { path: Bytes },
-    Open { file: u64, path: Bytes, flags: i32 },
-    Create { file: u64, path: Bytes, flags: i32, mode: u32 },
-    Read { file: u64, offset: u64, length: u32 },
-    Write { file: u64, offset: u64, bytes: Bytes },
-    Sync { file: u64, data: bool },
-    Close { file: u64 },
-    GetLock { file: u64, lock: Lock },
+    List {
+        path: Bytes,
+    },
+    Stat {
+        path: Bytes,
+    },
+    Open {
+        file: u64,
+        path: Bytes,
+        flags: i32,
+    },
+    Create {
+        file: u64,
+        path: Bytes,
+        flags: i32,
+        mode: u32,
+    },
+    Read {
+        file: u64,
+        offset: u64,
+        length: u32,
+    },
+    Write {
+        file: u64,
+        offset: u64,
+        bytes: Bytes,
+    },
+    Sync {
+        file: u64,
+        data: bool,
+    },
+    Close {
+        file: u64,
+    },
+    GetLock {
+        file: u64,
+        lock: Lock,
+    },
     /// Answered with the file's attributes, as it is once the lock is held.
-    SetLock { file: u64, lock: Lock, wait: bool },
-    Change { path: Bytes, file: Option<u64>, change: SetAttr },
-    MakeDirectory { path: Bytes, mode: u32 },
-    MakeNode { path: Bytes, mode: u32, device: u32 },
-    MakeSymlink { path: Bytes, target: Bytes },
-    MakeLink { path: Bytes, to: Bytes },
-    Remove { path: Bytes },
-    RemoveDirectory { path: Bytes },
-    Rename { from: Bytes, to: Bytes, flags: u32 },
-    Space { path: Bytes },
+    SetLock {
+        file: u64,
+        lock: Lock,
+        wait: bool,
+    },
+    Change {
+        path: Bytes,
+        file: Option<u64>,
+        change: SetAttr,
+    },
+    MakeDirectory {
+        path: Bytes,
+        mode: u32,
+    },
+    MakeNode {
+        path: Bytes,
+        mode: u32,
+        device: u32,
+    },
+    MakeSymlink {
+        path: Bytes,
+        target: Bytes,
+    },
+    MakeLink {
+        path: Bytes,
+        to: Bytes,
+    },
+    Remove {
+        path: Bytes,
+    },
+    RemoveDirectory {
+        path: Bytes,
+    },
+    Rename {
+        from: Bytes,
+        to: Bytes,
+        flags: u32,
+    },
+    Space {
+        path: Bytes,
+    },
     /// Joins tunnel `tunnel` to a socket of the answering machine.
-    Connect { tunnel: u64, to: Endpoint },
+    Connect {
+        tunnel: u64,
+        to: Endpoint,
+    },
     /// A question to the program itself, in JSON.
-    Call { name: String, arguments: String },
+    Call {
+        name: String,
+        arguments: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Endpoint {
     Unix(Bytes),
     /// A port of the loopback, IPv4 or IPv6.
-    Port { port: u16, v6: bool },
+    Port {
+        port: u16,
+        v6: bool,
+    },
     /// A security key, by its node.
     Key(Bytes),
     /// No socket: the lock on this file, held until the tunnel ends.
@@ -160,22 +229,42 @@ pub enum Answer {
 pub enum Note {
     /// Something happened to an entry of a listed directory, which is now as
     /// `attr` says, or gone.
-    Changed { watch: i32, name: Bytes, attr: Option<Attr> },
+    Changed {
+        watch: i32,
+        name: Bytes,
+        attr: Option<Attr>,
+    },
     /// Something happened to a listed directory itself.
-    Moved { watch: i32 },
+    Moved {
+        watch: i32,
+    },
     /// Events were lost: nothing that was listed or read holds any more.
     Everything,
-    Data { tunnel: u64, bytes: Bytes },
+    Data {
+        tunnel: u64,
+        bytes: Bytes,
+    },
     /// The sender of these bytes sends no more.
-    End { tunnel: u64 },
+    End {
+        tunnel: u64,
+    },
     /// So many bytes of the tunnel have been passed on.
-    Passed { tunnel: u64, bytes: u32 },
+    Passed {
+        tunnel: u64,
+        bytes: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 enum Message {
-    Ask { id: u64, ask: Ask },
-    Answer { id: u64, answer: Result<Answer, Errno> },
+    Ask {
+        id: u64,
+        ask: Ask,
+    },
+    Answer {
+        id: u64,
+        answer: Result<Answer, Errno>,
+    },
     Note(Note),
 }
 
@@ -212,14 +301,20 @@ impl Peer {
     /// `home` is true on the home machine.
     pub fn new(mut stream: impl Write + Send + 'static, home: bool) -> Arc<Self> {
         let (out, frames) = mpsc::channel::<Vec<u8>>();
-        let _ = std::thread::Builder::new().name("writer".to_owned()).spawn(move || {
-            for frame in frames {
-                if stream.write_all(&frame).and_then(|()| stream.flush()).is_err() {
-                    // The end of the connection shows in what is read.
-                    return;
+        let _ = std::thread::Builder::new()
+            .name("writer".to_owned())
+            .spawn(move || {
+                for frame in frames {
+                    if stream
+                        .write_all(&frame)
+                        .and_then(|()| stream.flush())
+                        .is_err()
+                    {
+                        // The end of the connection shows in what is read.
+                        return;
+                    }
                 }
-            }
-        });
+            });
         Arc::new(Self {
             out,
             waiting: Mutex::default(),
@@ -246,8 +341,8 @@ impl Peer {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         lock(&self.waiting).insert(id, Box::new(then));
         // The end of the connection may have emptied the table before.
-        let refused = self.ended.load(Ordering::SeqCst)
-            || self.send(&Message::Ask { id, ask }).is_err();
+        let refused =
+            self.ended.load(Ordering::SeqCst) || self.send(&Message::Ask { id, ask }).is_err();
         if refused && let Some(then) = lock(&self.waiting).remove(&id) {
             then(Err(libc::EIO));
         }
@@ -300,12 +395,17 @@ impl Peer {
     /// thread of its own, so it holds up no other.
     fn answer_apart(self: &Arc<Self>, id: u64, work: Work) {
         let peer = Arc::clone(self);
-        let started = std::thread::Builder::new().name("answer".to_owned()).spawn(move || {
-            let answer = work();
-            let _ = peer.send(&Message::Answer { id, answer });
-        });
+        let started = std::thread::Builder::new()
+            .name("answer".to_owned())
+            .spawn(move || {
+                let answer = work();
+                let _ = peer.send(&Message::Answer { id, answer });
+            });
         if started.is_err() {
-            let _ = self.send(&Message::Answer { id, answer: Err(libc::EAGAIN) });
+            let _ = self.send(&Message::Answer {
+                id,
+                answer: Err(libc::EAGAIN),
+            });
         }
     }
 
@@ -334,7 +434,10 @@ impl Peer {
             input.read_exact(&mut frame)?;
             match postcard::from_bytes(&frame).map_err(std::io::Error::other)? {
                 Message::Ask { id, ask } => {
-                    let waits = matches!(ask, Ask::Call { .. } | Ask::Connect { .. } | Ask::SetLock { wait: true, .. });
+                    let waits = matches!(
+                        ask,
+                        Ask::Call { .. } | Ask::Connect { .. } | Ask::SetLock { wait: true, .. }
+                    );
                     let work = serve.take(ask);
                     if waits {
                         self.answer_apart(id, work);
@@ -356,7 +459,10 @@ impl Peer {
     fn noted(&self, note: Note, serve: &Arc<dyn Serve>) {
         let tunnel = |number: &u64| lock(&self.tunnels).get(number).cloned();
         match note {
-            Note::Data { tunnel: number, bytes } => {
+            Note::Data {
+                tunnel: number,
+                bytes,
+            } => {
                 if let Some(tunnel) = tunnel(&number) {
                     let _ = lock(&tunnel.arrived).send(Some(bytes.into_vec()));
                 }
@@ -366,7 +472,10 @@ impl Peer {
                     let _ = lock(&tunnel.arrived).send(None);
                 }
             }
-            Note::Passed { tunnel: number, bytes } => {
+            Note::Passed {
+                tunnel: number,
+                bytes,
+            } => {
                 if let Some(tunnel) = tunnel(&number) {
                     *lock(&tunnel.room) += usize::try_from(bytes).unwrap_or(0);
                     tunnel.more_room.notify_all();
@@ -436,7 +545,10 @@ impl Peer {
                             break;
                         }
                         let passed = u32::try_from(bytes.len()).unwrap_or(0);
-                        peer.tell(Note::Passed { tunnel: number, bytes: passed });
+                        peer.tell(Note::Passed {
+                            tunnel: number,
+                            bytes: passed,
+                        });
                     }
                 }
                 writer.end();
@@ -462,7 +574,9 @@ impl Peer {
                 }
                 (*room).min(TUNNEL_CHUNK)
             };
-            let Some(space) = buffer.get_mut(..most) else { return };
+            let Some(space) = buffer.get_mut(..most) else {
+                return;
+            };
             let read = match reader.read(space) {
                 Ok(0) | Err(_) => return,
                 Ok(read) => read,
@@ -475,7 +589,13 @@ impl Peer {
             if greets {
                 greets = !without_descriptors(&mut bytes);
             }
-            if self.send(&Message::Note(Note::Data { tunnel: number, bytes })).is_err() {
+            if self
+                .send(&Message::Note(Note::Data {
+                    tunnel: number,
+                    bytes,
+                }))
+                .is_err()
+            {
                 return;
             }
         }

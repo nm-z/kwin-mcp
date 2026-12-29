@@ -357,7 +357,11 @@ fn listeners_from(text: &str) -> BTreeSet<(Family, u16)> {
     text.split(' ')
         .filter_map(|one| {
             let (family, port) = one.split_once(':')?;
-            let family = if family == "6" { Family::V6 } else { Family::V4 };
+            let family = if family == "6" {
+                Family::V6
+            } else {
+                Family::V4
+            };
             Some((family, port.parse().ok()?))
         })
         .collect()
@@ -382,11 +386,9 @@ async fn next_home_listeners(
     questions: std::path::PathBuf,
     known: String,
 ) -> std::io::Result<BTreeSet<(Family, u16)>> {
-    let text = tokio::task::spawn_blocking(move || {
-        home::call(&questions, home::LISTENERS, known)
-    })
-    .await
-    .map_err(std::io::Error::other)??;
+    let text = tokio::task::spawn_blocking(move || home::call(&questions, home::LISTENERS, known))
+        .await
+        .map_err(std::io::Error::other)??;
     Ok(listeners_from(&text))
 }
 
@@ -411,8 +413,11 @@ async fn carry_home(
         port,
         v6: family == Family::V6,
     };
-    let connected =
-        tokio::time::timeout(CONNECT_TIMEOUT, home::sockets::connect(questions, &question)).await;
+    let connected = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        home::sockets::connect(questions, &question),
+    )
+    .await;
     match connected {
         Ok(Ok(mut outbound)) => {
             let _ = inbound.set_nodelay(true);

@@ -5356,14 +5356,13 @@ impl OverlayPlan {
                             offered.push(parent);
                             offered.len() - 1
                         });
-                    let folder = isolated_runtime
-                        .join(HOME_SOCKETS)
-                        .join(index.to_string());
+                    let folder = isolated_runtime.join(HOME_SOCKETS).join(index.to_string());
                     std::fs::create_dir_all(&folder)?;
                     let name = path
                         .file_name()
                         .ok_or_else(|| anyhow::anyhow!("unnamed socket {}", path.display()))?;
-                    match home::sockets::offer(&folder.join(name), path.clone(), questions.clone()) {
+                    match home::sockets::offer(&folder.join(name), path.clone(), questions.clone())
+                    {
                         Ok(socket) => self.socket_links.1.push(socket),
                         Err(error) => {
                             eprintln!(
@@ -5560,11 +5559,7 @@ fn keep_cookies(roots: &[kwin_mcp::browser_cookies::CookieRoot]) -> anyhow::Resu
 
 /// Answers a desktop that runs on a borrowed machine in this machine's files.
 /// The files of that machine are seen at `place`.
-fn answer_borrowed(
-    place: &Path,
-    name: &str,
-    arguments: &str,
-) -> Result<String, home::wire::Errno> {
+fn answer_borrowed(place: &Path, name: &str, arguments: &str) -> Result<String, home::wire::Errno> {
     let text = |kept: anyhow::Result<()>| match kept {
         Ok(()) => String::new(),
         Err(error) => format!("{error:#}"),
@@ -17988,12 +17983,13 @@ struct SessionStartParams {
     /// ${XDG_CACHE_HOME:-~/.cache}/kwin-mcp before startup. Default 2048. A lower
     /// value starts on a fuller disk, but session HOME writes fail once it fills.
     disk_min_free_mib: Option<u64>,
-    /// Machine to run the session on: the hostname or IP address, with an
-    /// optional :port, of a kwin-mcp started there with --listen. Paths in
-    /// results and arguments then name that machine's files. local keeps the
-    /// session on this machine; pass it when the task uses this machine's files
-    /// or logins. Omit to let a server with a list of machines pick the one with
-    /// the most room (the result's placement names it); without a list the
+    /// Machine to run the session on, by the name ssh reaches it with: only its
+    /// processor, memory and graphics card are used. The session has this
+    /// machine's files, programs, sign-ins and keys, and paths are this
+    /// machine's. With a :port it is a kwin-mcp started there with --listen,
+    /// which has that machine's files and logins. local keeps the session on
+    /// this machine. Omit to let a server with a list of machines pick the one
+    /// with the most room (the result's placement names it); without a list the
     /// session runs on this machine.
     host: Option<String>,
     /// FIDO security keys to show, as USB vendor:product IDs in hex
@@ -18979,7 +18975,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host runs the desktop on another machine that ssh reaches, with this machine's files, programs and sign-ins; with a :port on that machine's kwin-mcp --listen, with that machine's files. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
     )]
     async fn session_start(
         &self,
