@@ -49,14 +49,22 @@ const PORT_TRIES: usize = 5;
 pub enum Lease {
     /// The desktop's kwin-mcp answers on this port of the loopback here, and
     /// what is in its /tmp over there is in this directory.
-    Ready { port: u16, files: PathBuf },
+    Ready {
+        port: u16,
+        files: PathBuf,
+    },
     Failed(String),
 }
 
 fn runtime() -> anyhow::Result<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).context("XDG_RUNTIME_DIR is not set")?;
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .context("XDG_RUNTIME_DIR is not set")?;
     let path = base.join("kwin-mcp-borrow");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&path)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
     Ok(path)
 }
 
@@ -79,13 +87,26 @@ fn name(host: &str) -> anyhow::Result<String> {
     use std::os::unix::fs::MetadataExt;
     let mut hasher = std::hash::DefaultHasher::new();
     let program = std::fs::metadata("/proc/self/exe").context("read this program")?;
-    (program.dev(), program.ino(), program.size(), program.mtime(), program.mtime_nsec()).hash(&mut hasher);
+    (
+        program.dev(),
+        program.ino(),
+        program.size(),
+        program.mtime(),
+        program.mtime_nsec(),
+    )
+        .hash(&mut hasher);
     for directory in DIRECTORIES {
         std::env::var_os(directory).hash(&mut hasher);
     }
     let plain: String = host
         .chars()
-        .map(|character| if character.is_ascii_alphanumeric() || character == '-' { character } else { '_' })
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
         .collect();
     Ok(format!("{plain}-{:08x}", hasher.finish() >> 32))
 }
@@ -124,7 +145,13 @@ fn contents_name(program: &[u8]) -> String {
 }
 
 /// Starts this program on `host`, and returns the ssh that carries it.
-fn start(host: &str) -> anyhow::Result<(Child, BufReader<std::process::ChildStdout>, std::process::ChildStdin)> {
+fn start(
+    host: &str,
+) -> anyhow::Result<(
+    Child,
+    BufReader<std::process::ChildStdout>,
+    std::process::ChildStdin,
+)> {
     let program = std::fs::read("/proc/self/exe").context("read this program")?;
     let mut child = ssh(host)
         .arg("sh")
@@ -142,7 +169,9 @@ fn start(host: &str) -> anyhow::Result<(Child, BufReader<std::process::ChildStdo
         let mut line = String::new();
         if output.read_line(&mut line)? == 0 {
             let status = child.wait()?;
-            anyhow::bail!("ssh {host} ended ({status}); it has to work without a question: ssh -o BatchMode=yes {host} true");
+            anyhow::bail!(
+                "ssh {host} ended ({status}); it has to work without a question: ssh -o BatchMode=yes {host} true"
+            );
         }
         match line.trim_end() {
             "have" => break,
@@ -155,7 +184,8 @@ fn start(host: &str) -> anyhow::Result<(Child, BufReader<std::process::ChildStdo
             _ => {}
         }
     }
-    await_greeting(&mut output).with_context(|| format!("{host} did not start the program it was sent"))?;
+    await_greeting(&mut output)
+        .with_context(|| format!("{host} did not start the program it was sent"))?;
     Ok((child, output, input))
 }
 
@@ -169,7 +199,10 @@ fn forward(host: &str, remote: u16) -> anyhow::Result<(Child, u16)> {
         drop(free);
         let mut command = Command::new("ssh");
         command
-            .args(SSH.iter().filter(|option| **option != "-oClearAllForwardings=yes"))
+            .args(
+                SSH.iter()
+                    .filter(|option| **option != "-oClearAllForwardings=yes"),
+            )
             .args(["-N", "-oExitOnForwardFailure=yes", "-L"])
             .arg(format!("127.0.0.1:{local}:127.0.0.1:{remote}"))
             .arg("--")
@@ -199,7 +232,10 @@ fn forward(host: &str, remote: u16) -> anyhow::Result<(Child, u16)> {
         let _ = child.kill();
         let _ = child.wait();
     }
-    anyhow::bail!("no port could be forwarded to {host}: {}", last.unwrap_or_default())
+    anyhow::bail!(
+        "no port could be forwarded to {host}: {}",
+        last.unwrap_or_default()
+    )
 }
 
 /// Waits until the program behind `port` answers. Its port is open before it
@@ -207,9 +243,14 @@ fn forward(host: &str, remote: u16) -> anyhow::Result<(Child, u16)> {
 fn await_answer(port: u16) -> anyhow::Result<()> {
     let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
     stream.set_read_timeout(Some(START_WAIT))?;
-    // Any answer will do: this request is refused.
+    // It refuses this request, with an answer or by closing the connection:
+    // either way it runs.
     stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    stream.read_exact(&mut [0]).context("the program did not answer")
+    match stream.read(&mut [0]) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+        Err(error) => Err(error).context("the program did not answer"),
+    }
 }
 
 /// The path of the user's session bus, when it is a socket with a name.
@@ -218,11 +259,17 @@ fn session_bus() -> Option<Bytes> {
     let path = match address {
         Some(address) => address
             .split(';')
-            .find_map(|one| one.strip_prefix("unix:path=").map(|path| path.split(',').next().unwrap_or(path).to_owned()))
+            .find_map(|one| {
+                one.strip_prefix("unix:path=")
+                    .map(|path| path.split(',').next().unwrap_or(path).to_owned())
+            })
             .map(PathBuf::from),
-        None => std::env::var_os("XDG_RUNTIME_DIR").map(|runtime| PathBuf::from(runtime).join("bus")),
+        None => {
+            std::env::var_os("XDG_RUNTIME_DIR").map(|runtime| PathBuf::from(runtime).join("bus"))
+        }
     }?;
-    path.exists().then(|| Bytes::from(path.into_os_string().into_vec()))
+    path.exists()
+        .then(|| Bytes::from(path.into_os_string().into_vec()))
 }
 
 /// Where the process `name` shows the files of the machine it borrows.
@@ -240,7 +287,15 @@ fn entering(program: PathBuf, arguments: Vec<String>) -> anyhow::Result<Entering
             // Of this process, not of the user.
             .filter(|(name, _)| {
                 let name = name.as_bytes();
-                !name.starts_with(b"LISTEN_") && !matches!(name, b"INVOCATION_ID" | b"JOURNAL_STREAM" | b"SYSTEMD_EXEC_PID" | b"MANAGERPID" | b"MANAGERPIDFDID")
+                !name.starts_with(b"LISTEN_")
+                    && !matches!(
+                        name,
+                        b"INVOCATION_ID"
+                            | b"JOURNAL_STREAM"
+                            | b"SYSTEMD_EXEC_PID"
+                            | b"MANAGERPID"
+                            | b"MANAGERPIDFDID"
+                    )
             })
             .map(|(name, value)| (name.into_vec(), value.into_vec()))
             .collect(),
@@ -279,13 +334,18 @@ pub fn borrow(
     let (view, notes) = View::new(Arc::clone(&peer), Arc::new(Served(files)));
     let (reader, serve): (Arc<Peer>, Arc<dyn Serve>) = (Arc::clone(&peer), Arc::new(notes));
     let lender = host.to_owned();
-    std::thread::Builder::new().name("connection".to_owned()).spawn(move || {
-        let ended = reader.run(output, &serve);
-        eprintln!("borrow: the connection to {lender} ended: {ended:?}");
-        std::process::exit(1);
-    })?;
+    std::thread::Builder::new()
+        .name("connection".to_owned())
+        .spawn(move || {
+            let ended = reader.run(output, &serve);
+            eprintln!("borrow: the connection to {lender} ended: {ended:?}");
+            std::process::exit(1);
+        })?;
     let entering = serde_json::to_string(&entering(program, arguments)?)?;
-    let entered = match peer.ask(Ask::Call { name: super::ENTER.to_owned(), arguments: entering }) {
+    let entered = match peer.ask(Ask::Call {
+        name: super::ENTER.to_owned(),
+        arguments: entering,
+    }) {
         Ok(Answer::Text(text)) => serde_json::from_str::<Entered>(&text)?,
         Ok(_) => anyhow::bail!("{host} gave another answer"),
         Err(errno) => anyhow::bail!(
@@ -295,25 +355,46 @@ pub fn borrow(
     };
     let (forward, port) = forward(host, entered.port)?;
     if waits {
-        await_answer(port).with_context(|| format!("{host} started the program in this machine's files"))?;
+        await_answer(port)
+            .with_context(|| format!("{host} started the program in this machine's files"))?;
     }
     let files = files_of(name)?;
     // A mount that a killed process left behind.
-    let _ = Command::new("fusermount3").args(["-u", "-z", "-q", "--"]).arg(&files).status();
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&files)?;
+    let _ = Command::new("fusermount3")
+        .args(["-u", "-z", "-q", "--"])
+        .arg(&files)
+        .status();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&files)?;
     let place = files.clone();
-    std::thread::Builder::new().name("files".to_owned()).spawn(move || {
-        if let Err(error) = view.mount(Path::new("/"), &place) {
-            eprintln!("borrow: the other machine's files at {}: {error}", place.display());
-        }
-    })?;
+    std::thread::Builder::new()
+        .name("files".to_owned())
+        .spawn(move || {
+            if let Err(error) = view.mount(Path::new("/"), &place) {
+                eprintln!(
+                    "borrow: the other machine's files at {}: {error}",
+                    place.display()
+                );
+            }
+        })?;
     let files = super::seen_at(&files, &entered.temporary);
-    Ok(Borrowed { port, files, peer, _connection: connection, _forward: forward })
+    Ok(Borrowed {
+        port,
+        files,
+        peer,
+        _connection: connection,
+        _forward: forward,
+    })
 }
 
 /// The listening socket systemd passed, or one of this process.
 fn socket(name: &str) -> anyhow::Result<UnixListener> {
-    let passed = std::env::var("LISTEN_PID").ok().and_then(|pid| pid.parse::<u32>().ok()) == Some(std::process::id());
+    let passed = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|pid| pid.parse::<u32>().ok())
+        == Some(std::process::id());
     if passed {
         use std::os::fd::FromRawFd;
         // SAFETY: systemd passes the first socket as descriptor 3.
@@ -326,12 +407,22 @@ fn socket(name: &str) -> anyhow::Result<UnixListener> {
 
 /// The `--borrow HOST NAME` process: `program` runs on the other machine, and
 /// `calls` answers its questions.
-pub fn run(host: &str, name: &str, program: PathBuf, arguments: Vec<String>, calls: Calls) -> anyhow::Result<()> {
+pub fn run(
+    host: &str,
+    name: &str,
+    program: PathBuf,
+    arguments: Vec<String>,
+    calls: Calls,
+) -> anyhow::Result<()> {
     let listener = socket(name)?;
-    let borrowed = borrow(host, name, program, arguments, calls, true).inspect_err(|error| eprintln!("borrow: {error:#}"));
+    let borrowed = borrow(host, name, program, arguments, calls, true)
+        .inspect_err(|error| eprintln!("borrow: {error:#}"));
     let (lease, peer) = match &borrowed {
         Ok(borrowed) => (
-            Lease::Ready { port: borrowed.port, files: borrowed.files.clone() },
+            Lease::Ready {
+                port: borrowed.port,
+                files: borrowed.files.clone(),
+            },
             Some(Arc::clone(&borrowed.peer)),
         ),
         Err(error) => (Lease::Failed(format!("{error:#}")), None),
@@ -343,21 +434,31 @@ pub fn run(host: &str, name: &str, program: PathBuf, arguments: Vec<String>, cal
     let failed = peer.is_none();
     if let Some(peer) = peer {
         let (leases, last) = (Arc::clone(&leases), Arc::clone(&last));
-        std::thread::Builder::new().name("idle".to_owned()).spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_secs(60));
-                if leases.load(Ordering::SeqCst) > 0 || super::wire::lock(&last).elapsed() <= IDLE {
-                    continue;
+        std::thread::Builder::new()
+            .name("idle".to_owned())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    if leases.load(Ordering::SeqCst) > 0
+                        || super::wire::lock(&last).elapsed() <= IDLE
+                    {
+                        continue;
+                    }
+                    // A server that was started anew holds no lease for the
+                    // sessions it kept.
+                    let sessions = peer.ask(Ask::Call {
+                        name: super::IN_USE.to_owned(),
+                        arguments: String::new(),
+                    });
+                    if matches!(sessions, Ok(Answer::Text(used)) if used == "false") {
+                        eprintln!(
+                            "borrow: nobody has used the machine for {} hours",
+                            IDLE.as_secs() / 3600
+                        );
+                        std::process::exit(0);
+                    }
                 }
-                // A server that was started anew holds no lease for the
-                // sessions it kept.
-                let sessions = peer.ask(Ask::Call { name: super::IN_USE.to_owned(), arguments: String::new() });
-                if matches!(sessions, Ok(Answer::Text(used)) if used == "false") {
-                    eprintln!("borrow: nobody has used the machine for {} hours", IDLE.as_secs() / 3600);
-                    std::process::exit(0);
-                }
-            }
-        })?;
+            })?;
     }
     for stream in listener.incoming() {
         let mut stream = stream?;
@@ -370,12 +471,14 @@ pub fn run(host: &str, name: &str, program: PathBuf, arguments: Vec<String>, cal
         }
         let (leases, last) = (Arc::clone(&leases), Arc::clone(&last));
         leases.fetch_add(1, Ordering::SeqCst);
-        std::thread::Builder::new().name("lease".to_owned()).spawn(move || {
-            let mut rest = [0; 16];
-            while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
-            *super::wire::lock(&last) = std::time::Instant::now();
-            leases.fetch_sub(1, Ordering::SeqCst);
-        })?;
+        std::thread::Builder::new()
+            .name("lease".to_owned())
+            .spawn(move || {
+                let mut rest = [0; 16];
+                while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+                *super::wire::lock(&last) = std::time::Instant::now();
+                leases.fetch_sub(1, Ordering::SeqCst);
+            })?;
     }
     Ok(())
 }
@@ -414,7 +517,9 @@ pub fn hold(host: &str, options: &[String]) -> anyhow::Result<Held> {
                     let variable = variable.into_string().ok()?;
                     value.to_str()?;
                     // systemd refuses the call for any other name.
-                    let plain = variable.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+                    let plain = variable
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
                     plain.then(|| format!("--setenv={variable}"))
                 }))
                 .arg("--")
@@ -424,15 +529,24 @@ pub fn hold(host: &str, options: &[String]) -> anyhow::Result<Held> {
                 .output()
                 .context("start systemd-run")?;
             UnixStream::connect(&path).with_context(|| {
-                format!("no process for {host}: {}", String::from_utf8_lossy(&made.stderr).trim())
+                format!(
+                    "no process for {host}: {}",
+                    String::from_utf8_lossy(&made.stderr).trim()
+                )
             })?
         }
     };
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    match serde_json::from_str(&line).with_context(|| format!("the process for {host} ended; see journalctl --user -u {unit}"))? {
-        Lease::Ready { port, files } => Ok(Held { port, files, _lease: stream }),
+    match serde_json::from_str(&line)
+        .with_context(|| format!("the process for {host} ended; see journalctl --user -u {unit}"))?
+    {
+        Lease::Ready { port, files } => Ok(Held {
+            port,
+            files,
+            _lease: stream,
+        }),
         Lease::Failed(reason) => anyhow::bail!("{reason}"),
     }
 }

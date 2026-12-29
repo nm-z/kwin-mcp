@@ -48,7 +48,10 @@ impl Machine {
         std::fs::write(other_home.join(MARKER), "other").expect("the other marker");
         let file = |name: &str| directory.join(name).display().to_string();
         for key in ["host", "user"] {
-            run("ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-f", &file(key)]);
+            run(
+                "ssh-keygen",
+                &["-q", "-t", "ed25519", "-N", "", "-f", &file(key)],
+            );
         }
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|socket| socket.local_addr())
@@ -230,7 +233,10 @@ impl Server {
 }
 
 fn id_of(started: &Value) -> String {
-    started["session_id"].as_str().expect("session id").to_owned()
+    started["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned()
 }
 
 /// A file of HOME for the time of a test.
@@ -274,7 +280,11 @@ fn a_desktop_on_another_machine_has_this_machines_files() {
     assert_eq!(kept, "home", "the session changed a file of this machine");
 
     // Its work folder is here under the name that the result gives.
-    let shared = PathBuf::from(started["host_shared_dir"].as_str().expect("host_shared_dir"));
+    let shared = PathBuf::from(
+        started["host_shared_dir"]
+            .as_str()
+            .expect("host_shared_dir"),
+    );
     std::fs::write(shared.join("from-here"), "here").expect("write into the work folder");
     let read = server.output(
         &id,
@@ -297,8 +307,15 @@ fn a_desktop_on_another_machine_has_this_machines_files() {
     );
 
     let stopped = server.tool("session_stop", json!({"session_id": id}));
-    assert_eq!(stopped["result"]["structuredContent"]["status"], "stopped", "{stopped}");
-    assert!(std::fs::symlink_metadata(&shared).is_err(), "{} is left", shared.display());
+    assert_eq!(
+        stopped["result"]["structuredContent"]["status"], "stopped",
+        "{stopped}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&shared).is_err(),
+        "{} is left",
+        shared.display()
+    );
 }
 
 #[test]
@@ -308,7 +325,10 @@ fn a_gap_in_the_network_ends_no_desktop_and_a_dead_caller_ends_its_own() {
     let machine = Machine::start();
     let mut server = Server::start();
     let id = id_of(&server.borrow());
-    assert_eq!(server.output(&id, "sh -c 'echo before; echo end'"), "before\nend\n");
+    assert_eq!(
+        server.output(&id, "sh -c 'echo before; echo end'"),
+        "before\nend\n"
+    );
     machine.signal_connections("-STOP");
     std::thread::sleep(Duration::from_secs(20));
     machine.signal_connections("-CONT");
@@ -332,5 +352,8 @@ fn a_gap_in_the_network_ends_no_desktop_and_a_dead_caller_ends_its_own() {
     // The machine stays borrowed for the next one, which starts sooner.
     let mut next = Server::start();
     let id = id_of(&next.borrow());
-    assert_eq!(next.output(&id, "sh -c 'echo again; echo end'"), "again\nend\n");
+    assert_eq!(
+        next.output(&id, "sh -c 'echo again; echo end'"),
+        "again\nend\n"
+    );
 }

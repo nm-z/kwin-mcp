@@ -6,7 +6,10 @@
 //! a program over there goes on with the file it started with after a package
 //! manager has put another one in its place.
 
-use super::wire::{Answer, Ask, Attr, Bytes, Endpoint, Errno, Listing, Lock, Note, Peer, Serve, SetAttr, SetTime, Socket, Time, Work, lock};
+use super::wire::{
+    Answer, Ask, Attr, Bytes, Endpoint, Errno, Listing, Lock, Note, Peer, Serve, SetAttr, SetTime,
+    Socket, Time, Work, lock,
+};
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
@@ -42,7 +45,8 @@ fn check(result: libc::c_int) -> std::io::Result<()> {
 }
 
 fn c_path(path: &Path) -> std::io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
 }
 
 /// A file the other end has open. It is named before it is opened, because the
@@ -76,7 +80,10 @@ impl Open {
     fn in_turn<T>(&self, place: u64, write: impl FnOnce() -> T) -> T {
         let mut writes = lock(&self.writes);
         while writes.1 + 1 != place {
-            writes = self.written.wait(writes).unwrap_or_else(PoisonError::into_inner);
+            writes = self
+                .written
+                .wait(writes)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         drop(writes);
         let result = write();
@@ -96,7 +103,10 @@ impl Open {
             if let Some(result) = &*state {
                 return result.clone();
             }
-            state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state = self
+                .opened
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -157,7 +167,10 @@ impl Files {
             })
         };
         let device = u64::try_from(device).unwrap_or(0).saturating_add(1);
-        let time = |seconds: i64, nanos: i64| Time { seconds, nanos: u32::try_from(nanos).unwrap_or(0) };
+        let time = |seconds: i64, nanos: i64| Time {
+            seconds,
+            nanos: u32::try_from(nanos).unwrap_or(0),
+        };
         let born = metadata
             .created()
             .ok()
@@ -193,21 +206,34 @@ impl Files {
 
     /// The watch comes before the listing, so a change in between is told.
     fn list(&self, path: &Path) -> Result<Answer, Errno> {
-        let watch = self.watcher.as_ref().and_then(|watcher| watcher.add(path).ok());
+        let watch = self
+            .watcher
+            .as_ref()
+            .and_then(|watcher| watcher.add(path).ok());
         if let Some(watch) = watch {
             lock(&self.watched).insert(watch, path.to_path_buf());
         }
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(path).map_err(|error| errno(&error))?.flatten() {
+        for entry in std::fs::read_dir(path)
+            .map_err(|error| errno(&error))?
+            .flatten()
+        {
             // An entry that is gone by now is none.
-            let Ok(metadata) = entry.metadata() else { continue };
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
             let name = Bytes::from(entry.file_name().as_bytes().to_vec());
             entries.push((name, self.attr(&entry.path(), &metadata)));
         }
         Ok(Answer::Listing(Listing { entries, watch }))
     }
 
-    fn change(&self, path: &Path, open: Option<Arc<Open>>, change: &SetAttr) -> Result<Answer, Errno> {
+    fn change(
+        &self,
+        path: &Path,
+        open: Option<Arc<Open>>,
+        change: &SetAttr,
+    ) -> Result<Answer, Errno> {
         let run = || -> std::io::Result<()> {
             let name = c_path(path)?;
             if let Some(size) = change.size {
@@ -223,7 +249,11 @@ impl Files {
                 let keep = u32::MAX;
                 // SAFETY: as above.
                 check(unsafe {
-                    libc::lchown(name.as_ptr(), change.uid.unwrap_or(keep), change.gid.unwrap_or(keep))
+                    libc::lchown(
+                        name.as_ptr(),
+                        change.uid.unwrap_or(keep),
+                        change.gid.unwrap_or(keep),
+                    )
                 })?;
             }
             if let Some(mode) = change.mode {
@@ -234,7 +264,12 @@ impl Files {
                 let times = [spec(change.accessed), spec(change.modified)];
                 // SAFETY: as above, and the two times outlive the call.
                 check(unsafe {
-                    libc::utimensat(libc::AT_FDCWD, name.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+                    libc::utimensat(
+                        libc::AT_FDCWD,
+                        name.as_ptr(),
+                        times.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
                 })?;
             }
             Ok(())
@@ -269,7 +304,11 @@ impl Files {
                         let attr = std::fs::symlink_metadata(&path)
                             .ok()
                             .map(|metadata| self.attr(&path, &metadata));
-                        peer.tell(Note::Changed { watch, name: Bytes::from(name), attr });
+                        peer.tell(Note::Changed {
+                            watch,
+                            name: Bytes::from(name),
+                            attr,
+                        });
                     }
                     (Some(_) | None, _) => peer.tell(Note::Moved { watch }),
                 }
@@ -279,7 +318,9 @@ impl Files {
 
     fn connect(&self, tunnel: u64, to: Endpoint) -> Result<Answer, Errno> {
         let socket = match to {
-            Endpoint::Unix(name) => std::os::unix::net::UnixStream::connect(path(&name)).map(Socket::Unix),
+            Endpoint::Unix(name) => {
+                std::os::unix::net::UnixStream::connect(path(&name)).map(Socket::Unix)
+            }
             Endpoint::Key(node) => super::key::open(&path(&node)).map(Socket::Unix),
             Endpoint::Lock(file) => hold_lock(&path(&file)).map(Socket::Unix),
             Endpoint::Port { port, v6 } => {
@@ -313,7 +354,12 @@ impl Files {
 
 /// Takes the lock on a file, and returns a socket whose other end holds it.
 fn hold_lock(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
-    let file = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
     let until = std::time::Instant::now() + LOCK_WAIT;
     loop {
         match file.try_lock() {
@@ -321,15 +367,19 @@ fn hold_lock(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(std::fs::TryLockError::WouldBlock) => return Err(std::io::Error::from_raw_os_error(libc::EWOULDBLOCK)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::from_raw_os_error(libc::EWOULDBLOCK));
+            }
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
     }
     let (theirs, mut ours) = std::os::unix::net::UnixStream::pair()?;
-    std::thread::Builder::new().name("lock".to_owned()).spawn(move || {
-        while matches!(ours.read(&mut [0; 16]), Ok(read) if read > 0) {}
-        drop(file);
-    })?;
+    std::thread::Builder::new()
+        .name("lock".to_owned())
+        .spawn(move || {
+            while matches!(ours.read(&mut [0; 16]), Ok(read) if read > 0) {}
+            drop(file);
+        })?;
     Ok(theirs)
 }
 
@@ -462,7 +512,8 @@ fn file_lock(open: &Open, command: i32, wanted: Lock) -> Result<Lock, Errno> {
     request.l_start = start;
     request.l_len = length;
     // SAFETY: the descriptor stays open and the request outlives the call.
-    check(unsafe { libc::fcntl(file.as_raw_fd(), command, &raw mut request) }).map_err(|error| errno(&error))?;
+    check(unsafe { libc::fcntl(file.as_raw_fd(), command, &raw mut request) })
+        .map_err(|error| errno(&error))?;
     Ok(Lock {
         kind: i32::from(request.l_type),
         start: u64::try_from(request.l_start).unwrap_or(0),
@@ -500,7 +551,11 @@ impl Serve for Served {
         match ask {
             Ask::List { path: name } => Box::new(move || files.list(&path(&name))),
             Ask::Stat { path: name } => Box::new(move || files.stat(&path(&name))),
-            Ask::Open { file, path: name, flags } => {
+            Ask::Open {
+                file,
+                path: name,
+                flags,
+            } => {
                 let slot = files.name(file);
                 Box::new(move || {
                     let result = open(&path(&name), flags & !(libc::O_CREAT | libc::O_EXCL), 0);
@@ -508,7 +563,12 @@ impl Serve for Served {
                     result.map(|_| Answer::Done)
                 })
             }
-            Ask::Create { file, path: name, flags, mode } => {
+            Ask::Create {
+                file,
+                path: name,
+                flags,
+                mode,
+            } => {
                 let slot = files.name(file);
                 Box::new(move || {
                     let result = open(&path(&name), flags | libc::O_CREAT, mode);
@@ -517,17 +577,26 @@ impl Serve for Served {
                     files.stat(&path(&name))
                 })
             }
-            Ask::Read { file, offset, length } => match files.opened(file) {
+            Ask::Read {
+                file,
+                offset,
+                length,
+            } => match files.opened(file) {
                 Some(open) => Box::new(move || read(&open, offset, length)),
                 None => missing(),
             },
-            Ask::Write { file, offset, bytes } => match files.opened(file) {
+            Ask::Write {
+                file,
+                offset,
+                bytes,
+            } => match files.opened(file) {
                 Some(open) => {
                     let place = open.arrive();
                     Box::new(move || {
                         open.in_turn(place, || {
                             let file = open.get()?;
-                            file.write_all_at(&bytes, offset).map_err(|error| errno(&error))?;
+                            file.write_all_at(&bytes, offset)
+                                .map_err(|error| errno(&error))?;
                             let metadata = file.metadata().map_err(|error| errno(&error))?;
                             Ok(Answer::Written(files.attr(Path::new(""), &metadata)))
                         })
@@ -538,7 +607,11 @@ impl Serve for Served {
             Ask::Sync { file, data } => match files.opened(file) {
                 Some(open) => Box::new(move || {
                     let file = open.get()?;
-                    done(if data { file.sync_data() } else { file.sync_all() })
+                    done(if data {
+                        file.sync_data()
+                    } else {
+                        file.sync_all()
+                    })
                 }),
                 None => missing(),
             },
@@ -550,12 +623,18 @@ impl Serve for Served {
                 })
             }
             Ask::GetLock { file, lock } => match files.opened(file) {
-                Some(open) => Box::new(move || file_lock(&open, libc::F_OFD_GETLK, lock).map(Answer::Lock)),
+                Some(open) => {
+                    Box::new(move || file_lock(&open, libc::F_OFD_GETLK, lock).map(Answer::Lock))
+                }
                 None => missing(),
             },
             Ask::SetLock { file, lock, wait } => match files.opened(file) {
                 Some(open) => {
-                    let command = if wait { libc::F_OFD_SETLKW } else { libc::F_OFD_SETLK };
+                    let command = if wait {
+                        libc::F_OFD_SETLKW
+                    } else {
+                        libc::F_OFD_SETLK
+                    };
                     Box::new(move || {
                         file_lock(&open, command, lock)?;
                         // What another program wrote before it let go of the
@@ -566,20 +645,30 @@ impl Serve for Served {
                 }
                 None => missing(),
             },
-            Ask::Change { path: name, file, change } => {
+            Ask::Change {
+                path: name,
+                file,
+                change,
+            } => {
                 let open = file.and_then(|file| files.opened(file));
                 Box::new(move || files.change(&path(&name), open, &change))
             }
             Ask::MakeDirectory { path: name, mode } => Box::new(move || {
                 let name = path(&name);
-                nix::unistd::mkdir(&name, nix::sys::stat::Mode::from_bits_truncate(mode)).map_err(number)?;
+                nix::unistd::mkdir(&name, nix::sys::stat::Mode::from_bits_truncate(mode))
+                    .map_err(number)?;
                 files.stat(&name)
             }),
-            Ask::MakeNode { path: name, mode, device } => Box::new(move || {
+            Ask::MakeNode {
+                path: name,
+                mode,
+                device,
+            } => Box::new(move || {
                 let name = path(&name);
                 let c_name = c_path(&name).map_err(|error| errno(&error))?;
                 // SAFETY: the path is NUL-terminated and outlives the call.
-                check(unsafe { libc::mknod(c_name.as_ptr(), mode, u64::from(device)) }).map_err(|error| errno(&error))?;
+                check(unsafe { libc::mknod(c_name.as_ptr(), mode, u64::from(device)) })
+                    .map_err(|error| errno(&error))?;
                 files.stat(&name)
             }),
             Ask::MakeSymlink { path: name, target } => Box::new(move || {
@@ -593,20 +682,33 @@ impl Serve for Served {
                 files.stat(&to)
             }),
             Ask::Remove { path: name } => Box::new(move || done(std::fs::remove_file(path(&name)))),
-            Ask::RemoveDirectory { path: name } => Box::new(move || done(std::fs::remove_dir(path(&name)))),
+            Ask::RemoveDirectory { path: name } => {
+                Box::new(move || done(std::fs::remove_dir(path(&name))))
+            }
             Ask::Rename { from, to, flags } => Box::new(move || {
                 let (from, to) = (c_path(&path(&from)), c_path(&path(&to)));
-                let (from, to) = (from.map_err(|error| errno(&error))?, to.map_err(|error| errno(&error))?);
+                let (from, to) = (
+                    from.map_err(|error| errno(&error))?,
+                    to.map_err(|error| errno(&error))?,
+                );
                 // SAFETY: both paths are NUL-terminated and outlive the call.
                 done(check(unsafe {
-                    libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), flags)
+                    libc::renameat2(
+                        libc::AT_FDCWD,
+                        from.as_ptr(),
+                        libc::AT_FDCWD,
+                        to.as_ptr(),
+                        flags,
+                    )
                 }))
             }),
             Ask::Space { path: name } => Box::new(move || space(&path(&name))),
             Ask::Connect { tunnel, to } => Box::new(move || files.connect(tunnel, to)),
             Ask::Call { name, arguments } => Box::new(move || {
                 if name == super::key::KEYS {
-                    return serde_json::to_string(&super::key::keys()).map(Answer::Text).map_err(|_| libc::EIO);
+                    return serde_json::to_string(&super::key::keys())
+                        .map(Answer::Text)
+                        .map_err(|_| libc::EIO);
                 }
                 (files.calls)(&name, &arguments).map(Answer::Text)
             }),

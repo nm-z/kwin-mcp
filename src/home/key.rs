@@ -47,7 +47,9 @@ pub struct Key {
 
 /// Whether udev marks the device at `node` as a FIDO token.
 fn is_key(node: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(node) else { return false };
+    let Ok(metadata) = std::fs::metadata(node) else {
+        return false;
+    };
     let (major, minor) = (libc::major(metadata.rdev()), libc::minor(metadata.rdev()));
     std::fs::read_to_string(format!("/run/udev/data/c{major}:{minor}"))
         .is_ok_and(|data| data.lines().any(|line| line == "E:ID_FIDO_TOKEN=1"))
@@ -55,7 +57,9 @@ fn is_key(node: &Path) -> bool {
 
 /// The keys of this machine that this user may use.
 pub fn keys() -> Vec<Key> {
-    let Ok(devices) = std::fs::read_dir("/sys/class/hidraw") else { return Vec::new() };
+    let Ok(devices) = std::fs::read_dir("/sys/class/hidraw") else {
+        return Vec::new();
+    };
     let mut keys: Vec<Key> = devices
         .flatten()
         .filter_map(|device| {
@@ -65,10 +69,18 @@ pub fn keys() -> Vec<Key> {
             }
             let device = device.path().join("device");
             let facts = std::fs::read_to_string(device.join("uevent")).ok()?;
-            let fact = |name: &str| facts.lines().find_map(|line| line.strip_prefix(name)).map(str::to_owned);
+            let fact = |name: &str| {
+                facts
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .map(str::to_owned)
+            };
             // HID_ID=0003:00001050:00000407
             let id = fact("HID_ID=")?;
-            let mut numbers = id.split(':').skip(1).map(|number| u32::from_str_radix(number, 16));
+            let mut numbers = id
+                .split(':')
+                .skip(1)
+                .map(|number| u32::from_str_radix(number, 16));
             Some(Key {
                 node,
                 name: fact("HID_NAME=").unwrap_or_default(),
@@ -107,26 +119,30 @@ pub fn open(node: &Path) -> std::io::Result<UnixStream> {
     let mut answers = device.try_clone()?;
     let (theirs, mut ours) = UnixStream::pair()?;
     let mut back = ours.try_clone()?;
-    std::thread::Builder::new().name("key-answers".to_owned()).spawn(move || {
-        let mut report = [0; REPORT];
-        while answers.read_exact(&mut report).is_ok() && back.write_all(&report).is_ok() {}
-        let _ = back.shutdown(std::net::Shutdown::Both);
-    })?;
-    std::thread::Builder::new().name("key-requests".to_owned()).spawn(move || {
-        let mut report = [0; REPORT + 1];
-        while let Some(body) = report.get_mut(1..)
-            && ours.read_exact(body).is_ok()
-        {
-            if let Some(command) = command(body) {
-                eprintln!("key: a desktop on the borrowed machine: {command}");
+    std::thread::Builder::new()
+        .name("key-answers".to_owned())
+        .spawn(move || {
+            let mut report = [0; REPORT];
+            while answers.read_exact(&mut report).is_ok() && back.write_all(&report).is_ok() {}
+            let _ = back.shutdown(std::net::Shutdown::Both);
+        })?;
+    std::thread::Builder::new()
+        .name("key-requests".to_owned())
+        .spawn(move || {
+            let mut report = [0; REPORT + 1];
+            while let Some(body) = report.get_mut(1..)
+                && ours.read_exact(body).is_ok()
+            {
+                if let Some(command) = command(body) {
+                    eprintln!("key: a desktop on the borrowed machine: {command}");
+                }
+                // The first byte is the number of the report: a key has but one.
+                if device.write_all(&report).is_err() {
+                    break;
+                }
             }
-            // The first byte is the number of the report: a key has but one.
-            if device.write_all(&report).is_err() {
-                break;
-            }
-        }
-        let _ = ours.shutdown(std::net::Shutdown::Both);
-    })?;
+            let _ = ours.shutdown(std::net::Shutdown::Both);
+        })?;
     Ok(theirs)
 }
 
@@ -168,11 +184,13 @@ pub fn offer(peer: Arc<Peer>, key: Key) -> std::io::Result<()> {
             &descriptor,
         ],
     ))?;
-    std::thread::Builder::new().name("key".to_owned()).spawn(move || {
-        let ended = serve(&peer, &key, &mut device);
-        let _ = device.write_all(&event(DESTROY, &[]));
-        eprintln!("lend: the key {} ended: {ended:?}", key.name);
-    })?;
+    std::thread::Builder::new()
+        .name("key".to_owned())
+        .spawn(move || {
+            let ended = serve(&peer, &key, &mut device);
+            let _ = device.write_all(&event(DESTROY, &[]));
+            eprintln!("lend: the key {} ended: {ended:?}", key.name);
+        })?;
     Ok(())
 }
 
@@ -181,17 +199,21 @@ fn connect(peer: &Arc<Peer>, key: &Key, device: &File) -> std::io::Result<UnixSt
     use std::os::unix::ffi::OsStrExt;
     let (ours, theirs) = UnixStream::pair()?;
     let node = super::wire::Bytes::from(key.node.as_os_str().as_bytes().to_vec());
-    peer.tunnel(Socket::Unix(theirs), Endpoint::Key(node), |result: Result<(), Errno>| {
-        result.map_err(std::io::Error::from_raw_os_error)
-    })?;
+    peer.tunnel(
+        Socket::Unix(theirs),
+        Endpoint::Key(node),
+        |result: Result<(), Errno>| result.map_err(std::io::Error::from_raw_os_error),
+    )?;
     let (mut answers, mut device) = (ours.try_clone()?, device.try_clone()?);
-    std::thread::Builder::new().name("key-answers".to_owned()).spawn(move || {
-        let mut report = [0; REPORT];
-        let length = u16::try_from(REPORT).unwrap_or(0).to_ne_bytes();
-        while answers.read_exact(&mut report).is_ok()
-            && device.write_all(&event(INPUT, &[&length, &report])).is_ok()
-        {}
-    })?;
+    std::thread::Builder::new()
+        .name("key-answers".to_owned())
+        .spawn(move || {
+            let mut report = [0; REPORT];
+            let length = u16::try_from(REPORT).unwrap_or(0).to_ne_bytes();
+            while answers.read_exact(&mut report).is_ok()
+                && device.write_all(&event(INPUT, &[&length, &report])).is_ok()
+            {}
+        })?;
     Ok(ours)
 }
 
@@ -201,7 +223,10 @@ fn serve(peer: &Arc<Peer>, key: &Key, device: &mut File) -> std::io::Result<()> 
     let mut buffer = vec![0; EVENT_MAX];
     loop {
         let read = device.read(&mut buffer)?;
-        let Some((kind, body)) = buffer.get(..read).and_then(|event| event.split_first_chunk::<4>()) else {
+        let Some((kind, body)) = buffer
+            .get(..read)
+            .and_then(|event| event.split_first_chunk::<4>())
+        else {
             continue;
         };
         match u32::from_ne_bytes(*kind) {
@@ -221,7 +246,10 @@ fn serve(peer: &Arc<Peer>, key: &Key, device: &mut File) -> std::io::Result<()> 
                     if home.is_none() {
                         home = connect(peer, key, device).ok();
                     }
-                    if home.as_mut().is_some_and(|home| home.write_all(&report).is_ok()) {
+                    if home
+                        .as_mut()
+                        .is_some_and(|home| home.write_all(&report).is_ok())
+                    {
                         break;
                     }
                     home = None;
@@ -231,7 +259,11 @@ fn serve(peer: &Arc<Peer>, key: &Key, device: &mut File) -> std::io::Result<()> 
             asked @ (GET_REPORT | SET_REPORT) => {
                 let number = body.get(..4).unwrap_or(&[0; 4]);
                 let refused = u16::try_from(libc::EIO).unwrap_or(0).to_ne_bytes();
-                let answer = if asked == GET_REPORT { GET_REPORT_REPLY } else { SET_REPORT_REPLY };
+                let answer = if asked == GET_REPORT {
+                    GET_REPORT_REPLY
+                } else {
+                    SET_REPORT_REPLY
+                };
                 device.write_all(&event(answer, &[number, &refused, &[0; 2]]))?;
             }
             _ => {}

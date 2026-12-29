@@ -38,7 +38,9 @@ pub async fn connect(questions: &Path, question: &Question) -> std::io::Result<U
     match answer.strip_prefix("error ") {
         None if answer == "ok" => Ok(stream),
         None => Err(std::io::Error::other(answer)),
-        Some(errno) => Err(std::io::Error::from_raw_os_error(errno.parse().unwrap_or(libc::EIO))),
+        Some(errno) => Err(std::io::Error::from_raw_os_error(
+            errno.parse().unwrap_or(libc::EIO),
+        )),
     }
 }
 
