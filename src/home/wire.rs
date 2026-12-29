@@ -122,6 +122,8 @@ pub enum Endpoint {
     Port { port: u16, v6: bool },
     /// A security key, by its node.
     Key(Bytes),
+    /// No socket: the lock on this file, held until the tunnel ends.
+    Lock(Bytes),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -5207,19 +5207,8 @@ impl HostState {
 
     /// The same from the home machine, asked through its socket here.
     fn of_home(questions: &Path, target: &Path) -> anyhow::Result<Self> {
-        use std::io::Read;
-        let question = home::Question::Call {
-            name: home::STATE.to_owned(),
-            arguments: target.display().to_string(),
-        };
-        let mut text = String::new();
-        home::lend::question(questions, &question)
-            .map_err(|error| anyhow::anyhow!("ask the home machine: {error}"))?
-            .map_err(|errno| {
-                let error = std::io::Error::from_raw_os_error(errno);
-                anyhow::anyhow!("the home machine could not look at its programs: {error}")
-            })?
-            .read_to_string(&mut text)?;
+        let text = home::call(questions, home::STATE, target.display().to_string())
+            .map_err(|error| anyhow::anyhow!("ask the home machine for its programs: {error}"))?;
         Ok(serde_json::from_str(&text)?)
     }
 }
@@ -5305,9 +5294,40 @@ impl HostSockets {
     }
 }
 
+/// Keeps the cookies of an ended session for the next one, at home.
+fn keep_cookies(roots: &[kwin_mcp::browser_cookies::CookieRoot]) -> anyhow::Result<()> {
+    let Some(questions) = home::questions() else {
+        return kwin_mcp::browser_cookies::persist(roots);
+    };
+    let refused = home::call(&questions, home::COOKIES, serde_json::to_string(roots)?)?;
+    anyhow::ensure!(refused.is_empty(), "{refused}");
+    Ok(())
+}
+
 /// Answers a desktop that runs on a borrowed machine in this machine's files.
-fn answer_borrowed(name: &str, arguments: &str) -> Result<String, home::wire::Errno> {
+/// The files of that machine are seen at `place`.
+fn answer_borrowed(
+    place: &Path,
+    name: &str,
+    arguments: &str,
+) -> Result<String, home::wire::Errno> {
+    let text = |kept: anyhow::Result<()>| match kept {
+        Ok(()) => String::new(),
+        Err(error) => format!("{error:#}"),
+    };
     let answer = match name {
+        home::COOKIES => serde_json::from_str(arguments)
+            .map_err(anyhow::Error::from)
+            .map(|mut roots: Vec<kwin_mcp::browser_cookies::CookieRoot>| {
+                for root in &mut roots {
+                    root.upper = home::seen_at(place, &root.upper);
+                    root.baseline = root
+                        .baseline
+                        .as_ref()
+                        .map(|baseline| home::seen_at(place, baseline));
+                }
+                text(kwin_mcp::browser_cookies::persist(&roots))
+            }),
         home::STATE => host_environment::runtime_dir()
             .and_then(|runtime| HostState::read(Path::new(arguments), &runtime, &|_| {}))
             .and_then(|state| Ok(serde_json::to_string(&state)?)),
@@ -10344,7 +10364,7 @@ fn teardown(mut sess: Session, progress: &StopProgress) -> TeardownReport {
         terminate_child(proxy, false, "session D-Bus proxy");
     }
     progress.begin(STAGE_COOKIES);
-    if let Err(error) = kwin_mcp::browser_cookies::persist(&sess.cookie_roots) {
+    if let Err(error) = keep_cookies(&sess.cookie_roots) {
         let message = format!("{error:#}");
         eprintln!("teardown: browser cookies were not saved: {error:#}");
         cookie_errors.push(message);
@@ -17123,12 +17143,13 @@ struct SessionStartParams {
     /// ${XDG_CACHE_HOME:-~/.cache}/kwin-mcp before startup. Default 2048. A lower
     /// value starts on a fuller disk, but session HOME writes fail once it fills.
     disk_min_free_mib: Option<u64>,
-    /// Machine to run the session on: the hostname or IP address, with an
-    /// optional :port, of a kwin-mcp started there with --listen. Paths in
-    /// results and arguments then name that machine's files. local keeps the
-    /// session on this machine; pass it when the task uses this machine's files
-    /// or logins. Omit to let a server with a list of machines pick the one with
-    /// the most room (the result's placement names it); without a list the
+    /// Machine to run the session on, by the name ssh reaches it with: only its
+    /// processor, memory and graphics card are used. The session has this
+    /// machine's files, programs, sign-ins and keys, and paths are this
+    /// machine's. With a :port it is a kwin-mcp started there with --listen,
+    /// which has that machine's files and logins. local keeps the session on
+    /// this machine. Omit to let a server with a list of machines pick the one
+    /// with the most room (the result's placement names it); without a list the
     /// session runs on this machine.
     host: Option<String>,
     /// FIDO security keys to show, as USB vendor:product IDs in hex
@@ -18114,7 +18135,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session to get a profile copy with that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick the machine with the most room (see placement in the result); host=local stays here, for this machine's files and logins. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Sessions are independent and can run side by side; if the user signs in to a site on the host after a session started, start another session to get a profile copy with that login instead of stopping the old one. Calls may forward to that ID's live owner. This tool takes no session_id. Optional host runs the desktop on another machine that ssh reaches, with this machine's files, programs and sign-ins; with a :port on that machine's kwin-mcp --listen, with that machine's files. Without host the server may pick the machine with the most room (see placement in the result); host=local stays here, for this machine's files and logins. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. startup_timeout_seconds is 1-300 (default 60). window_mode=maximized is default; native uses app-requested sizes. Both remove decorations. Optional width/height override server defaults unless --no-override; results report actual dimensions and viewer state. Optional memory_high/memory_max/memory_swap_max are whole GiB; zero disables throttling or swap, and memory_max must be positive and at least memory_high. HOME writes stay in a per-session disk overlay and are discarded on stop, except browser cookies and site storage, which the next session gets (the host profile is never written); export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable (for Codex, an absolute path to ~/.codex): writes and deletions persist on the host. Results and session_list report those paths. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only; run helpers needing delegated cgroups on the host. App stdout is discarded; stderr goes to the disk-backed sandbox.log under the session's cache directory."
     )]
     async fn session_start(
         &self,
@@ -25653,12 +25674,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut arguments = vec!["--listen".to_owned(), "127.0.0.1:0".to_owned()];
             arguments.extend(argv);
+            let place = home::borrow::files_of(&name)?;
             home::borrow::run(
                 &host,
                 &name,
                 std::env::current_exe()?,
                 arguments,
-                Box::new(answer_borrowed),
+                Box::new(move |name, arguments| answer_borrowed(&place, name, arguments)),
             )?;
             return Ok(());
         }

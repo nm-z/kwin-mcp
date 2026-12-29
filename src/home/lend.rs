@@ -75,7 +75,8 @@ fn remove_old_programs() -> std::io::Result<()> {
 
 /// Ends this process and removes its directories.
 fn leave() -> ! {
-    for place in PLACES.get().into_iter().flatten() {
+    let kept = disk().map(|disk| disk.join(super::KEPT)).ok();
+    for place in PLACES.get().into_iter().flatten().chain(&kept) {
         let _ = std::fs::remove_dir_all(place);
     }
     std::process::exit(0)
@@ -104,6 +105,23 @@ fn inherit(descriptor: &impl AsRawFd) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The speed in Mb/s of the interface over which the home machine is connected.
+/// The program sees only a connection of the loopback, which has no limit, and
+/// paces a viewer's pictures by this instead.
+fn link_speed() -> Option<u64> {
+    let connection = std::env::var("SSH_CONNECTION").ok()?;
+    let own: std::net::IpAddr = connection.split(' ').nth(2)?.parse().ok()?;
+    let interface = nix::ifaddrs::getifaddrs().ok()?.find(|interface| {
+        let Some(address) = &interface.address else { return false };
+        match own {
+            std::net::IpAddr::V4(own) => address.as_sockaddr_in().is_some_and(|address| address.ip() == own),
+            std::net::IpAddr::V6(own) => address.as_sockaddr_in6().is_some_and(|address| address.ip() == own),
+        }
+    })?;
+    let speed = std::fs::read_to_string(format!("/sys/class/net/{}/speed", interface.interface_name)).ok()?;
+    speed.trim().parse().ok().filter(|speed| *speed > 0)
 }
 
 impl Lender {
@@ -163,9 +181,15 @@ impl Lender {
         self.offer_keys();
         let files = self.place.join("files");
         std::fs::create_dir(&files)?;
+        let mut arguments = asked.arguments;
+        if let Some(speed) = link_speed()
+            && arguments.iter().any(|argument| argument == "--listen")
+        {
+            arguments.extend(["--link-mbps".to_owned(), speed.to_string()]);
+        }
         let program = Program {
             path: asked.program,
-            arguments: asked.arguments,
+            arguments,
             environment,
             directory: asked.directory,
             host_name: asked.host_name,
@@ -299,6 +323,10 @@ fn answer_question(mut stream: UnixStream, peer: &Arc<Peer>) -> std::io::Result<
             Endpoint::Unix(super::wire::Bytes::from(path.as_os_str().as_bytes().to_vec()))
         }
         Question::Port { port, v6 } => Endpoint::Port { port, v6 },
+        Question::Lock(path) => {
+            use std::os::unix::ffi::OsStrExt;
+            Endpoint::Lock(super::wire::Bytes::from(path.as_os_str().as_bytes().to_vec()))
+        }
     };
     let mut told = stream.try_clone()?;
     peer.tunnel(Socket::Unix(stream), to, |result| match result {

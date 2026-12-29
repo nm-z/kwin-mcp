@@ -383,15 +383,7 @@ async fn next_home_listeners(
     known: String,
 ) -> std::io::Result<BTreeSet<(Family, u16)>> {
     let text = tokio::task::spawn_blocking(move || {
-        let question = home::Question::Call {
-            name: home::LISTENERS.to_owned(),
-            arguments: known,
-        };
-        let mut text = String::new();
-        home::lend::question(&questions, &question)?
-            .map_err(std::io::Error::from_raw_os_error)?
-            .read_to_string(&mut text)?;
-        Ok::<_, std::io::Error>(text)
+        home::call(&questions, home::LISTENERS, known)
     })
     .await
     .map_err(std::io::Error::other)??;

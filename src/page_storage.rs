@@ -191,8 +191,42 @@ fn link_or_copy(source: &Path, destination: &Path, budget: &mut u64) -> std::io:
     match std::fs::hard_link(source, destination) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(error),
-        Err(_) => copy_charged(source, destination, budget),
+        Err(_) => match std::env::var_os(crate::home::DISK) {
+            Some(disk) => link_kept(Path::new(&disk), source, destination, budget),
+            None => copy_charged(source, destination, budget),
+        },
     }
+}
+
+/// [`link_or_copy`] on a machine that was borrowed. The home machine's tables
+/// lie on another file system there, and LevelDB never changes a table: so one
+/// copy of each is kept on the disk of that machine, and sessions link to it.
+fn link_kept(
+    disk: &Path,
+    source: &Path,
+    destination: &Path,
+    budget: &mut u64,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let table = std::fs::metadata(source)?;
+    let name = format!(
+        "{:x}-{:x}.{:x}-{:x}",
+        table.ino(),
+        table.mtime(),
+        table.mtime_nsec(),
+        table.size()
+    );
+    let folder = disk.join(crate::home::KEPT);
+    let kept = folder.join(&name);
+    match std::fs::hard_link(&kept, destination) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        linked => return linked,
+    }
+    private_dir(&folder).map_err(std::io::Error::other)?;
+    let temporary = folder.join(format!("{name}.{}", std::process::id()));
+    copy_charged(source, &temporary, budget)?;
+    std::fs::rename(&temporary, &kept)?;
+    std::fs::hard_link(&kept, destination)
 }
 
 fn copy_charged(source: &Path, destination: &Path, budget: &mut u64) -> std::io::Result<()> {
@@ -1342,6 +1376,17 @@ pub fn persist(root: &Path) -> Result<()> {
     }
     let state = state_root()?;
     private_dir(&state)?;
+    // The store is the home machine's, and so is its lock.
+    let _home_lock = match crate::home::questions() {
+        Some(questions) => {
+            let lock = crate::home::Question::Lock(state.join("lock"));
+            let held = crate::home::lend::question(&questions, &lock)?
+                .map_err(std::io::Error::from_raw_os_error)
+                .context("another session is saving page storage")?;
+            Some(held)
+        }
+        None => None,
+    };
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

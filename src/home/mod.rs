@@ -22,7 +22,7 @@ pub mod view;
 pub mod wire;
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Names the socket on which a program in the home machine's files asks the
@@ -40,6 +40,12 @@ const IN_USE: &str = "in-use";
 /// sockets that are in use, and the listening ports once they change.
 pub const STATE: &str = "state";
 pub const LISTENERS: &str = "listeners";
+/// And at the end of a session: keep its cookies. That is done at home, where
+/// the store is, because it takes hundreds of small steps in a database there.
+pub const COOKIES: &str = "cookies";
+/// Folder in [`DISK`] with files of the home machine that never change, which
+/// the sessions link to. It goes when the machine is given back.
+pub const KEPT: &str = "kept";
 /// How long the entered program has to end its sessions.
 const END_GRACE: Duration = Duration::from_secs(10);
 
@@ -47,6 +53,22 @@ const END_GRACE: Duration = Duration::from_secs(10);
 /// files on a machine it borrowed. None at home.
 pub fn questions() -> Option<PathBuf> {
     std::env::var_os(QUESTION).filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+/// `path` of another machine whose files are seen at `place`.
+pub fn seen_at(place: &Path, path: &Path) -> PathBuf {
+    place.join(path.strip_prefix("/").unwrap_or(path))
+}
+
+/// Asks the home machine, through its socket `questions` here, for text.
+pub fn call(questions: &Path, name: &str, arguments: String) -> std::io::Result<String> {
+    use std::io::Read;
+    let question = Question::Call { name: name.to_owned(), arguments };
+    let mut text = String::new();
+    lend::question(questions, &question)?
+        .map_err(std::io::Error::from_raw_os_error)?
+        .read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// What the home machine sends once: which program is to run in its files.
@@ -80,4 +102,7 @@ pub enum Question {
     Unix(PathBuf),
     /// A connection to a port of its loopback.
     Port { port: u16, v6: bool },
+    /// The lock on a file there (flock), held until the connection ends. A lock
+    /// taken through the file system here holds on this machine only.
+    Lock(PathBuf),
 }

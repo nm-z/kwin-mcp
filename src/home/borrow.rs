@@ -17,7 +17,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,6 +39,8 @@ const SSH: &[&str] = &[
 ];
 /// The machine is given back when nobody has used it for so long.
 const IDLE: Duration = Duration::from_secs(8 * 3600);
+/// How long the program may take to start over there.
+const START_WAIT: Duration = Duration::from_secs(120);
 /// Tries to bind a port for the forward that another program took meanwhile.
 const PORT_TRIES: usize = 5;
 
@@ -46,7 +48,7 @@ const PORT_TRIES: usize = 5;
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Lease {
     /// The desktop's kwin-mcp answers on this port of the loopback here, and
-    /// the lending machine's temporary files are in this directory.
+    /// what is in its /tmp over there is in this directory.
     Ready { port: u16, files: PathBuf },
     Failed(String),
 }
@@ -200,6 +202,16 @@ fn forward(host: &str, remote: u16) -> anyhow::Result<(Child, u16)> {
     anyhow::bail!("no port could be forwarded to {host}: {}", last.unwrap_or_default())
 }
 
+/// Waits until the program behind `port` answers. Its port is open before it
+/// runs, and a busy machine can take long to start it.
+fn await_answer(port: u16) -> anyhow::Result<()> {
+    let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+    stream.set_read_timeout(Some(START_WAIT))?;
+    // Any answer will do: this request is refused.
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    stream.read_exact(&mut [0]).context("the program did not answer")
+}
+
 /// The path of the user's session bus, when it is a socket with a name.
 fn session_bus() -> Option<Bytes> {
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
@@ -211,6 +223,11 @@ fn session_bus() -> Option<Bytes> {
         None => std::env::var_os("XDG_RUNTIME_DIR").map(|runtime| PathBuf::from(runtime).join("bus")),
     }?;
     path.exists().then(|| Bytes::from(path.into_os_string().into_vec()))
+}
+
+/// Where the process `name` shows the files of the machine it borrows.
+pub fn files_of(name: &str) -> anyhow::Result<PathBuf> {
+    Ok(runtime()?.join(name))
 }
 
 /// This process's own description for the other machine.
@@ -244,13 +261,15 @@ pub struct Borrowed {
     _forward: Child,
 }
 
-/// Borrows `host` and starts `program` there in the files of this machine.
+/// Borrows `host` and starts `program` there in the files of this machine. With
+/// `waits` the program is one that answers on its port, and this returns then.
 pub fn borrow(
     host: &str,
     name: &str,
     program: PathBuf,
     arguments: Vec<String>,
     calls: Calls,
+    waits: bool,
 ) -> anyhow::Result<Borrowed> {
     // Modes come with each ask; the other end has applied its umask.
     nix::sys::stat::umask(nix::sys::stat::Mode::empty());
@@ -275,16 +294,20 @@ pub fn borrow(
         ),
     };
     let (forward, port) = forward(host, entered.port)?;
-    let files = runtime()?.join(name);
+    if waits {
+        await_answer(port).with_context(|| format!("{host} started the program in this machine's files"))?;
+    }
+    let files = files_of(name)?;
     // A mount that a killed process left behind.
     let _ = Command::new("fusermount3").args(["-u", "-z", "-q", "--"]).arg(&files).status();
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&files)?;
     let place = files.clone();
-    std::thread::Builder::new().name("temporary-files".to_owned()).spawn(move || {
-        if let Err(error) = view.mount(&entered.temporary, &place) {
-            eprintln!("borrow: the other machine's temporary files at {}: {error}", place.display());
+    std::thread::Builder::new().name("files".to_owned()).spawn(move || {
+        if let Err(error) = view.mount(Path::new("/"), &place) {
+            eprintln!("borrow: the other machine's files at {}: {error}", place.display());
         }
     })?;
+    let files = super::seen_at(&files, &entered.temporary);
     Ok(Borrowed { port, files, peer, _connection: connection, _forward: forward })
 }
 
@@ -305,7 +328,7 @@ fn socket(name: &str) -> anyhow::Result<UnixListener> {
 /// `calls` answers its questions.
 pub fn run(host: &str, name: &str, program: PathBuf, arguments: Vec<String>, calls: Calls) -> anyhow::Result<()> {
     let listener = socket(name)?;
-    let borrowed = borrow(host, name, program, arguments, calls).inspect_err(|error| eprintln!("borrow: {error:#}"));
+    let borrowed = borrow(host, name, program, arguments, calls, true).inspect_err(|error| eprintln!("borrow: {error:#}"));
     let (lease, peer) = match &borrowed {
         Ok(borrowed) => (
             Lease::Ready { port: borrowed.port, files: borrowed.files.clone() },
