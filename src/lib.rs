@@ -1,6 +1,7 @@
 pub mod browser_cookies;
 pub mod clipboard;
 pub mod dsc;
+pub mod home;
 pub mod links;
 pub mod page_storage;
 pub mod remote;
