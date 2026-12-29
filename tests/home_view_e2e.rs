@@ -3,8 +3,8 @@
 //! `session_start` with the name of a machine borrows that machine (#1163): the
 //! desktop runs there in the files of this one, over an ssh that this one opens.
 //!
-//! The other machine is an sshd of this one in a mount namespace where HOME is
-//! another directory. So a program that sees this machine's HOME over there got
+//! The other machine is an sshd of this one that runs each command in a mount
+//! namespace where HOME is another directory. So a program that sees this machine's HOME over there got
 //! it through the connection, and one that sees the other's did not.
 
 use serde_json::{Value, json};
@@ -57,23 +57,31 @@ impl Machine {
             .and_then(|socket| socket.local_addr())
             .expect("a free port")
             .port();
+        let command = directory.join("command");
+        std::fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\nexec unshare --user --map-current-user --mount sh -c 'mount --bind {} \"$HOME\" && exec $SSH_ORIGINAL_COMMAND'\n",
+                other_home.display()
+            ),
+        )
+        .expect("the command of the other machine");
         std::fs::write(
             directory.join("sshd_config"),
             format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPidFile none\n",
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPidFile none\nForceCommand sh {}\n",
                 file("host"),
                 file("user.pub"),
+                command.display(),
             ),
         )
         .expect("sshd_config");
-        let sshd = Command::new("unshare")
-            .args(["--user", "--map-current-user", "--mount", "sh", "-c"])
-            .arg("mount --bind \"$1\" \"$HOME\" && exec /usr/bin/sshd -D -e -f \"$2\"")
-            .arg("sh")
-            .arg(&other_home)
+        let log = directory.join("sshd.log");
+        let sshd = Command::new("/usr/bin/sshd")
+            .args(["-D", "-e", "-f"])
             .arg(directory.join("sshd_config"))
             .stdin(Stdio::null())
-            .stderr(std::fs::File::create(directory.join("sshd.log")).expect("sshd log"))
+            .stderr(std::fs::File::create(&log).expect("sshd log"))
             .spawn()
             .expect("start sshd");
         // ssh reads this file of the user's, whatever HOME says.
@@ -90,7 +98,11 @@ impl Machine {
         .expect("ssh config");
         let deadline = Instant::now() + Duration::from_secs(10);
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "sshd never listened");
+            assert!(
+                Instant::now() < deadline,
+                "sshd never listened: {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         Self {
