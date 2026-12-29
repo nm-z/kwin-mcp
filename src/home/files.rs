@@ -17,6 +17,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
+/// How long another program may hold a lock that is asked for.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Bits of a file number that hold the number its file system gave it.
 const INODE_BITS: u32 = 56;
 
@@ -113,8 +115,20 @@ pub struct Files {
     calls: Calls,
 }
 
+/// Lets this process have as many files open as the system allows: it holds
+/// each one that is open on the other machine, some thousands for a desktop.
+fn raise_open_files() {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    let raised = getrlimit(Resource::RLIMIT_NOFILE)
+        .and_then(|(_, most)| setrlimit(Resource::RLIMIT_NOFILE, most, most));
+    if let Err(error) = raised {
+        eprintln!("files: the limit of open files stays: {error}");
+    }
+}
+
 impl Files {
     pub fn new(peer: &Arc<Peer>, calls: Calls) -> Arc<Self> {
+        raise_open_files();
         let watcher = Watcher::new().ok().map(Arc::new);
         let files = Arc::new(Self {
             open: Mutex::default(),
@@ -267,6 +281,7 @@ impl Files {
         let socket = match to {
             Endpoint::Unix(name) => std::os::unix::net::UnixStream::connect(path(&name)).map(Socket::Unix),
             Endpoint::Key(node) => super::key::open(&path(&node)).map(Socket::Unix),
+            Endpoint::Lock(file) => hold_lock(&path(&file)).map(Socket::Unix),
             Endpoint::Port { port, v6 } => {
                 let address: std::net::IpAddr = if v6 {
                     std::net::Ipv6Addr::LOCALHOST.into()
@@ -294,6 +309,28 @@ impl Files {
         lock(&self.open).insert(file, Arc::clone(&open));
         open
     }
+}
+
+/// Takes the lock on a file, and returns a socket whose other end holds it.
+fn hold_lock(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let file = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+    let until = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(std::io::Error::from_raw_os_error(libc::EWOULDBLOCK)),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    let (theirs, mut ours) = std::os::unix::net::UnixStream::pair()?;
+    std::thread::Builder::new().name("lock".to_owned()).spawn(move || {
+        while matches!(ours.read(&mut [0; 16]), Ok(read) if read > 0) {}
+        drop(file);
+    })?;
+    Ok(theirs)
 }
 
 fn spec(time: Option<SetTime>) -> libc::timespec {

@@ -5461,19 +5461,8 @@ impl HostState {
 
     /// The same from the home machine, asked through its socket here.
     fn of_home(questions: &Path, target: &Path) -> anyhow::Result<Self> {
-        use std::io::Read;
-        let question = home::Question::Call {
-            name: home::STATE.to_owned(),
-            arguments: target.display().to_string(),
-        };
-        let mut text = String::new();
-        home::lend::question(questions, &question)
-            .map_err(|error| anyhow::anyhow!("ask the home machine: {error}"))?
-            .map_err(|errno| {
-                let error = std::io::Error::from_raw_os_error(errno);
-                anyhow::anyhow!("the home machine could not look at its programs: {error}")
-            })?
-            .read_to_string(&mut text)?;
+        let text = home::call(questions, home::STATE, target.display().to_string())
+            .map_err(|error| anyhow::anyhow!("ask the home machine for its programs: {error}"))?;
         Ok(serde_json::from_str(&text)?)
     }
 }
@@ -5559,9 +5548,40 @@ impl HostSockets {
     }
 }
 
+/// Keeps the cookies of an ended session for the next one, at home.
+fn keep_cookies(roots: &[kwin_mcp::browser_cookies::CookieRoot]) -> anyhow::Result<()> {
+    let Some(questions) = home::questions() else {
+        return kwin_mcp::browser_cookies::persist(roots);
+    };
+    let refused = home::call(&questions, home::COOKIES, serde_json::to_string(roots)?)?;
+    anyhow::ensure!(refused.is_empty(), "{refused}");
+    Ok(())
+}
+
 /// Answers a desktop that runs on a borrowed machine in this machine's files.
-fn answer_borrowed(name: &str, arguments: &str) -> Result<String, home::wire::Errno> {
+/// The files of that machine are seen at `place`.
+fn answer_borrowed(
+    place: &Path,
+    name: &str,
+    arguments: &str,
+) -> Result<String, home::wire::Errno> {
+    let text = |kept: anyhow::Result<()>| match kept {
+        Ok(()) => String::new(),
+        Err(error) => format!("{error:#}"),
+    };
     let answer = match name {
+        home::COOKIES => serde_json::from_str(arguments)
+            .map_err(anyhow::Error::from)
+            .map(|mut roots: Vec<kwin_mcp::browser_cookies::CookieRoot>| {
+                for root in &mut roots {
+                    root.upper = home::seen_at(place, &root.upper);
+                    root.baseline = root
+                        .baseline
+                        .as_ref()
+                        .map(|baseline| home::seen_at(place, baseline));
+                }
+                text(kwin_mcp::browser_cookies::persist(&roots))
+            }),
         home::STATE => host_environment::runtime_dir()
             .and_then(|runtime| HostState::read(Path::new(arguments), &runtime, &|_| {}))
             .and_then(|state| Ok(serde_json::to_string(&state)?)),
@@ -10930,7 +10950,7 @@ fn teardown(mut sess: Session, progress: &StopProgress) -> TeardownReport {
         terminate_child(proxy, false, "session D-Bus proxy");
     }
     progress.begin(STAGE_COOKIES);
-    if let Err(error) = kwin_mcp::browser_cookies::persist(&sess.cookie_roots) {
+    if let Err(error) = keep_cookies(&sess.cookie_roots) {
         let message = format!("{error:#}");
         eprintln!("teardown: browser cookies were not saved: {error:#}");
         cookie_errors.push(message);
@@ -26779,12 +26799,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut arguments = vec!["--listen".to_owned(), "127.0.0.1:0".to_owned()];
             arguments.extend(argv);
+            let place = home::borrow::files_of(&name)?;
             home::borrow::run(
                 &host,
                 &name,
                 std::env::current_exe()?,
                 arguments,
-                Box::new(answer_borrowed),
+                Box::new(move |name, arguments| answer_borrowed(&place, name, arguments)),
             )?;
             return Ok(());
         }

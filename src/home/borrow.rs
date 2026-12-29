@@ -17,7 +17,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,7 +46,7 @@ const PORT_TRIES: usize = 5;
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Lease {
     /// The desktop's kwin-mcp answers on this port of the loopback here, and
-    /// the lending machine's temporary files are in this directory.
+    /// what is in its /tmp over there is in this directory.
     Ready { port: u16, files: PathBuf },
     Failed(String),
 }
@@ -213,6 +213,11 @@ fn session_bus() -> Option<Bytes> {
     path.exists().then(|| Bytes::from(path.into_os_string().into_vec()))
 }
 
+/// Where the process `name` shows the files of the machine it borrows.
+pub fn files_of(name: &str) -> anyhow::Result<PathBuf> {
+    Ok(runtime()?.join(name))
+}
+
 /// This process's own description for the other machine.
 fn entering(program: PathBuf, arguments: Vec<String>) -> anyhow::Result<Entering> {
     let host_name = nix::unistd::gethostname()?.to_string_lossy().into_owned();
@@ -275,16 +280,17 @@ pub fn borrow(
         ),
     };
     let (forward, port) = forward(host, entered.port)?;
-    let files = runtime()?.join(name);
+    let files = files_of(name)?;
     // A mount that a killed process left behind.
     let _ = Command::new("fusermount3").args(["-u", "-z", "-q", "--"]).arg(&files).status();
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&files)?;
     let place = files.clone();
-    std::thread::Builder::new().name("temporary-files".to_owned()).spawn(move || {
-        if let Err(error) = view.mount(&entered.temporary, &place) {
-            eprintln!("borrow: the other machine's temporary files at {}: {error}", place.display());
+    std::thread::Builder::new().name("files".to_owned()).spawn(move || {
+        if let Err(error) = view.mount(Path::new("/"), &place) {
+            eprintln!("borrow: the other machine's files at {}: {error}", place.display());
         }
     })?;
+    let files = super::seen_at(&files, &entered.temporary);
     Ok(Borrowed { port, files, peer, _connection: connection, _forward: forward })
 }
 

@@ -75,7 +75,8 @@ fn remove_old_programs() -> std::io::Result<()> {
 
 /// Ends this process and removes its directories.
 fn leave() -> ! {
-    for place in PLACES.get().into_iter().flatten() {
+    let kept = disk().map(|disk| disk.join(super::KEPT)).ok();
+    for place in PLACES.get().into_iter().flatten().chain(&kept) {
         let _ = std::fs::remove_dir_all(place);
     }
     std::process::exit(0)
@@ -299,6 +300,10 @@ fn answer_question(mut stream: UnixStream, peer: &Arc<Peer>) -> std::io::Result<
             Endpoint::Unix(super::wire::Bytes::from(path.as_os_str().as_bytes().to_vec()))
         }
         Question::Port { port, v6 } => Endpoint::Port { port, v6 },
+        Question::Lock(path) => {
+            use std::os::unix::ffi::OsStrExt;
+            Endpoint::Lock(super::wire::Bytes::from(path.as_os_str().as_bytes().to_vec()))
+        }
     };
     let mut told = stream.try_clone()?;
     peer.tunnel(Socket::Unix(stream), to, |result| match result {
