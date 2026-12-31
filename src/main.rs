@@ -30679,6 +30679,195 @@ impl SessionRouter {
             }
         }
     }
+    fn nullable_schema(value: &serde_json::Value) -> bool {
+        if let Some(types) = value.get("type").and_then(serde_json::Value::as_array) {
+            if types.iter().any(|type_name| type_name == "null") {
+                return true;
+            }
+        }
+        for keyword in ["anyOf", "oneOf", "enum"] {
+            if let Some(variants) = value.get(keyword).and_then(serde_json::Value::as_array) {
+                if variants.iter().any(|variant| {
+                    variant == "null"
+                        || variant.as_object().is_some_and(|object| {
+                            object.get("type") == Some(&serde_json::json!("null"))
+                        })
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn dereference_schema(
+        value: &mut serde_json::Value,
+        defs: &std::collections::BTreeMap<String, serde_json::Value>,
+        seen: &mut std::collections::BTreeSet<String>,
+    ) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(reference) = object
+                    .get("$ref")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                    .map(str::to_owned)
+                {
+                    if seen.insert(reference.clone()) {
+                        if let Some(target) = defs.get(&reference) {
+                            let mut resolved = target.clone();
+                            dereference_schema(&mut resolved, defs, seen);
+                            if let serde_json::Value::Object(resolved) = resolved {
+                                let siblings = object
+                                    .iter()
+                                    .filter(|(key, _)| key.as_str() != "$ref")
+                                    .map(|(key, value)| (key.clone(), value.clone()))
+                                    .collect::<serde_json::Map<_, _>>();
+                                object.clear();
+                                object.extend(resolved);
+                                object.extend(siblings);
+                            }
+                        } else {
+                            object.remove("$ref");
+                        }
+                        seen.remove(&reference);
+                    } else {
+                        object.remove("$ref");
+                    }
+                }
+                for child in object.values_mut() {
+                    dereference_schema(child, defs, seen);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for child in values {
+                    dereference_schema(child, defs, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn normalize_schema(value: &mut serde_json::Value) {
+        let defs = value
+            .get("$defs")
+            .and_then(serde_json::Value::as_object)
+            .map(|definitions| {
+                definitions
+                    .iter()
+                    .map(|(name, schema)| (name.clone(), schema.clone()))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        dereference_schema(value, &defs, &mut std::collections::BTreeSet::new());
+        if let serde_json::Value::Object(root) = value {
+            root.remove("$defs");
+            root.remove("definitions");
+        }
+
+        fn normalize_node(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if let (Some(properties), Some(required)) = (
+                        object
+                            .get("properties")
+                            .and_then(serde_json::Value::as_object),
+                        object.get("required").and_then(serde_json::Value::as_array),
+                    ) {
+                        let optional = properties
+                            .iter()
+                            .filter_map(|(name, schema)| {
+                                nullable_schema(schema).then(|| name.clone())
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        if !optional.is_empty() {
+                            let required = required
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .filter(|name| !optional.contains(*name))
+                                .map(|name| serde_json::json!(name))
+                                .collect::<Vec<_>>();
+                            if required.is_empty() {
+                                object.remove("required");
+                            } else {
+                                object.insert("required".to_owned(), serde_json::json!(required));
+                            }
+                        }
+                    }
+                    if let Some(types) = object
+                        .get_mut("type")
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        types.retain(|type_name| type_name != "null");
+                        if types.len() == 1 {
+                            let plain = types[0].clone();
+                            object.insert("type".to_owned(), plain);
+                        } else if types.is_empty() {
+                            object.remove("type");
+                        }
+                    }
+                    for keyword in ["anyOf", "oneOf"] {
+                        if let Some(variants) = object.get_mut(keyword) {
+                            if let serde_json::Value::Array(variants) = variants {
+                                variants.retain(|variant| {
+                                    variant != "null"
+                                        && !variant.as_object().is_some_and(|variant| {
+                                            variant.get("type") == Some(&serde_json::json!("null"))
+                                        })
+                                });
+                                if variants.len() == 1 {
+                                    let plain = variants[0].clone();
+                                    object.remove(keyword);
+                                    if let serde_json::Value::Object(plain) = plain {
+                                        for (key, value) in plain {
+                                            object.entry(key).or_insert(value);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(values) = object
+                        .get_mut("enum")
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        values.retain(|value| value != "null");
+                    }
+                    object.remove("$ref");
+                    object.remove("$defs");
+                    object.remove("definitions");
+                    for child in object.values_mut() {
+                        normalize_node(child);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for child in values {
+                        normalize_node(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        normalize_node(value);
+    }
+
+    fn remove_null_arguments(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(object) => {
+                object.retain(|_, value| !value.is_null());
+                for value in object.values_mut() {
+                    remove_null_arguments(value);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    remove_null_arguments(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn tools(&self) -> Vec<rmcp::model::Tool> {
         let mut tools = self.routes.list_all();
         for tool in &mut tools {
@@ -30721,6 +30910,9 @@ impl SessionRouter {
                 "additionalProperties":false
             })).unwrap_or_default()),
         ));
+        for tool in &mut tools {
+            normalize_schema(Arc::make_mut(&mut tool.input_schema));
+        }
         tools
     }
 }
@@ -30759,9 +30951,19 @@ impl rmcp::ServerHandler for SessionRouter {
     /// transport close could not tell what had happened to it (#867).
     async fn call_tool(
         &self,
-        request: rmcp::model::CallToolRequestParams,
+        mut request: rmcp::model::CallToolRequestParams,
         context: ToolContext,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(arguments) = request.arguments.as_mut() {
+            let mut sanitized = serde_json::Map::new();
+            for (name, mut value) in arguments.iter_mut() {
+                remove_null_arguments(value);
+                if !value.is_null() {
+                    sanitized.insert(name.clone(), value.clone());
+                }
+            }
+            *arguments = sanitized;
+        }
         let tool = request.name.to_string();
         let agent = context.extensions.get::<AgentCall>().cloned();
         let session = agent
