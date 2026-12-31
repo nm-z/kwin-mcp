@@ -28770,16 +28770,19 @@ impl RemoteSessions {
             return Ok(());
         }
         let name = host.to_owned();
-        let held = tokio::task::spawn_blocking(move || home::borrow::hold(&name, &options))
-            .await
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?
-            .map_err(|error| {
-                remote_error(
-                    "remote_host_unreachable",
-                    host,
-                    format!("{host} could not be borrowed: {error:#}. No session was started."),
-                )
-            })?;
+        let held = tokio::task::spawn_blocking(move || {
+            remote::ensure_secret().map_err(anyhow::Error::msg)?;
+            home::borrow::hold(&name, &options)
+        })
+        .await
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?
+        .map_err(|error| {
+            remote_error(
+                "remote_host_unreachable",
+                host,
+                format!("{host} could not be borrowed: {error:#}. No session was started."),
+            )
+        })?;
         self.borrowed().insert(host.to_owned(), held);
         Ok(())
     }
