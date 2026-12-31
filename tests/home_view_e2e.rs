@@ -307,7 +307,7 @@ fn a_desktop_on_another_machine_has_this_machines_files() {
     let _ = std::fs::remove_file(&exported);
     let done = server.tool(
         "export_file",
-        json!({"session_id": id, "source": home().join("exported"), "destination": exported}),
+        json!({"session_id": id, "session_path": home().join("exported"), "host_path": exported}),
     );
     let text = std::fs::read_to_string(&exported)
         .unwrap_or_else(|error| panic!("the exported file is not here ({error}): {done}"));
