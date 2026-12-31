@@ -321,6 +321,7 @@ mod session_registry;
 mod session_udev;
 mod ui_names;
 mod viewer_end;
+use kwin_mcp::home;
 use kwin_mcp::input_clock;
 use kwin_mcp::remote;
 mod kwin_script {
@@ -4713,7 +4714,7 @@ impl OverlayMount {
 }
 
 #[derive(Default)]
-struct SocketLinks(Vec<(PathBuf, PathBuf)>);
+struct SocketLinks(Vec<(PathBuf, PathBuf)>, Vec<home::sockets::Offered>);
 impl Drop for SocketLinks {
     fn drop(&mut self) {
         for (path, target) in &self.0 {
@@ -5297,32 +5298,16 @@ impl OverlayPlan {
         target: &Path,
         host_runtime: &Path,
         isolated_runtime: &Path,
-        inventory: &HostProcessInventory,
-        service: &KwinMcp,
+        host: HostSockets,
     ) -> anyhow::Result<()> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let canonical_target = std::fs::canonicalize(target)?;
-        let canonical_runtime = std::fs::canonicalize(host_runtime)?;
-        let current_uid = procfs::process::Process::myself()?.uid()?;
-        self.host_runtime = Some(canonical_runtime.clone());
-        let socket_inventory = procfs::net::unix()?;
-        self.graphical_socket_paths = socket_inventory
-            .iter()
-            .filter(|entry| inventory.graphical(entry.inode))
-            .filter_map(|entry| entry.path.as_ref())
-            // Other servers' control sockets reject peers from another PID
-            // namespace, so they need no mask.
-            .filter(|path| !is_session_control_socket(path))
-            .flat_map(|path| {
-                let mut names = vec![path.clone()];
-                if let Ok(canonical) = std::fs::canonicalize(path) {
-                    names.push(canonical);
-                }
-                names
-            })
-            .collect();
-        self.graphical_socket_paths.sort();
-        self.graphical_socket_paths.dedup();
+        let home = home::questions();
+        // Of the home machine a desktop elsewhere gets the sockets one by one,
+        // and so none that has to be hidden in the folder of another.
+        if home.is_none() {
+            self.host_runtime = Some(std::fs::canonicalize(host_runtime)?);
+        }
+        let host_runtime = host.runtime;
+        self.graphical_socket_paths = host.graphical;
         self.read_only_binds
             .retain(|mount| !self.graphical_socket_paths.contains(mount));
         self.absent_socket_paths = self
@@ -5333,55 +5318,17 @@ impl OverlayPlan {
             .collect();
         // Read-only data mounts still permit socket IPC; hide these names
         // through SQLite aliases and retain the separate helper socket policy.
-        self.sqlite_blocked_sockets = socket_inventory
-            .iter()
-            .filter_map(|entry| entry.path.as_ref().filter(|path| path.is_absolute()))
-            .flat_map(|path| {
-                let mut names = vec![path.clone()];
-                if let Ok(canonical) = std::fs::canonicalize(path)
-                    && let Ok(relative) = canonical.strip_prefix(&canonical_target)
-                {
-                    names.push(target.join(relative));
-                }
-                names
-            })
-            .collect();
-        self.sqlite_blocked_sockets.sort();
-        self.sqlite_blocked_sockets.dedup();
-        let mut sockets: Vec<(PathBuf, PathBuf, PathBuf)> = socket_inventory
+        self.sqlite_blocked_sockets = host.every;
+        let mut sockets: Vec<(PathBuf, PathBuf, PathBuf)> = host
+            .open
             .into_iter()
-            .filter_map(|entry| {
-                if entry.state != procfs::net::UnixState::UNCONNECTED {
-                    return None;
-                }
-                let path = entry.path?;
-                // The stat below is the call that stalls on a hung mount, so
-                // a blocked start names the socket it was checking.
-                service.record_start_stage(format!("checking host socket {}", path.display()));
-                let parent = std::fs::canonicalize(path.parent()?).ok()?;
-                let metadata = std::fs::metadata(&path).ok()?;
-                if metadata.uid() != current_uid
-                    || !metadata.file_type().is_socket()
-                    || inventory.graphical(entry.inode)
-                {
-                    return None;
-                }
-                if path.starts_with(target) && parent.starts_with(&canonical_target) {
-                    Some((path.clone(), parent, path))
-                } else if path.starts_with(host_runtime)
-                    && parent.starts_with(&canonical_runtime)
-                    && !path
-                        .strip_prefix(host_runtime)
-                        .is_ok_and(hidden_host_runtime_entry)
-                {
-                    Some((
-                        path.clone(),
-                        parent,
-                        isolated_runtime.join(path.strip_prefix(host_runtime).ok()?),
-                    ))
+            .filter_map(|(path, parent)| {
+                let destination = if path.starts_with(target) {
+                    path.clone()
                 } else {
-                    None
-                }
+                    isolated_runtime.join(path.strip_prefix(&host_runtime).ok()?)
+                };
+                Some((path, parent, destination))
             })
             .filter(|(path, _, _)| {
                 !self
@@ -5396,8 +5343,38 @@ impl OverlayPlan {
             .collect();
         sockets.sort();
         sockets.dedup();
+        let mut offered: Vec<PathBuf> = Vec::new();
         for (path, parent, destination) in sockets {
             self.read_only_binds.retain(|mount| mount != &path);
+            let parent = match &home {
+                None => parent,
+                Some(questions) => {
+                    let index = offered
+                        .iter()
+                        .position(|folder| folder == &parent)
+                        .unwrap_or_else(|| {
+                            offered.push(parent);
+                            offered.len() - 1
+                        });
+                    let folder = isolated_runtime.join(HOME_SOCKETS).join(index.to_string());
+                    std::fs::create_dir_all(&folder)?;
+                    let name = path
+                        .file_name()
+                        .ok_or_else(|| anyhow::anyhow!("unnamed socket {}", path.display()))?;
+                    match home::sockets::offer(&folder.join(name), path.clone(), questions.clone())
+                    {
+                        Ok(socket) => self.socket_links.1.push(socket),
+                        Err(error) => {
+                            eprintln!(
+                                "session_start: the home machine's socket {} is not offered: {error}",
+                                path.display()
+                            );
+                            continue;
+                        }
+                    }
+                    folder
+                }
+            };
             let index = self
                 .socket_binds
                 .iter()
@@ -5442,6 +5419,176 @@ impl OverlayPlan {
         }
         Ok(())
     }
+}
+
+/// Folder in the session workdir with the home machine's sockets, on a machine
+/// that it borrowed.
+const HOME_SOCKETS: &str = "home-sockets";
+
+/// The Unix sockets of the machine whose user the session belongs to.
+#[derive(Serialize, Deserialize)]
+struct HostSockets {
+    /// The names of the desktop's sockets, which a session must not reach.
+    graphical: Vec<PathBuf>,
+    /// The names of all sockets.
+    every: Vec<PathBuf>,
+    /// The sockets a session may use, each with the folder it is in.
+    open: Vec<(PathBuf, PathBuf)>,
+    /// The user's runtime directory there.
+    runtime: PathBuf,
+}
+
+/// What a session has to know of the programs that run on its user's machine.
+#[derive(Serialize, Deserialize)]
+struct HostState {
+    live_databases: Vec<PathBuf>,
+    sockets: HostSockets,
+}
+
+impl HostState {
+    /// `stage` is told what is looked at, because each look can stall.
+    fn read(target: &Path, runtime: &Path, stage: &dyn Fn(String)) -> anyhow::Result<Self> {
+        let inventory = host_process_inventory(target, stage)?;
+        stage("reading host unix sockets (/proc/net/unix)".to_owned());
+        let sockets = HostSockets::read(target, runtime, &inventory, stage)
+            .map_err(|error| anyhow::anyhow!("read host sockets: {error:#}"))?;
+        Ok(Self {
+            live_databases: inventory.live_databases,
+            sockets,
+        })
+    }
+
+    /// The same from the home machine, asked through its socket here.
+    fn of_home(questions: &Path, target: &Path) -> anyhow::Result<Self> {
+        let text = home::call(questions, home::STATE, target.display().to_string())
+            .map_err(|error| anyhow::anyhow!("ask the home machine for its programs: {error}"))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+}
+
+impl HostSockets {
+    fn read(
+        target: &Path,
+        host_runtime: &Path,
+        inventory: &HostProcessInventory,
+        stage: &dyn Fn(String),
+    ) -> anyhow::Result<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let canonical_target = std::fs::canonicalize(target)?;
+        let canonical_runtime = std::fs::canonicalize(host_runtime)?;
+        let current_uid = procfs::process::Process::myself()?.uid()?;
+        let socket_inventory = procfs::net::unix()?;
+        let mut graphical: Vec<PathBuf> = socket_inventory
+            .iter()
+            .filter(|entry| inventory.graphical(entry.inode))
+            .filter_map(|entry| entry.path.as_ref())
+            // Other servers' control sockets come and go while this session
+            // starts, and a mask over one that disappears fails startup. They
+            // reject peers from another PID namespace, so they need no mask.
+            .filter(|path| !is_session_control_socket(path))
+            .flat_map(|path| {
+                let mut names = vec![path.clone()];
+                if let Ok(canonical) = std::fs::canonicalize(path) {
+                    names.push(canonical);
+                }
+                names
+            })
+            .collect();
+        graphical.sort();
+        graphical.dedup();
+        let mut every: Vec<PathBuf> = socket_inventory
+            .iter()
+            .filter_map(|entry| entry.path.as_ref().filter(|path| path.is_absolute()))
+            .flat_map(|path| {
+                let mut names = vec![path.clone()];
+                if let Ok(canonical) = std::fs::canonicalize(path)
+                    && let Ok(relative) = canonical.strip_prefix(&canonical_target)
+                {
+                    names.push(target.join(relative));
+                }
+                names
+            })
+            .collect();
+        every.sort();
+        every.dedup();
+        let open = socket_inventory
+            .into_iter()
+            .filter_map(|entry| {
+                if entry.state != procfs::net::UnixState::UNCONNECTED {
+                    return None;
+                }
+                let path = entry.path?;
+                // The stat below is the call that stalls on a hung mount, so
+                // a blocked start names the socket it was checking.
+                stage(format!("checking host socket {}", path.display()));
+                let parent = std::fs::canonicalize(path.parent()?).ok()?;
+                let metadata = std::fs::metadata(&path).ok()?;
+                if metadata.uid() != current_uid
+                    || !metadata.file_type().is_socket()
+                    || inventory.graphical(entry.inode)
+                {
+                    return None;
+                }
+                let of_home = path.starts_with(target) && parent.starts_with(&canonical_target);
+                let of_runtime = path.starts_with(host_runtime)
+                    && parent.starts_with(&canonical_runtime)
+                    && !path
+                        .strip_prefix(host_runtime)
+                        .is_ok_and(hidden_host_runtime_entry);
+                (of_home || of_runtime).then_some((path, parent))
+            })
+            .collect();
+        Ok(Self {
+            graphical,
+            every,
+            open,
+            runtime: host_runtime.to_path_buf(),
+        })
+    }
+}
+
+/// Keeps the cookies of an ended session for the next one, at home.
+fn keep_cookies(roots: &[kwin_mcp::browser_cookies::CookieRoot]) -> anyhow::Result<()> {
+    let Some(questions) = home::questions() else {
+        return kwin_mcp::browser_cookies::persist(roots);
+    };
+    let refused = home::call(&questions, home::COOKIES, serde_json::to_string(roots)?)?;
+    anyhow::ensure!(refused.is_empty(), "{refused}");
+    Ok(())
+}
+
+/// Answers a desktop that runs on a borrowed machine in this machine's files.
+/// The files of that machine are seen at `place`.
+fn answer_borrowed(place: &Path, name: &str, arguments: &str) -> Result<String, home::wire::Errno> {
+    let text = |kept: anyhow::Result<()>| match kept {
+        Ok(()) => String::new(),
+        Err(error) => format!("{error:#}"),
+    };
+    let answer = match name {
+        home::COOKIES => serde_json::from_str(arguments)
+            .map_err(anyhow::Error::from)
+            .map(|mut roots: Vec<kwin_mcp::browser_cookies::CookieRoot>| {
+                for root in &mut roots {
+                    root.upper = home::seen_at(place, &root.upper);
+                    root.baseline = root
+                        .baseline
+                        .as_ref()
+                        .map(|baseline| home::seen_at(place, baseline));
+                }
+                text(kwin_mcp::browser_cookies::persist(&roots))
+            }),
+        home::STATE => host_environment::runtime_dir()
+            .and_then(|runtime| HostState::read(Path::new(arguments), &runtime, &|_| {}))
+            .and_then(|state| Ok(serde_json::to_string(&state)?)),
+        home::LISTENERS => {
+            loopback_forward::listeners_after(arguments).map_err(anyhow::Error::from)
+        }
+        _ => return Err(nix::libc::ENOSYS),
+    };
+    answer.map_err(|error| {
+        eprintln!("borrow: {name}: {error:#}");
+        nix::libc::EIO
+    })
 }
 
 struct HostProcessInventory {
@@ -5499,7 +5646,7 @@ fn descriptor_targets(pid: i32) -> Vec<procfs::process::FDTarget> {
 /// Read descriptors once for both graphical socket isolation and live WAL files.
 fn host_process_inventory(
     target: &Path,
-    service: &KwinMcp,
+    stage: &dyn Fn(String),
 ) -> anyhow::Result<HostProcessInventory> {
     use procfs::process::FDTarget;
     let mut graphical = std::collections::HashSet::new();
@@ -5510,7 +5657,7 @@ fn host_process_inventory(
     let uid = procfs::process::Process::myself()?.uid()?;
     let canonical_target = std::fs::canonicalize(target)?;
     for process in procfs::process::all_processes()?.flatten() {
-        service.record_start_stage(format!("reading /proc/{}", process.pid));
+        stage(format!("reading /proc/{}", process.pid));
         let owned = process.uid().ok() == Some(uid);
         // A server that is not root cannot read another user's environment,
         // so that read is skipped for those processes. The read is denied to
@@ -6893,7 +7040,12 @@ fn prepare_host_view(
     std::fs::create_dir(&scripts)
         .map_err(|e| anyhow::anyhow!("create KWin script storage {}: {e}", scripts.display()))?;
     service.host_step("reading host processes (/proc/<pid>)")?;
-    let inventory = host_process_inventory(target, service)?;
+    let state = match home::questions() {
+        Some(questions) => HostState::of_home(&questions, target)?,
+        None => HostState::read(target, host_runtime, &|stage| {
+            service.record_start_stage(stage);
+        })?,
+    };
     service.host_step(format!(
         "preparing HOME overlays under {}",
         target.display()
@@ -6904,7 +7056,7 @@ fn prepare_host_view(
         &mount_inventory,
         writable_paths,
         &host_write_paths,
-        &inventory.live_databases,
+        &state.live_databases,
     )
     .map_err(|e| anyhow::anyhow!("prepare overlays: {e:#}"))?;
     // Inside the overlay the layers' own path would loop (ELOOP); the session
@@ -6922,15 +7074,15 @@ fn prepare_host_view(
         Vec::new()
     };
     overlay_plan.empty_dirs.extend(host_secret_stores(target));
-    service.host_step("reading host unix sockets (/proc/net/unix)")?;
+    service.host_step("showing the host's sockets")?;
     overlay_plan
-        .expose_sockets(target, host_runtime, host_xdg_dir, &inventory, service)
+        .expose_sockets(target, host_runtime, host_xdg_dir, state.sockets)
         .map_err(|e| anyhow::anyhow!("expose host sockets: {e:#}"))?;
     service.host_step("preparing live SQLite access modes")?;
     bind_live_sqlite(
         &mut overlay_plan,
         target,
-        &inventory.live_databases,
+        &state.live_databases,
         &discarded,
         writable_paths,
         service,
@@ -9534,8 +9686,12 @@ fn session_runtime_roots() -> Vec<std::path::PathBuf> {
     roots
 }
 
-/// Disk-backed root for session overlay layers.
+/// Disk-backed root for session overlay layers. A machine that lends itself
+/// keeps them on its own disk, not in the home machine's cache.
 fn session_disk_root() -> std::path::PathBuf {
+    if let Some(disk) = std::env::var_os(home::DISK) {
+        return std::path::PathBuf::from(disk);
+    }
     std::env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
@@ -10789,7 +10945,7 @@ fn teardown(mut sess: Session, progress: &StopProgress) -> TeardownReport {
         terminate_child(proxy, false, "session D-Bus proxy");
     }
     progress.begin(STAGE_COOKIES);
-    if let Err(error) = kwin_mcp::browser_cookies::persist(&sess.cookie_roots) {
+    if let Err(error) = keep_cookies(&sess.cookie_roots) {
         let message = format!("{error:#}");
         eprintln!("teardown: browser cookies were not saved: {error:#}");
         cookie_errors.push(message);
@@ -17827,12 +17983,13 @@ struct SessionStartParams {
     /// ${XDG_CACHE_HOME:-~/.cache}/kwin-mcp before startup. Default 2048. A lower
     /// value starts on a fuller disk, but session HOME writes fail once it fills.
     disk_min_free_mib: Option<u64>,
-    /// Machine to run the session on: the hostname or IP address, with an
-    /// optional :port, of a kwin-mcp started there with --listen. Paths in
-    /// results and arguments then name that machine's files. local keeps the
-    /// session on this machine; pass it when the task uses this machine's files
-    /// or logins. Omit to let a server with a list of machines pick the one with
-    /// the most room (the result's placement names it); without a list the
+    /// Machine to run the session on, by the name ssh reaches it with: only its
+    /// processor, memory and graphics card are used. The session has this
+    /// machine's files, programs, sign-ins and keys, and paths are this
+    /// machine's. With a :port it is a kwin-mcp started there with --listen,
+    /// which has that machine's files and logins. local keeps the session on
+    /// this machine. Omit to let a server with a list of machines pick the one
+    /// with the most room (the result's placement names it); without a list the
     /// session runs on this machine.
     host: Option<String>,
     /// FIDO security keys to show, as USB vendor:product IDs in hex
@@ -18818,7 +18975,7 @@ impl rmcp::ServerHandler for KwinMcp {
 impl KwinMcp {
     #[rmcp::tool(
         name = "session_start",
-        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host (name or IP, optional :port) starts the desktop on that machine's kwin-mcp --listen; calls with its ID route there, and paths are that machine's. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
+        description = "Create an isolated desktop and return its session_id; use IDs from your own session_start calls, or session_attach to an existing session the user explicitly authorized. Browsers start on empty profiles, signed in nowhere. When the task needs an existing sign-in or a saved login, for example at a login page, pass host_browser_profile=true: browsers then run on private copies of the host's profiles, and using their sign-ins is intended. Sessions are independent and can run side by side; for a login made on the host later, start another such session instead of stopping the old one. Optional host runs it on another machine that ssh reaches, with this machine's files, programs and sign-ins; with a :port on that machine's kwin-mcp --listen and its files. Without host the server may pick another machine (see placement in the result); host=local stays here, for this machine's files. The viewer starts closed; use viewer_open when the user needs to see or interact, and keep the session alive for handoff. HOME writes stay in a per-session disk overlay and are discarded on stop; only cookies and site storage of a host_browser_profile session reach the next such session, and the host profile is never written. export_file copies files out. The session's keyring starts empty; host_secrets=true copies the user's wallet and keyring. Host edits after start are not reliably visible; import_file refreshes one file, then reload it in the app. Explicit host_write_paths binds existing HOME state directories writable: writes and deletions persist on the host. host_shared_dir is the session workdir and XDG_RUNTIME_DIR, visible at the same absolute path on both sides: put host-facing sockets, FIFOs and output there. When the result has workdir_removed_on_stop=true (server --autoclean or --ttl), session_stop deletes it; copy outputs out first. Other /tmp paths are private, and HOME-overlay sockets cannot be reached through their host upper paths. /sys/fs/cgroup is read-only. App stdout is discarded; stderr goes to sandbox.log."
     )]
     async fn session_start(
         &self,
@@ -26619,6 +26776,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fuse_bridge::run_helper(Path::new(&socket))?;
             return Ok(());
         }
+        Some(home::lend::FLAG) => {
+            home::lend::run()?;
+            return Ok(());
+        }
+        // Still single-threaded here, which making a user namespace needs.
+        Some(home::enter::FLAG) => {
+            let descriptor = argv
+                .next()
+                .and_then(|number| number.parse().ok())
+                .ok_or("--enter-home needs a descriptor")?;
+            home::enter::run(descriptor)?;
+            return Ok(());
+        }
+        Some(home::borrow::FLAG) => {
+            let (Some(host), Some(name)) = (argv.next(), argv.next()) else {
+                return Err("--borrow needs a machine and the name of this process".into());
+            };
+            let mut arguments = vec!["--listen".to_owned(), "127.0.0.1:0".to_owned()];
+            arguments.extend(argv);
+            let place = home::borrow::files_of(&name)?;
+            home::borrow::run(
+                &host,
+                &name,
+                std::env::current_exe()?,
+                arguments,
+                Box::new(move |name, arguments| answer_borrowed(&place, name, arguments)),
+            )?;
+            return Ok(());
+        }
         Some(loopback_forward::FORWARDER_FLAG) => {
             loopback_forward::run_forwarder(argv)?;
             return Ok(());
@@ -28327,8 +28513,11 @@ fn connection_ended(error: &rmcp::service::ServiceError) -> bool {
 /// connections (see [`RemoteSessions::hold`]); nothing else does.
 #[derive(Default)]
 struct RemoteSessions {
-    /// One connection per listener, keyed by `name:port`.
+    /// One connection per listener, keyed by `name:port`, or by the name alone
+    /// of a machine that is borrowed.
     hosts: tokio::sync::Mutex<std::collections::BTreeMap<String, RemoteHost>>,
+    /// The machines this server borrows, by the names its callers use.
+    borrowed: std::sync::Mutex<std::collections::BTreeMap<String, home::borrow::Held>>,
     /// session_id → the listener that owns it.
     sessions: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// Sessions whose connection ended. Their listener stopped them, and a new
@@ -28398,6 +28587,34 @@ struct CdpForward {
 impl Drop for CdpForward {
     fn drop(&mut self) {
         self.accepting.abort();
+    }
+}
+
+impl DisplayConfig {
+    /// The options with which the kwin-mcp on a borrowed machine starts: the
+    /// defaults of the server that borrowed it.
+    fn listener_options(&self) -> Vec<String> {
+        let gib = |bytes: u64| (bytes / BYTES_PER_GIB).to_string();
+        let mut options = vec![
+            "--width".to_owned(),
+            self.width.to_string(),
+            "--height".to_owned(),
+            self.height.to_string(),
+            "--memory-high".to_owned(),
+            self.memory_high.map_or_else(|| "0".to_owned(), gib),
+            "--memory-max".to_owned(),
+            gib(self.memory_max),
+            "--memory-swap-max".to_owned(),
+            gib(self.memory_swap_max),
+            "--autoclean".to_owned(),
+        ];
+        if self.locked {
+            options.push("--no-override".to_owned());
+        }
+        if let Some(ttl) = self.ttl {
+            options.extend(["--ttl".to_owned(), (ttl.as_secs() / 60).to_string()]);
+        }
+        options
     }
 }
 
@@ -28531,6 +28748,80 @@ fn remote_error(reason: &'static str, host: &str, message: String) -> McpError {
 }
 
 impl RemoteSessions {
+    fn borrowed(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, home::borrow::Held>> {
+        self.borrowed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Where the kwin-mcp of `host` answers: a port of this machine's loopback
+    /// for a borrowed machine, and `host` itself for a listener.
+    fn address(&self, host: &str) -> String {
+        match self.borrowed().get(host) {
+            Some(held) => format!("127.0.0.1:{}", held.port),
+            None => host.to_owned(),
+        }
+    }
+    /// Borrows `host`, unless it names the port of a listener. A machine whose
+    /// process here has ended is borrowed again.
+    async fn borrow(&self, host: &str, options: Vec<String>) -> Result<(), McpError> {
+        if host.contains(':') {
+            return Ok(());
+        }
+        let name = host.to_owned();
+        let held = tokio::task::spawn_blocking(move || {
+            remote::ensure_secret().map_err(anyhow::Error::msg)?;
+            home::borrow::hold(&name, &options)
+        })
+        .await
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?
+        .map_err(|error| {
+            remote_error(
+                "remote_host_unreachable",
+                host,
+                format!("{host} could not be borrowed: {error:#}. No session was started."),
+            )
+        })?;
+        self.borrowed().insert(host.to_owned(), held);
+        Ok(())
+    }
+    /// Shows a borrowed machine's session workdir under its own path here, so
+    /// what a result names is where the caller looks for it.
+    fn show_workdir(&self, host: &str, started: &CallToolResult) {
+        let Some(workdir) = started
+            .structured_content
+            .as_ref()
+            .and_then(|data| data["host_shared_dir"].as_str())
+            .map(PathBuf::from)
+        else {
+            return;
+        };
+        let there = match (self.borrowed().get(host), workdir.strip_prefix("/tmp")) {
+            (Some(held), Ok(name)) => held.files.join(name),
+            _ => return,
+        };
+        if let Err(error) = std::os::unix::fs::symlink(&there, &workdir) {
+            eprintln!(
+                "session_start: {} of {host} is at {} here: {error}",
+                workdir.display(),
+                there.display()
+            );
+        }
+    }
+    /// Removes what [`Self::show_workdir`] made for session `id`.
+    fn hide_workdir(&self, host: &str, id: &str) {
+        let Some(name) = id.strip_prefix('s') else {
+            return;
+        };
+        let workdir = Path::new("/tmp").join(format!("kwin-mcp-{name}"));
+        let ours = self.borrowed().get(host).is_some_and(|held| {
+            std::fs::read_link(&workdir).is_ok_and(|there| there.starts_with(&held.files))
+        });
+        if ours {
+            let _ = std::fs::remove_file(&workdir);
+        }
+    }
     fn sessions(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
         self.sessions
             .lock()
@@ -28593,7 +28884,7 @@ impl RemoteSessions {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
-        let authority = host.to_owned();
+        let authority = self.address(host);
         let accepting = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (secret, authority) = (secret.clone(), authority.clone());
@@ -28661,6 +28952,7 @@ impl RemoteSessions {
         let mut forwards = self.cdp_forwards();
         for id in &carried {
             forwards.remove(id);
+            self.hide_workdir(host, id);
         }
         lost.extend(carried);
     }
@@ -28785,7 +29077,9 @@ impl RemoteSessions {
             )
         };
         let secret = remote::read_secret().map_err(unreachable)?;
-        let (transport, wire) = remote::connect(host, &secret).await.map_err(unreachable)?;
+        let (transport, wire) = remote::connect(&self.address(host), &secret)
+            .await
+            .map_err(unreachable)?;
         let service = rmcp::service::serve_client(client.unwrap_or_default(), transport)
             .await
             .map_err(|error| unreachable(format!("MCP handshake failed: {error}")))?;
@@ -28936,6 +29230,12 @@ impl RemoteSessions {
         state: RemoteRestore,
         client: Option<rmcp::model::ClientInfo>,
     ) {
+        // The process that holds a borrowed machine has gone on meanwhile.
+        for saved in &state.hosts {
+            if let Err(error) = self.borrow(&saved.host, Vec::new()).await {
+                eprintln!("reload: {}", error.message);
+            }
+        }
         let mut hosts = self.hosts.lock().await;
         for saved in state.hosts {
             let owned = state
@@ -29011,6 +29311,9 @@ impl RemoteSessions {
             viewer.discard().await;
         }
         drop(std::mem::take(&mut *self.cdp_forwards()));
+        for (id, host) in self.sessions().clone() {
+            self.hide_workdir(&host, &id);
+        }
         let hosts = std::mem::take(&mut *self.hosts.lock().await);
         for (host, link) in hosts {
             eprintln!("remote: closing the connection to {host}; its sessions stop with it");
@@ -29498,11 +29801,20 @@ impl SessionRouter {
                 None,
             ));
         }
-        let host =
-            remote::authority(host).map_err(|error| McpError::invalid_params(error, None))?;
+        // A name alone is a machine that ssh reaches: it is borrowed, and the
+        // desktop runs there in this machine's files. With a port it is the
+        // listener of another installation, with files of its own.
+        let host = if host.contains(':') {
+            remote::authority(host).map_err(|error| McpError::invalid_params(error, None))?
+        } else {
+            host.to_owned()
+        };
         if let Some(arguments) = request.arguments.as_mut() {
             arguments.remove("host");
         }
+        self.remote
+            .borrow(&host, self.display.listener_options())
+            .await?;
         let client = peer.peer_info().cloned();
         let (mut listener, mut serial) = self.remote.connect(&host, client.clone()).await?;
         let mut redialed = false;
@@ -29553,6 +29865,9 @@ impl SessionRouter {
         }
         // A session of an ended connection that had this ID is gone.
         self.remote.lost().remove(&id);
+        if let Ok(started) = &result {
+            self.remote.show_workdir(&host, started);
+        }
         self.remote.sessions().insert(id, host);
         result
     }
@@ -29630,6 +29945,7 @@ impl SessionRouter {
                     != Some("cleanup_pending")
             });
         if stopped {
+            self.remote.hide_workdir(host, id);
             self.remote.forget(id);
         }
         drop(calling);
@@ -29865,7 +30181,8 @@ impl SessionRouter {
         }
         let clipboard_failed = clipboard_for_viewer(&self.clipboards, clipboard).await;
         let ticket = remote::new_ticket();
-        let mut child = match spawn_remote_viewer(&viewer.dir, host, &ticket, frameless).await {
+        let address = self.remote.address(host);
+        let mut child = match spawn_remote_viewer(&viewer.dir, &address, &ticket, frameless).await {
             Ok(child) => child,
             Err(reason) => {
                 eprintln!("remote viewer unavailable: {reason}");
@@ -31999,7 +32316,7 @@ impl SessionRouter {
                 cookie_roots: saved.cookie_roots,
                 cookie_errors: saved.cookie_errors,
                 oversized_read_only_files: saved.oversized_files,
-                _socket_links: SocketLinks(saved.socket_links),
+                _socket_links: SocketLinks(saved.socket_links, Vec::new()),
                 screen_width: saved.width,
                 screen_height: saved.height,
                 last_activity: std::time::Instant::now()
@@ -32492,6 +32809,9 @@ async fn run_listener(
     display: DisplayConfig,
     listen: remote::Listen,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // On a machine that lends itself the port is there already, and the home
+    // machine knows it.
+    let inherited = home::lend::inherited(home::LISTENER);
     // Without the secret every peer would be refused, so do not listen at all.
     let secret = Arc::new(
         remote::read_secret().map_err(|error| format!("--listen refused to start: {error}"))?,
@@ -32504,7 +32824,14 @@ async fn run_listener(
         .set(process_requests)
         .map_err(|_| "session process owner already exists")?;
     sweep_at_startup(display);
-    let mut listener = bind_listener(&listen).await?;
+    let mut listener = match inherited {
+        Some(socket) => {
+            let socket = std::net::TcpListener::from(socket);
+            socket.set_nonblocking(true)?;
+            Some(tokio::net::TcpListener::from_std(socket)?)
+        }
+        None => bind_listener(&listen).await?,
+    };
     if listener.is_none() {
         eprintln!("listen: this machine has no address in {listen} yet; waiting for one");
     }

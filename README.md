@@ -216,7 +216,16 @@ Pass `--ttl MINUTES` to tear down an idle session and its viewer after that many
 Each `session_start` attempt records its outcome, duration, server PID, commit, and failure reason in `$XDG_RUNTIME_DIR/kwin-mcp/session-starts.log` when `XDG_RUNTIME_DIR` is set. Run `kwin-mcp --stats [SECONDS]` to print successes and attempts in the requested window (3600 seconds by default), followed by the five most common failure reasons.
 To run the MCP server on another host, set the client's stdio command to `ssh -T HOST /path/to/kwin-mcp`. SSH carries MCP requests and screenshots while the isolated desktop runs on `HOST`. The remote host needs the same KWin, pasta, and device dependencies as a local session.
 
-### Sessions on another machine (`--listen` and `session_start` `host`)
+### Sessions on a borrowed machine (`session_start` `host`)
+
+`session_start` with `host` set to a name that `ssh` reaches without a question runs the desktop on that machine, in the files of this one: the same programs, HOME, browser profiles, wallet keys, security key, loopback ports and host name. The other machine gives its processor, memory, graphics card and disk ([#1163](https://github.com/nm-z/kwin-mcp/issues/1163)). `host_shared_dir`, `export_file` and `save_as` are paths of this machine.
+
+- Nothing has to be installed there. kwin-mcp sends its own program over ssh, once for each build, to `/var/tmp/kwin-mcp-UID`. The machine needs `fuse`, user namespaces (`kernel.unprivileged_userns_clone`, `user.max_user_namespaces`), a systemd user manager, and the groups that a desktop needs anywhere (`input`, `uinput`, `video`, `render`).
+- For the security key, install `data/70-kwin-mcp-home.rules` there and load the module `uhid`.
+- `kwin-mcp --borrow` is one process of the user here for each such machine, started by systemd as `kwin-mcp-borrow-NAME-…`; its journal has what both ends say. It ends after 8 hours without a desktop.
+- A gap in the network stops the desktop until it is over. It ends after 10 minutes of it.
+
+### Sessions of another installation (`--listen` and `session_start` `host` with a port)
 
 One server can also place individual sessions on other machines over the LAN, without SSH. Each machine that should host sessions runs one WebSocket listener:
 

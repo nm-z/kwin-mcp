@@ -1,0 +1,5 @@
+# A machine that lends itself to kwin-mcp shows the home machine's security key
+# as a device it makes (/dev/uhid). Users of the group input, whom kwin-mcp needs
+# for its virtual mouse and keyboard as well, may make and open it.
+KERNEL=="uhid", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uhid"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", DEVPATH=="/devices/virtual/misc/uhid/*", GROUP="input", MODE="0660"

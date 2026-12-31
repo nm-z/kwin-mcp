@@ -30,6 +30,7 @@
 //! namespace it was made in, so the forwarder accepts session connections while
 //! it connects to the host's loopback itself.
 
+use kwin_mcp::home;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -45,6 +46,9 @@ pub const SOCKETS_FLAG: &str = "--loopback-sockets";
 /// How often the host's listeners are listed. A server started on the host is
 /// reachable from the session within this time.
 const SCAN_INTERVAL: Duration = Duration::from_millis(250);
+/// How long the home machine keeps the question for its listeners when nothing
+/// changes.
+const HOME_WAIT: Duration = Duration::from_secs(60);
 /// How long the forwarder waits for the session's namespaces to exist.
 const NAMESPACE_WAIT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -340,6 +344,54 @@ fn namespace_process(top: u32) -> Option<u32> {
         .min()
 }
 
+/// The host's listeners as one line of text, for [`next_home_listeners`].
+fn listeners_text(listeners: &BTreeSet<(Family, u16)>) -> String {
+    listeners
+        .iter()
+        .map(|(family, port)| format!("{}:{port}", family.code()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn listeners_from(text: &str) -> BTreeSet<(Family, u16)> {
+    text.split(' ')
+        .filter_map(|one| {
+            let (family, port) = one.split_once(':')?;
+            let family = if family == "6" {
+                Family::V6
+            } else {
+                Family::V4
+            };
+            Some((family, port.parse().ok()?))
+        })
+        .collect()
+}
+
+/// This machine's listeners once they are others than `known`, or after
+/// [`HOME_WAIT`]: what a desktop on a machine it borrowed asks for.
+pub fn listeners_after(known: &str) -> std::io::Result<String> {
+    let until = std::time::Instant::now() + HOME_WAIT;
+    loop {
+        let text = listeners_text(&host_listeners()?);
+        if text != known || std::time::Instant::now() >= until {
+            return Ok(text);
+        }
+        std::thread::sleep(SCAN_INTERVAL);
+    }
+}
+
+/// The home machine's listeners, when they are others than `known` or after a
+/// while. `questions` is its socket here.
+async fn next_home_listeners(
+    questions: std::path::PathBuf,
+    known: String,
+) -> std::io::Result<BTreeSet<(Family, u16)>> {
+    let text = tokio::task::spawn_blocking(move || home::call(&questions, home::LISTENERS, known))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(listeners_from(&text))
+}
+
 /// Close `stream` with a reset: the host refused the connection, and a client
 /// must not take that for an empty answer.
 fn reset(stream: &tokio::net::TcpStream) {
@@ -350,13 +402,44 @@ fn reset(stream: &tokio::net::TcpStream) {
     let _ = nix::sys::socket::setsockopt(stream, nix::sys::socket::sockopt::Linger, &linger);
 }
 
+/// Carries `inbound` to the same port of the home machine's loopback.
+async fn carry_home(
+    mut inbound: tokio::net::TcpStream,
+    questions: &std::path::Path,
+    family: Family,
+    port: u16,
+) {
+    let question = home::Question::Port {
+        port,
+        v6: family == Family::V6,
+    };
+    let connected = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        home::sockets::connect(questions, &question),
+    )
+    .await;
+    match connected {
+        Ok(Ok(mut outbound)) => {
+            let _ = inbound.set_nodelay(true);
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+        }
+        Ok(Err(_)) | Err(_) => reset(&inbound),
+    }
+}
+
 async fn serve(listener: tokio::net::TcpListener, family: Family, port: u16) {
+    let home = home::questions();
     loop {
         let Ok((mut inbound, _)) = listener.accept().await else {
             tokio::time::sleep(SCAN_INTERVAL).await;
             continue;
         };
+        let home = home.clone();
         tokio::spawn(async move {
+            if let Some(questions) = home {
+                carry_home(inbound, &questions, family, port).await;
+                return;
+            }
             let host = SocketAddr::new(family.loopback(), port);
             let connected =
                 tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(host)).await;
@@ -410,11 +493,28 @@ pub fn run_forwarder(mut arguments: impl Iterator<Item = String>) -> std::io::Re
     runtime.block_on(async move {
         let mut serving: HashMap<(Family, u16), tokio::task::JoinHandle<()>> = HashMap::new();
         let mut refused: BTreeSet<(Family, u16)> = BTreeSet::new();
+        let home = home::questions();
+        let mut known = String::new();
         loop {
             if !alive() {
                 return Ok(());
             }
-            let mut wanted = host_listeners()?;
+            let mut wanted = match &home {
+                None => host_listeners()?,
+                Some(questions) => {
+                    let mut next = std::pin::pin!(next_home_listeners(questions.clone(), known));
+                    let wanted = loop {
+                        tokio::select! {
+                            listeners = &mut next => break listeners?,
+                            () = tokio::time::sleep(SCAN_INTERVAL) => if !alive() {
+                                return Ok(());
+                            },
+                        }
+                    };
+                    known = listeners_text(&wanted);
+                    wanted
+                }
+            };
             wanted.retain(|(_, port)| *port != excluded);
             serving.retain(|key, task| {
                 let keep = wanted.contains(key);
@@ -453,7 +553,10 @@ pub fn run_forwarder(mut arguments: impl Iterator<Item = String>) -> std::io::Re
                     }
                 }
             }
-            tokio::time::sleep(SCAN_INTERVAL).await;
+            // The home machine answers when something has changed.
+            if home.is_none() {
+                tokio::time::sleep(SCAN_INTERVAL).await;
+            }
         }
     })
 }

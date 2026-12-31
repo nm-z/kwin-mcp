@@ -101,6 +101,48 @@ pub fn read_secret() -> Result<Secret, String> {
     Ok(Secret(secret.to_owned()))
 }
 
+/// Makes the shared secret when this user has none. A borrowed machine reads
+/// this machine's home, so both ends use the one file.
+pub fn ensure_secret() -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let path = secret_path()?;
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Ok(());
+    }
+    let shown = path.display();
+    let failed = |error: std::io::Error| format!("shared secret file {shown}: {error}");
+    let directory = path.with_file_name("");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)
+        .map_err(failed)?;
+    // Linked into place whole, so that another process never reads half of it
+    // and the first of two wins.
+    let whole = directory.join(format!(".{SECRET_FILE}-{:016x}", rand::random::<u64>()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&whole)
+        .and_then(|mut file| {
+            writeln!(
+                file,
+                "{:032x}{:032x}",
+                rand::random::<u128>(),
+                rand::random::<u128>()
+            )?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::hard_link(&whole, &path));
+    let _ = std::fs::remove_file(&whole);
+    match written {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(failed(error)),
+        _ => Ok(()),
+    }
+}
+
 /// Compares without stopping at the first difference, so timing does not show
 /// how much of a guess was right.
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
