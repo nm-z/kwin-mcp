@@ -30871,6 +30871,11 @@ impl SessionRouter {
             {
                 values.retain(|value| !value.is_null());
             }
+            object.remove("$schema");
+            object.remove("additionalProperties");
+            if let Some(value) = object.remove("const") {
+                object.insert("enum".to_owned(), serde_json::Value::Array(vec![value]));
+            }
             object.remove("$ref");
             object.remove("$defs");
             object.remove("definitions");
@@ -31089,6 +31094,36 @@ mod tool_schema_tests {
             arguments,
             serde_json::json!({"nested": {"items": [null, {}]}})
         );
+    }
+
+    #[test]
+    fn normalized_schema_drops_the_fields_gemini_refuses() {
+        let mut schema: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "method": {
+                        "oneOf": [
+                            {"const": "auto", "type": "string"},
+                            {"const": "address_bar", "type": "string"}
+                        ]
+                    },
+                    "region": {"type": ["array", "null"], "items": {"type": "integer"}}
+                }
+            })).unwrap();
+
+        SessionRouter::normalize_schema(&mut schema);
+
+        let text = serde_json::to_string(&schema).unwrap();
+        assert!(!text.contains("$schema"));
+        assert!(!text.contains("additionalProperties"));
+        assert!(!text.contains("\"const\""));
+        let method = &schema["properties"]["method"];
+        assert_eq!(method["oneOf"][0]["enum"], serde_json::json!(["auto"]));
+        assert_eq!(method["oneOf"][1]["enum"], serde_json::json!(["address_bar"]));
+        assert_eq!(schema["properties"]["region"]["type"], serde_json::json!("array"));
     }
 }
 
