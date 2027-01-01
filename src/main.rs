@@ -1598,10 +1598,7 @@ mod wallet_mediator {
                 let id = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
                 return session.reply(&header, &id.trim()).await;
             }
-            serde_json::Value::Null
-            | serde_json::Value::Bool(_)
-            | serde_json::Value::Number(_)
-            | serde_json::Value::String(_) => {}
+            _ => {}
         }
         if header.path().map(|path| path.as_str()) != Some(PATH)
             || (interface != INTERFACE && !interface.is_empty())
@@ -30791,7 +30788,10 @@ impl SessionRouter {
                         normalize_node(child);
                     }
                 }
-                _ => {}
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::String(_) => {}
             }
         }
 
