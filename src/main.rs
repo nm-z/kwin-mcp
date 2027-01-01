@@ -30760,10 +30760,10 @@ impl SessionRouter {
         }
     }
 
-    fn normalize_schema(value: &mut serde_json::Value) {
+    fn normalize_schema(schema: &mut serde_json::Map<String, serde_json::Value>) {
         let mut defs = std::collections::BTreeMap::new();
         for keyword in ["$defs", "definitions"] {
-            if let Some(definitions) = value.get(keyword).and_then(serde_json::Value::as_object) {
+            if let Some(definitions) = schema.get(keyword).and_then(serde_json::Value::as_object) {
                 defs.extend(
                     definitions
                         .iter()
@@ -30771,101 +30771,15 @@ impl SessionRouter {
                 );
             }
         }
-        Self::dereference_schema(value, &defs, &mut std::collections::BTreeSet::new());
-        if let serde_json::Value::Object(root) = value {
-            root.remove("$defs");
-            root.remove("definitions");
+        for value in schema.values_mut() {
+            Self::dereference_schema(value, &defs, &mut std::collections::BTreeSet::new());
         }
+        schema.remove("$defs");
+        schema.remove("definitions");
 
         fn normalize_node(value: &mut serde_json::Value) {
             match value {
-                serde_json::Value::Object(object) => {
-                    if let (Some(properties), Some(required)) = (
-                        object
-                            .get("properties")
-                            .and_then(serde_json::Value::as_object),
-                        object.get("required").and_then(serde_json::Value::as_array),
-                    ) {
-                        let optional = properties
-                            .iter()
-                            .filter_map(|(name, schema)| {
-                                SessionRouter::nullable_schema(schema).then(|| name.clone())
-                            })
-                            .collect::<std::collections::BTreeSet<_>>();
-                        if !optional.is_empty() {
-                            let required = required
-                                .iter()
-                                .filter_map(serde_json::Value::as_str)
-                                .filter(|name| !optional.contains(*name))
-                                .map(|name| serde_json::json!(name))
-                                .collect::<Vec<_>>();
-                            if required.is_empty() {
-                                object.remove("required");
-                            } else {
-                                object.insert("required".to_owned(), serde_json::json!(required));
-                            }
-                        }
-                    }
-                    if let Some(types) = object
-                        .get_mut("type")
-                        .and_then(serde_json::Value::as_array_mut)
-                    {
-                        types.retain(|type_name| type_name != "null");
-                        if types.len() == 1 {
-                            let plain = types[0].clone();
-                            object.insert("type".to_owned(), plain);
-                        } else if types.is_empty() {
-                            object.remove("type");
-                        } else {
-                            let alternatives = types
-                                .iter()
-                                .map(|type_name| serde_json::json!({"type": type_name}))
-                                .collect::<Vec<_>>();
-                            object.remove("type");
-                            let type_union = serde_json::json!({"anyOf": alternatives});
-                            if let Some(existing) = object.remove("anyOf") {
-                                object.insert(
-                                    "allOf".to_owned(),
-                                    serde_json::json!([type_union, {"anyOf": existing}]),
-                                );
-                            } else {
-                                object.insert("anyOf".to_owned(), type_union["anyOf"].clone());
-                            }
-                        }
-                    }
-                    if object.get("type") == Some(&serde_json::json!("null")) {
-                        object.remove("type");
-                    }
-                    for keyword in ["anyOf", "oneOf"] {
-                        if let Some(variants) = object.get_mut(keyword) {
-                            if let serde_json::Value::Array(variants) = variants {
-                                variants
-                                    .retain(|variant| !SessionRouter::null_schema_branch(variant));
-                                if variants.len() == 1 {
-                                    let plain = variants[0].clone();
-                                    object.remove(keyword);
-                                    if let serde_json::Value::Object(plain) = plain {
-                                        for (key, value) in plain {
-                                            object.entry(key).or_insert(value);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(values) = object
-                        .get_mut("enum")
-                        .and_then(serde_json::Value::as_array_mut)
-                    {
-                        values.retain(|value| !value.is_null());
-                    }
-                    object.remove("$ref");
-                    object.remove("$defs");
-                    object.remove("definitions");
-                    for child in object.values_mut() {
-                        normalize_node(child);
-                    }
-                }
+                serde_json::Value::Object(object) => normalize_object(object),
                 serde_json::Value::Array(values) => {
                     for child in values {
                         normalize_node(child);
@@ -30874,7 +30788,94 @@ impl SessionRouter {
                 _ => {}
             }
         }
-        normalize_node(value);
+
+        fn normalize_object(object: &mut serde_json::Map<String, serde_json::Value>) {
+            if let (Some(properties), Some(required)) = (
+                object
+                    .get("properties")
+                    .and_then(serde_json::Value::as_object),
+                object.get("required").and_then(serde_json::Value::as_array),
+            ) {
+                let optional = properties
+                    .iter()
+                    .filter_map(|(name, schema)| {
+                        SessionRouter::nullable_schema(schema).then(|| name.clone())
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                if !optional.is_empty() {
+                    let required = required
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .filter(|name| !optional.contains(*name))
+                        .map(|name| serde_json::json!(name))
+                        .collect::<Vec<_>>();
+                    if required.is_empty() {
+                        object.remove("required");
+                    } else {
+                        object.insert("required".to_owned(), serde_json::json!(required));
+                    }
+                }
+            }
+            if let Some(types) = object
+                .get_mut("type")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                types.retain(|type_name| type_name != "null");
+                if types.len() == 1 {
+                    let plain = types[0].clone();
+                    object.insert("type".to_owned(), plain);
+                } else if types.is_empty() {
+                    object.remove("type");
+                } else {
+                    let alternatives = types
+                        .iter()
+                        .map(|type_name| serde_json::json!({"type": type_name}))
+                        .collect::<Vec<_>>();
+                    object.remove("type");
+                    let type_union = serde_json::json!({"anyOf": alternatives});
+                    if let Some(existing) = object.remove("anyOf") {
+                        object.insert(
+                            "allOf".to_owned(),
+                            serde_json::json!([type_union, {"anyOf": existing}]),
+                        );
+                    } else {
+                        object.insert("anyOf".to_owned(), type_union["anyOf"].clone());
+                    }
+                }
+            }
+            if object.get("type") == Some(&serde_json::json!("null")) {
+                object.remove("type");
+            }
+            for keyword in ["anyOf", "oneOf"] {
+                if let Some(variants) = object.get_mut(keyword) {
+                    if let serde_json::Value::Array(variants) = variants {
+                        variants.retain(|variant| !SessionRouter::null_schema_branch(variant));
+                        if variants.len() == 1 {
+                            let plain = variants[0].clone();
+                            object.remove(keyword);
+                            if let serde_json::Value::Object(plain) = plain {
+                                for (key, value) in plain {
+                                    object.entry(key).or_insert(value);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(values) = object
+                .get_mut("enum")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                values.retain(|value| !value.is_null());
+            }
+            object.remove("$ref");
+            object.remove("$defs");
+            object.remove("definitions");
+            for child in object.values_mut() {
+                normalize_node(child);
+            }
+        }
+        normalize_object(schema);
     }
 
     fn remove_null_arguments(value: &mut serde_json::Value) {
@@ -31028,8 +31029,9 @@ mod tool_schema_tests {
     use super::SessionRouter;
 
     #[test]
-    fn optional_schemas_are_plain_and_references_are_inlined() {
-        let mut schema = serde_json::json!({
+    fn optional_schemas_are_plain_and_references_are_inlined() -> Result<(), serde_json::Error> {
+        let mut schema: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
             "$defs": {
                 "StringList": {"type": "array", "items": {"type": "string"}}
             },
@@ -31046,7 +31048,8 @@ mod tool_schema_tests {
                 "union": {"type": ["string", "integer"]}
             },
             "required": ["paths", "labels", "text", "union"]
-        });
+        }),
+        )?;
 
         SessionRouter::normalize_schema(&mut schema);
 
@@ -31065,6 +31068,7 @@ mod tool_schema_tests {
         );
         assert_eq!(schema["required"], serde_json::json!(["union"]));
         assert!(schema.get("$defs").is_none());
+        Ok(())
     }
 
     #[test]
