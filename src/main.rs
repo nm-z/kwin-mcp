@@ -31112,7 +31112,8 @@ mod tool_schema_tests {
                     },
                     "region": {"type": ["array", "null"], "items": {"type": "integer"}}
                 }
-            })).unwrap();
+            }))
+            .unwrap();
 
         SessionRouter::normalize_schema(&mut schema);
 
@@ -31122,8 +31123,14 @@ mod tool_schema_tests {
         assert!(!text.contains("\"const\""));
         let method = &schema["properties"]["method"];
         assert_eq!(method["oneOf"][0]["enum"], serde_json::json!(["auto"]));
-        assert_eq!(method["oneOf"][1]["enum"], serde_json::json!(["address_bar"]));
-        assert_eq!(schema["properties"]["region"]["type"], serde_json::json!("array"));
+        assert_eq!(
+            method["oneOf"][1]["enum"],
+            serde_json::json!(["address_bar"])
+        );
+        assert_eq!(
+            schema["properties"]["region"]["type"],
+            serde_json::json!("array")
+        );
     }
 }
 
