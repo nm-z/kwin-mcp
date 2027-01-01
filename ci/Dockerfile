@@ -62,5 +62,6 @@ ENV CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL
 RUN cargo fmt --all -- --check \
 	&& cargo clippy --locked --all-targets \
 	&& cargo test --locked --lib \
+	&& cargo test --locked --bin kwin-mcp tool_schema_tests \
 	&& cargo build --release --locked
 CMD ["sh", "-c", "mkdir -p /out && cp target/release/kwin-mcp /out/kwin-mcp && printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"schema-check\",\"version\":\"1\"}}}' '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}' '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}' | target/release/kwin-mcp > /out/transcript.jsonl && jq -c 'select(.id == 2)' /out/transcript.jsonl > /out/tools.json"]
