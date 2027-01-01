@@ -31097,7 +31097,7 @@ mod tool_schema_tests {
     }
 
     #[test]
-    fn normalized_schema_drops_the_fields_gemini_refuses() {
+    fn normalized_schema_drops_the_fields_gemini_refuses() -> Result<(), serde_json::Error> {
         let mut schema: serde_json::Map<String, serde_json::Value> =
             serde_json::from_value(serde_json::json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -31112,12 +31112,11 @@ mod tool_schema_tests {
                     },
                     "region": {"type": ["array", "null"], "items": {"type": "integer"}}
                 }
-            }))
-            .unwrap();
+            }))?;
 
         SessionRouter::normalize_schema(&mut schema);
 
-        let text = serde_json::to_string(&schema).unwrap();
+        let text = serde_json::to_string(&schema)?;
         assert!(!text.contains("$schema"));
         assert!(!text.contains("additionalProperties"));
         assert!(!text.contains("\"const\""));
@@ -31131,6 +31130,7 @@ mod tool_schema_tests {
             schema["properties"]["region"]["type"],
             serde_json::json!("array")
         );
+        Ok(())
     }
 }
 
