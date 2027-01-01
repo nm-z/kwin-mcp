@@ -31030,26 +31030,25 @@ mod tool_schema_tests {
 
     #[test]
     fn optional_schemas_are_plain_and_references_are_inlined() -> Result<(), serde_json::Error> {
-        let mut schema: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
-            serde_json::json!({
-            "$defs": {
-                "StringList": {"type": "array", "items": {"type": "string"}}
-            },
-            "type": "object",
-            "properties": {
-                "paths": {
-                    "anyOf": [
-                        {"$ref": "#/$defs/StringList"},
-                        {"type": "null"}
-                    ]
+        let mut schema: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "$defs": {
+                    "StringList": {"type": "array", "items": {"type": "string"}}
                 },
-                "labels": {"type": ["string", "null"]},
-                "text": {"type": "string", "enum": ["null", null]},
-                "union": {"type": ["string", "integer"]}
-            },
-            "required": ["paths", "labels", "text", "union"]
-        }),
-        )?;
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "anyOf": [
+                            {"$ref": "#/$defs/StringList"},
+                            {"type": "null"}
+                        ]
+                    },
+                    "labels": {"type": ["string", "null"]},
+                    "text": {"type": "string", "enum": ["null", null]},
+                    "union": {"type": ["string", "integer"]}
+                },
+                "required": ["paths", "labels", "text", "union"]
+            }))?;
 
         SessionRouter::normalize_schema(&mut schema);
 
