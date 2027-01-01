@@ -30716,7 +30716,7 @@ impl SessionRouter {
                     if seen.insert(reference.clone()) {
                         if let Some(target) = defs.get(&reference) {
                             let mut resolved = target.clone();
-                            dereference_schema(&mut resolved, defs, seen);
+                            Self::dereference_schema(&mut resolved, defs, seen);
                             if let serde_json::Value::Object(resolved) = resolved {
                                 let siblings = object
                                     .iter()
@@ -30759,7 +30759,7 @@ impl SessionRouter {
                     .collect::<std::collections::BTreeMap<_, _>>()
             })
             .unwrap_or_default();
-        dereference_schema(value, &defs, &mut std::collections::BTreeSet::new());
+        Self::dereference_schema(value, &defs, &mut std::collections::BTreeSet::new());
         if let serde_json::Value::Object(root) = value {
             root.remove("$defs");
             root.remove("definitions");
@@ -30777,7 +30777,7 @@ impl SessionRouter {
                         let optional = properties
                             .iter()
                             .filter_map(|(name, schema)| {
-                                nullable_schema(schema).then(|| name.clone())
+                                SessionRouter::nullable_schema(schema).then(|| name.clone())
                             })
                             .collect::<std::collections::BTreeSet<_>>();
                         if !optional.is_empty() {
@@ -30856,12 +30856,12 @@ impl SessionRouter {
             serde_json::Value::Object(object) => {
                 object.retain(|_, value| !value.is_null());
                 for value in object.values_mut() {
-                    remove_null_arguments(value);
+                    Self::remove_null_arguments(value);
                 }
             }
             serde_json::Value::Array(values) => {
                 for value in values {
-                    remove_null_arguments(value);
+                    Self::remove_null_arguments(value);
                 }
             }
             _ => {}
@@ -30911,7 +30911,7 @@ impl SessionRouter {
             })).unwrap_or_default()),
         ));
         for tool in &mut tools {
-            normalize_schema(Arc::make_mut(&mut tool.input_schema));
+            Self::normalize_schema(Arc::make_mut(&mut tool.input_schema));
         }
         tools
     }
@@ -30956,8 +30956,8 @@ impl rmcp::ServerHandler for SessionRouter {
     ) -> Result<CallToolResult, McpError> {
         if let Some(arguments) = request.arguments.as_mut() {
             let mut sanitized = serde_json::Map::new();
-            for (name, mut value) in arguments.iter_mut() {
-                remove_null_arguments(value);
+            for (name, value) in arguments.iter_mut() {
+                Self::remove_null_arguments(value);
                 if !value.is_null() {
                     sanitized.insert(name.clone(), value.clone());
                 }
