@@ -30679,25 +30679,33 @@ impl SessionRouter {
             }
         }
     }
+    fn null_schema_branch(value: &serde_json::Value) -> bool {
+        value.is_null()
+            || value.as_object().is_some_and(|object| {
+                object.get("type") == Some(&serde_json::json!("null"))
+            })
+    }
+
     fn nullable_schema(value: &serde_json::Value) -> bool {
+        if value.get("type") == Some(&serde_json::json!("null")) {
+            return true;
+        }
         if let Some(types) = value.get("type").and_then(serde_json::Value::as_array) {
             if types.iter().any(|type_name| type_name == "null") {
                 return true;
             }
         }
-        for keyword in ["anyOf", "oneOf", "enum"] {
+        for keyword in ["anyOf", "oneOf"] {
             if let Some(variants) = value.get(keyword).and_then(serde_json::Value::as_array) {
-                if variants.iter().any(|variant| {
-                    variant == "null"
-                        || variant.as_object().is_some_and(|object| {
-                            object.get("type") == Some(&serde_json::json!("null"))
-                        })
-                }) {
+                if variants.iter().any(Self::null_schema_branch) {
                     return true;
                 }
             }
         }
-        false
+        value
+            .get("enum")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|values| values.iter().any(serde_json::Value::is_null))
     }
 
     fn dereference_schema(
@@ -30825,14 +30833,14 @@ impl SessionRouter {
                             }
                         }
                     }
+                    if object.get("type") == Some(&serde_json::json!("null")) {
+                        object.remove("type");
+                    }
                     for keyword in ["anyOf", "oneOf"] {
                         if let Some(variants) = object.get_mut(keyword) {
                             if let serde_json::Value::Array(variants) = variants {
                                 variants.retain(|variant| {
-                                    variant != "null"
-                                        && !variant.as_object().is_some_and(|variant| {
-                                            variant.get("type") == Some(&serde_json::json!("null"))
-                                        })
+                                    !SessionRouter::null_schema_branch(variant)
                                 });
                                 if variants.len() == 1 {
                                     let plain = variants[0].clone();
@@ -30850,7 +30858,7 @@ impl SessionRouter {
                         .get_mut("enum")
                         .and_then(serde_json::Value::as_array_mut)
                     {
-                        values.retain(|value| value != "null");
+                        values.retain(|value| !value.is_null());
                     }
                     object.remove("$ref");
                     object.remove("$defs");
