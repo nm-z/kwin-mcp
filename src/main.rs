@@ -1598,7 +1598,10 @@ mod wallet_mediator {
                 let id = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
                 return session.reply(&header, &id.trim()).await;
             }
-            _ => {}
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
         }
         if header.path().map(|path| path.as_str()) != Some(PATH)
             || (interface != INTERFACE && !interface.is_empty())
@@ -30690,16 +30693,16 @@ impl SessionRouter {
         if value.get("type") == Some(&serde_json::json!("null")) {
             return true;
         }
-        if let Some(types) = value.get("type").and_then(serde_json::Value::as_array) {
-            if types.iter().any(|type_name| type_name == "null") {
-                return true;
-            }
+        if let Some(types) = value.get("type").and_then(serde_json::Value::as_array)
+            && types.iter().any(|type_name| type_name == "null")
+        {
+            return true;
         }
         for keyword in ["anyOf", "oneOf"] {
-            if let Some(variants) = value.get(keyword).and_then(serde_json::Value::as_array) {
-                if variants.iter().any(Self::null_schema_branch) {
-                    return true;
-                }
+            if let Some(variants) = value.get(keyword).and_then(serde_json::Value::as_array)
+                && variants.iter().any(Self::null_schema_branch)
+            {
+                return true;
             }
         }
         value
@@ -30756,7 +30759,10 @@ impl SessionRouter {
                     Self::dereference_schema(child, defs, seen);
                 }
             }
-            _ => {}
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
         }
     }
 
@@ -30798,9 +30804,8 @@ impl SessionRouter {
             ) {
                 let optional = properties
                     .iter()
-                    .filter_map(|(name, schema)| {
-                        SessionRouter::nullable_schema(schema).then(|| name.clone())
-                    })
+                    .filter(|(_, schema)| SessionRouter::nullable_schema(schema))
+                    .map(|(name, _)| name.clone())
                     .collect::<std::collections::BTreeSet<_>>();
                 if !optional.is_empty() {
                     let required = required
@@ -30847,16 +30852,14 @@ impl SessionRouter {
                 object.remove("type");
             }
             for keyword in ["anyOf", "oneOf"] {
-                if let Some(variants) = object.get_mut(keyword) {
-                    if let serde_json::Value::Array(variants) = variants {
-                        variants.retain(|variant| !SessionRouter::null_schema_branch(variant));
-                        if variants.len() == 1 {
-                            let plain = variants[0].clone();
-                            object.remove(keyword);
-                            if let serde_json::Value::Object(plain) = plain {
-                                for (key, value) in plain {
-                                    object.entry(key).or_insert(value);
-                                }
+                if let Some(serde_json::Value::Array(variants)) = object.get_mut(keyword) {
+                    variants.retain(|variant| !SessionRouter::null_schema_branch(variant));
+                    if variants.len() == 1 {
+                        let plain = variants[0].clone();
+                        object.remove(keyword);
+                        if let serde_json::Value::Object(plain) = plain {
+                            for (key, value) in plain {
+                                object.entry(key).or_insert(value);
                             }
                         }
                     }
@@ -30891,7 +30894,10 @@ impl SessionRouter {
                     Self::remove_null_arguments(value);
                 }
             }
-            _ => {}
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
         }
     }
 
