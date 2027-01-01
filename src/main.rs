@@ -30710,7 +30710,11 @@ impl SessionRouter {
                 if let Some(reference) = object
                     .get("$ref")
                     .and_then(serde_json::Value::as_str)
-                    .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                    .and_then(|reference| {
+                        reference
+                            .strip_prefix("#/$defs/")
+                            .or_else(|| reference.strip_prefix("#/definitions/"))
+                    })
                     .map(str::to_owned)
                 {
                     if seen.insert(reference.clone()) {
@@ -30749,16 +30753,16 @@ impl SessionRouter {
     }
 
     fn normalize_schema(value: &mut serde_json::Value) {
-        let defs = value
-            .get("$defs")
-            .and_then(serde_json::Value::as_object)
-            .map(|definitions| {
-                definitions
-                    .iter()
-                    .map(|(name, schema)| (name.clone(), schema.clone()))
-                    .collect::<std::collections::BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
+        let mut defs = std::collections::BTreeMap::new();
+        for keyword in ["$defs", "definitions"] {
+            if let Some(definitions) = value.get(keyword).and_then(serde_json::Value::as_object) {
+                defs.extend(
+                    definitions
+                        .iter()
+                        .map(|(name, schema)| (name.clone(), schema.clone())),
+                );
+            }
+        }
         Self::dereference_schema(value, &defs, &mut std::collections::BTreeSet::new());
         if let serde_json::Value::Object(root) = value {
             root.remove("$defs");
@@ -30804,6 +30808,21 @@ impl SessionRouter {
                             object.insert("type".to_owned(), plain);
                         } else if types.is_empty() {
                             object.remove("type");
+                        } else {
+                            let alternatives = types
+                                .iter()
+                                .map(|type_name| serde_json::json!({"type": type_name}))
+                                .collect::<Vec<_>>();
+                            object.remove("type");
+                            let type_union = serde_json::json!({"anyOf": alternatives});
+                            if let Some(existing) = object.remove("anyOf") {
+                                object.insert(
+                                    "allOf".to_owned(),
+                                    serde_json::json!([type_union, {"anyOf": existing}]),
+                                );
+                            } else {
+                                object.insert("anyOf".to_owned(), type_union["anyOf"].clone());
+                            }
                         }
                     }
                     for keyword in ["anyOf", "oneOf"] {
