@@ -30681,9 +30681,9 @@ impl SessionRouter {
     }
     fn null_schema_branch(value: &serde_json::Value) -> bool {
         value.is_null()
-            || value.as_object().is_some_and(|object| {
-                object.get("type") == Some(&serde_json::json!("null"))
-            })
+            || value
+                .as_object()
+                .is_some_and(|object| object.get("type") == Some(&serde_json::json!("null")))
     }
 
     fn nullable_schema(value: &serde_json::Value) -> bool {
@@ -30839,9 +30839,8 @@ impl SessionRouter {
                     for keyword in ["anyOf", "oneOf"] {
                         if let Some(variants) = object.get_mut(keyword) {
                             if let serde_json::Value::Array(variants) = variants {
-                                variants.retain(|variant| {
-                                    !SessionRouter::null_schema_branch(variant)
-                                });
+                                variants
+                                    .retain(|variant| !SessionRouter::null_schema_branch(variant));
                                 if variants.len() == 1 {
                                     let plain = variants[0].clone();
                                     object.remove(keyword);
