@@ -30736,12 +30736,12 @@ impl SessionRouter {
                     }
                 }
                 for child in object.values_mut() {
-                    dereference_schema(child, defs, seen);
+                    Self::dereference_schema(child, defs, seen);
                 }
             }
             serde_json::Value::Array(values) => {
                 for child in values {
-                    dereference_schema(child, defs, seen);
+                    Self::dereference_schema(child, defs, seen);
                 }
             }
             _ => {}
