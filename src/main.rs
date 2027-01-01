@@ -31023,6 +31023,66 @@ impl rmcp::ServerHandler for SessionRouter {
     }
 }
 
+#[cfg(test)]
+mod tool_schema_tests {
+    use super::SessionRouter;
+
+    #[test]
+    fn optional_schemas_are_plain_and_references_are_inlined() {
+        let mut schema = serde_json::json!({
+            "$defs": {
+                "StringList": {"type": "array", "items": {"type": "string"}}
+            },
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "anyOf": [
+                        {"$ref": "#/$defs/StringList"},
+                        {"type": "null"}
+                    ]
+                },
+                "labels": {"type": ["string", "null"]},
+                "text": {"type": "string", "enum": ["null", null]},
+                "union": {"type": ["string", "integer"]}
+            },
+            "required": ["paths", "labels", "text", "union"]
+        });
+
+        SessionRouter::normalize_schema(&mut schema);
+
+        assert_eq!(
+            schema["properties"]["paths"],
+            serde_json::json!({"type": "array", "items": {"type": "string"}})
+        );
+        assert_eq!(schema["properties"]["labels"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["text"]["enum"],
+            serde_json::json!(["null"])
+        );
+        assert_eq!(
+            schema["properties"]["union"]["anyOf"],
+            serde_json::json!([{"type": "string"}, {"type": "integer"}])
+        );
+        assert_eq!(schema["required"], serde_json::json!(["union"]));
+        assert!(schema.get("$defs").is_none());
+    }
+
+    #[test]
+    fn null_object_arguments_are_absent_but_array_nulls_remain() {
+        let mut arguments = serde_json::json!({
+            "region": null,
+            "nested": {"value": null, "items": [null, {"value": null}]}
+        });
+
+        SessionRouter::remove_null_arguments(&mut arguments);
+
+        assert_eq!(
+            arguments,
+            serde_json::json!({"nested": {"items": [null, {}]}})
+        );
+    }
+}
+
 /// The session a call names.
 fn named_session(request: &rmcp::model::CallToolRequestParams) -> Option<String> {
     request
